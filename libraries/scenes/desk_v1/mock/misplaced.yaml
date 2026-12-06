@@ -1,0 +1,5 @@
+# 放偏了 12 像素（垂直长边方向约 20 mm，超过 10 mm 的容差）。
+objects:
+  medbox_a: {region: start, x: 300.0, y: 210.0, yaw: -35.0}
+events:
+  - {op: place, nth: 1, do: misplace, dx: -3.4, dy: 11.5}

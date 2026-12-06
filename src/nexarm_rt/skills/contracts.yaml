@@ -1,0 +1,79 @@
+# 技能契约的唯一来源。`rt skills --json` 导出它；docs/contracts.md 里的表从这里生成。
+# 输入类型：ObsRef（locate 返回的句柄）、ObjectId、SlotId、RegionId（都是库里的名字）。没有任何一种类型能装坐标。
+# 前置条件由 gate.py 逐条检查，名字要和那里的函数对上；不认识的名字会让契约加载失败。
+schema_version: 1
+skills:
+  state:
+    version: 1
+    summary: 读机械臂现在的姿态类别和夹爪状态（按实测读数判断，不看记录）
+    motion: false
+    inputs: {}
+    preconditions: []
+    failure_codes: [read_error]
+
+  view:
+    version: 1
+    summary: 把机械臂移到不挡住某个区域的拍照姿态
+    motion: true
+    inputs:
+      region: {type: RegionId}
+    preconditions: [no_pending_unknown, not_stopped, within_budget, gripper_not_holding]
+    effects: [region_visible]
+    failure_codes: [pose_unrecognised, gripper_not_open, backend_refused, motion_fault, timeout, no_result]
+    on_cancel: 停在当前读数，保持力矩
+
+  locate:
+    version: 1
+    summary: 在一个区域里找一个已登记的物体，返回观测句柄
+    motion: false
+    inputs:
+      object: {type: ObjectId}
+      region: {type: RegionId}
+    preconditions: [no_pending_unknown, region_visible]
+    effects: [observation]
+    failure_codes: [not_found, camera_moved, camera_error, unsupported_object]
+
+  pick:
+    version: 1
+    summary: 抓起 locate 找到的物体（悬停、手腕相机对正、下降、合爪）
+    motion: true
+    inputs:
+      target: {type: ObsRef}
+    preconditions: [no_pending_unknown, not_stopped, within_budget, gripper_open, target_fresh, target_is_latest, target_reachable]
+    effects: [object_in_gripper]
+    failure_codes: [align_low_confidence, align_refused, align_no_progress, align_limit, empty_grasp, out_of_coverage,
+                    stale_observation, pose_unrecognised, backend_refused, motion_fault, timeout, no_result]
+    local_retries: 对正最多 4 次，在技能内部做，不回到任务层
+    on_cancel: 停在当前读数，保持力矩
+    params: {target_fresh_s: 120}     # 占位：交互会话里每条命令要人确认，太短会总被拒；12-12 按实际节奏定
+
+  place:
+    version: 1
+    summary: 把夹着的物体放到一个命名槽位
+    motion: true
+    inputs:
+      slot: {type: SlotId}
+    preconditions: [no_pending_unknown, not_stopped, within_budget, gripper_holding]
+    effects: [object_at_slot]
+    failure_codes: [dropped, not_holding, out_of_coverage, backend_refused, motion_fault, timeout, no_result]
+    on_cancel: 停在当前读数，保持力矩
+
+  park:
+    version: 1
+    summary: 回到停放位
+    motion: true
+    inputs: {}
+    preconditions: [no_pending_unknown, not_stopped, within_budget]
+    effects: [arm_parked]
+    failure_codes: [pose_unrecognised, gripper_not_open, backend_refused, motion_fault, timeout, no_result]
+    on_cancel: 停在当前读数，保持力矩
+
+  recover:
+    version: 1
+    summary: 按实测姿态判断机械臂在哪，先抬高再回停放位；认不出就不动
+    motion: true
+    inputs: {}
+    preconditions: [not_stopped]
+    effects: [arm_parked]
+    failure_codes: [pose_unrecognised, gripper_not_open, backend_refused, motion_fault, timeout, no_result]
+    on_cancel: 停在当前读数，保持力矩

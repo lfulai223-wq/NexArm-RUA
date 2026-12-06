@@ -1,0 +1,4 @@
+objects:
+  medbox_a: {region: start, x: 300.0, y: 210.0, yaw: -35.0}
+events:
+  - {op: pick, nth: 1, do: motion_fault}

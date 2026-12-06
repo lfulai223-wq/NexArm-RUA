@@ -1,0 +1,23 @@
+# 运行产物和原始数据：不进 git（照片会拍到房间）
+runs/
+data/
+*.jpg
+*.jpeg
+*.png
+*.mp4
+!docs/**/*.png
+!docs/**/*.jpg
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# 密钥和本机设置
+.env
+.env.*
+*.key
+*.pem
+.claude/settings.local.json

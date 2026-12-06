@@ -1,0 +1,126 @@
+# 接口定义
+
+2026-12-06 ｜ 对应代码 `src/nexarm_rt/` ｜ 只在模拟后端和假硬件上验证过，没有上过真机
+
+这里写的是已经实现的接口。设计理由在 `repo-proposal.md`。两处和提议不同：模块是单文件而不是分包（代码量还小）；
+契约用 YAML 加 dataclass，没有用 pydantic。
+
+## 1. 技能
+
+契约的唯一来源是 `src/nexarm_rt/skills/contracts.yaml`，`rt skills` 把它导出成 JSON。下表是 12-06 的拷贝。
+
+| 技能 | 作用 | 会动 | 输入 | 前置条件 | 失败码 |
+|---|---|---|---|---|---|
+| `state` | 读机械臂现在的姿态类别和夹爪状态（按实测读数判断，不看记录） | 否 | 无 | 无 | read_error |
+| `view` | 把机械臂移到不挡住某个区域的拍照姿态 | 是 | `region`: RegionId | no_pending_unknown、not_stopped、within_budget、gripper_not_holding | pose_unrecognised、gripper_not_open、backend_refused、motion_fault、timeout、no_result |
+| `locate` | 在一个区域里找一个已登记的物体，返回观测句柄 | 否 | `object`: ObjectId、`region`: RegionId | no_pending_unknown、region_visible | not_found、camera_moved、camera_error、unsupported_object |
+| `pick` | 抓起 locate 找到的物体（悬停、手腕相机对正、下降、合爪） | 是 | `target`: ObsRef | no_pending_unknown、not_stopped、within_budget、gripper_open、target_fresh、target_is_latest、target_reachable | align_low_confidence、align_refused、align_no_progress、align_limit、empty_grasp、out_of_coverage、stale_observation、pose_unrecognised、backend_refused、motion_fault、timeout、no_result |
+| `place` | 把夹着的物体放到一个命名槽位 | 是 | `slot`: SlotId | no_pending_unknown、not_stopped、within_budget、gripper_holding | dropped、not_holding、out_of_coverage、backend_refused、motion_fault、timeout、no_result |
+| `park` | 回到停放位 | 是 | 无 | no_pending_unknown、not_stopped、within_budget | pose_unrecognised、gripper_not_open、backend_refused、motion_fault、timeout、no_result |
+| `recover` | 按实测姿态判断机械臂在哪，先抬高再回停放位；认不出就不动 | 是 | 无 | not_stopped | pose_unrecognised、gripper_not_open、backend_refused、motion_fault、timeout、no_result |
+
+输入只有四种类型，没有一种能装坐标：
+
+| 类型 | 形状 | 从哪来 |
+|---|---|---|
+| `ObsRef` | `obs_0007` | `locate` 返回的观测句柄 |
+| `ObjectId` | 库里的名字 | `libraries/objects/` |
+| `SlotId` | 库里的名字 | 场景库的 `slots` |
+| `RegionId` | 库里的名字 | 场景库的 `regions` |
+
+## 2. 结果信封
+
+每次技能调用返回一行 JSON：
+
+```json
+{"skill": "pick", "version": 1, "call_id": "c_0003", "status": "failed", "reason": "empty_grasp", "retryable": true,
+ "claims": {"object_in_gripper": false}, "observations": [], "evidence": {"images": []}, "motion": {}, "detail": {},
+ "t_start": "…Z", "t_end": "…Z"}
+```
+
+| `status` | 含义 | 执行器怎么处理 |
+|---|---|---|
+| `succeeded` | 走完且自查通过。物理效果要验证器确认 | 下一步 |
+| `failed` | 走了但没达到效果，原因在 `reason` | 查配方的 `retry.on_failure`，没写就交给任务层 |
+| `refused` | 安全门或前置条件没过，机械臂没动 | 同上；`motion_not_allowed` 不算一次失败 |
+| `cancelled` | 被中断 | 一律交给人 |
+| `unknown` | 超时、没有结果、运动故障 | 一律交给人；之后 `recover` 成功前，其他会动的技能都被拒绝 |
+
+`claims` 是技能自己的说法，验证器不读。
+
+## 3. 安全门
+
+每个技能执行前逐条检查契约里的前置条件（`gate.py`），每次检查记一条 `gate` 事件。
+
+| 检查 | 拒绝原因 | 依据 |
+|---|---|---|
+| `no_pending_unknown` | `pending_unknown` | 上一个结果是 unknown / cancelled，还没 recover |
+| `not_stopped` | `stop_requested` | `runs/STOP` 或运行目录里有 `STOP` 文件 |
+| `within_budget` | `budget_exceeded` | 本次运行的运动次数到了配方的 `budget.max_motions` |
+| `gripper_open` / `gripper_not_holding` | `gripper_not_open` | 实测夹爪读数 |
+| `gripper_holding` | `not_holding` | 实测夹爪是合着的（读不到负载，真夹住没有要靠验证器） |
+| `region_visible` | `view_blocked` | 实测机械臂姿态是不是那个区域的拍照姿态 |
+| `target_fresh` | `stale_observation` | 观测不超过 120 秒（占位值） |
+| `target_is_latest` | `stale_observation` | 句柄必须是最近一次观测 |
+| `target_reachable` | `out_of_coverage` | 观测时后端判断的可达性 |
+
+另外三道开关在门之外：
+
+- 后端默认 `mock`。真机后端 `p2` 要本人设 `RT_ALLOW_HARDWARE=1`，并且 `machine.yaml` 里肩关节装反与否已确认、和实际换算状态一致。
+- 真机上会动的技能要带 `--allow-motion`，而且只能通过 `approved` 的配方执行（`park`、`recover` 除外）。
+- 项目二自己的安全层（限位、限速、故障即停、手教覆盖范围）原样在底下生效。
+
+## 4. 配方
+
+格式见 `libraries/recipes/medbox_to_pad.yaml`。`rt recipe check` 检查：技能存在、输入合法、名字在库里、变量先绑定后使用、
+重试规则只用 `restart / ask_task_layer / ask_operator / abort`，且故障类原因只能 `ask_operator`。
+
+状态 `draft → dry_run_passed → approved` 存在配方旁边的 `<id>.status.json` 里，和配方内容的哈希绑定：
+
+- `rt recipe dry-run <id>`：在模拟后端上一次跑通（含验证）才记 `dry_run_passed`。
+- `rt recipe approve <id> --by 名字`：只有本人用。
+- 配方改一个字，状态退回 `draft`；运行中途配方被改，运行中止。
+
+### 物体库里和抓取有关的两项
+
+| 字段 | 取值 | 含义 |
+|---|---|---|
+| `grip.mode` | `force` | 合到被顶住为止，再多压固定的计数（项目二 `_ramp_close` 的原规则）。能用夹爪读数判断夹没夹住 |
+| | `width`（带 `cap`） | 合到固定指令就停。给软的物体用；判不出夹没夹住 |
+| | `p2_default` | 沿用项目二现在的设置（药盒：固定 1660） |
+| `align.mode` | `p2_native` | 项目二为药盒写的自动读尺，最多对正 4 次 |
+| | `none` | 不对正，直接下降。只该用在比两指开口窄得多的物体上（依据见 `roadmap.md` 2026-12-06 晚） |
+
+没有登记外观（`appearance.npz`）又不是项目二认识的物体，`locate` 报 `unsupported_object`。
+
+## 5. 验证器
+
+`verify.py`，不 import `skills`。输入只有配方的 `goal`、它自己触发的一次观测、场景库。
+
+```json
+{"goal": {"type": "object_at_slot", "object": "medbox_a", "slot": "pad_1"},
+ "verdict": "pass | fail | uncertain", "reason": null,
+ "measured": {"along_mm": 0.4, "across_mm": -21.9, "angle_deg": 0.0, "along_px": 0.2, "across_px": -11.9, "mm_per_px": 1.84},
+ "tolerance": {"across_mm": 10, "along_mm": 35, "angle_deg": 10},
+ "evidence": ["…look_pad.jpg"], "method": "p2_observe", "version": 1}
+```
+
+- `fail` 的原因：`object_missing`（槽位所在区域里没找到）、`placement_off`（找到了但超差）。
+- `uncertain` 的原因：`view_blocked`（机械臂挡着）、`camera_moved`、`camera_error`。看不清就说看不清，不猜。
+- 偏差的定义和项目二 `vision.pad_error` 相同：沿槽位长边、垂直长边、角度按 180° 对称。mm 是近似换算。
+- 目前只有 `object_at_slot` 一种目标。
+
+## 6. 日志
+
+每次运行一个目录 `runs/<run_id>/`：`events.jsonl`（唯一的事件流）、`run.yaml`（指令、后端、代码版本、库和 machine.yaml 的哈希）、
+`observations.jsonl`（观测表，含坐标，任务层看不到）、`state.json`（游标和计数）、`p2/`（项目二适配器的全部输出）。
+
+```json
+{"v": 1, "run_id": "r_20261206_174047_91ab", "seq": 17, "t_wall": "2026-12-06T09:40:49.412Z", "t_mono_ns": 123456789,
+ "kind": "skill_result", "call_id": "c_0003", "parent": "attempt_1", "payload": {}}
+```
+
+`kind`：`instruction`、`llm_call`（选配方、选恢复办法）、`gate`、`skill_call`、`skill_result`、`verify`、`executor`、
+`operator`（人的放行、停止）、`fault`。`rt log` 给出一次运行的统计。
+
+还没做的：`llm_call` 里的 token 数和费用（交互会话里 CLI 拿不到）；每次运动的关节轨迹文件（项目二适配器下暂时只有它自己的记录）。

@@ -1,0 +1,5 @@
+# 放好以后被人拿回起点区：技能说成功，验证器应当判失败，然后重试成功。
+objects:
+  medbox_a: {region: start, x: 300.0, y: 210.0, yaw: -35.0}
+events:
+  - {op: place, nth: 1, do: returned}

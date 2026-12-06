@@ -1,0 +1,46 @@
+"""验证器：只吃配方里的 goal、自己拍的一次观测、场景库。不 import skills，不读技能返回值，不读任务层的文字。
+
+判断是确定性的几何比较；看不清（挡住、相机动过）就说 uncertain，不猜。
+"""
+
+from __future__ import annotations
+
+import math
+
+from .backends.base import Backend
+
+VERSION = 1
+
+
+def deviation(pose: dict, slot_pose: dict, mm_per_px: float) -> dict:
+    """物体相对槽位的偏差：沿槽位长边 / 垂直长边（mm），角度按 180° 对称（度）。和项目二 vision.pad_error 同一个定义。"""
+    a = math.radians(slot_pose["yaw"])
+    dx, dy = pose["x"] - slot_pose["x"], pose["y"] - slot_pose["y"]
+    along, across = dx * math.cos(a) + dy * math.sin(a), -dx * math.sin(a) + dy * math.cos(a)
+    da = (pose["yaw"] - slot_pose["yaw"] + 90) % 180 - 90
+    return dict(along_mm=round(along * mm_per_px, 1), across_mm=round(across * mm_per_px, 1), angle_deg=round(da, 1),
+                along_px=round(along, 1), across_px=round(across, 1), mm_per_px=round(mm_per_px, 3))
+
+
+def verify_goal(goal: dict, backend: Backend, scene: dict) -> dict:
+    if goal["type"] != "object_at_slot":
+        raise ValueError(f"不认识的目标类型 {goal['type']}")
+    slot = scene["slots"][goal["slot"]]
+    region = scene["regions"][slot["region"]]
+    tol = dict(across_mm=slot["tol_mm"]["across"], along_mm=slot["tol_mm"]["along"], angle_deg=slot["tol_deg"])
+    base = dict(goal=goal, tolerance=tol, method=f"{backend.name}_observe", version=VERSION)
+    arm = backend.arm_state()        # 机械臂挡着画面时不看：按实测姿态判断，不信任何记录
+    if not arm.get("ok") or arm.get("pose") != region["view_pose"]:
+        return dict(base, verdict="uncertain", reason="view_blocked", measured=None, evidence=[], camera={}, arm_pose=arm.get("pose"))
+    ob = backend.observe(slot["region"], [goal["object"]])
+    evidence = [ob.image] if ob.image else []
+    if not ob.ok:
+        return dict(base, verdict="uncertain", reason=ob.error, measured=None, evidence=evidence, camera=ob.camera)
+    det = next((d for d in ob.detections if d.object == goal["object"]), None)
+    if det is None:
+        return dict(base, verdict="fail", reason="object_missing", measured=None, evidence=evidence, camera=ob.camera)
+    m = deviation(det.pose_px, slot["pose_px"], det.mm_per_px or region["mm_per_px"])
+    ok = (abs(m["across_mm"]) <= tol["across_mm"] and abs(m["along_mm"]) <= tol["along_mm"]
+          and abs(m["angle_deg"]) <= tol["angle_deg"])
+    return dict(base, verdict="pass" if ok else "fail", reason=None if ok else "placement_off", measured=m,
+                evidence=evidence, camera=ob.camera)
