@@ -1,0 +1,5 @@
+# 技能说放好了，其实东西掉了：验证器必须判失败，不能被技能的说法带偏。
+objects:
+  medbox_a: {region: start, x: 300.0, y: 210.0, yaw: -35.0}
+events:
+  - {op: place, nth: 1, do: lie}

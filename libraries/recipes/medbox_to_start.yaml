@@ -1,0 +1,28 @@
+schema_version: 1
+id: medbox_to_start
+scene: desk_v1
+says: ["把药盒放回起点区", "药盒拿回来放中间", "put the medicine box back in the start area"]
+steps:
+  - {skill: view,   region: pad}
+  - {skill: locate, object: medbox_a, region: pad, as: box}
+  - {skill: pick,   target: $box}
+  - {skill: place,  slot: start_mid}
+  - {skill: view,   region: start}
+goal: {type: object_at_slot, object: medbox_a, slot: start_mid}
+retry:
+  max_attempts: 3
+  on_failure:
+    empty_grasp: restart
+    align_low_confidence: restart
+    align_no_progress: restart
+    align_limit: restart
+    align_refused: restart
+    not_found: ask_task_layer
+    object_missing: ask_task_layer
+    placement_off: ask_task_layer
+    dropped: ask_operator
+    camera_moved: ask_operator
+    out_of_coverage: ask_operator
+  task_layer_options: [restart, abort]
+budget: {max_motions: 30}
+dry_run: {scenario: on_pad}        # 空跑时用哪个模拟剧本（药盒先在垫子上）

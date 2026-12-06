@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nexarm-rt"
+version = "0.1.0"
+description = "Language + one-demo fast retasking on a NexArm leader/follower arm"
+requires-python = ">=3.10"
+dependencies = ["numpy", "opencv-python-headless", "pyyaml"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+rt = "nexarm_rt.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+nexarm_rt = ["skills/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

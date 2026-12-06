@@ -1,0 +1,15 @@
+# 机器事实和后端配置。代码只读这里，不在别处写死路径或硬件参数。
+# confirmed: false 的项是从项目一、二读来的，没有实测；null 的项必须由本人填，代码遇到 null 会拒绝上真机。
+schema_version: 1
+
+backend:
+  default: mock            # 环境变量 RT_BACKEND 可改；真机后端还要 RT_ALLOW_HARDWARE=1
+
+p2:                        # 项目二适配器（只读使用，输出全部改指到 runs/<run_id>/p2/）
+  root: ~/nexarm-imitation
+  python: ~/nexarm-teleop-latency/vendor-nexarm/finsh/.venv/bin/python
+  source: {commit: 59d00d0, note: "工作区另有 7 个未提交文件，2026-12-06；本人打 tag 后改成 tag"}
+  # 从臂肩关节舵机现在是不是装反的（项目一 follower_shoulder.json 里 c 不为 null）。
+  # true：必须有换算；false：必须没有换算；null：没确认，真机后端拒绝启动。
+  follower_shoulder_flipped: null     # 待本人确认（12-05 装反，会不会装回去没定）
+  command_timeout_s: 120              # 沿用项目二 CommandRunner 的默认值

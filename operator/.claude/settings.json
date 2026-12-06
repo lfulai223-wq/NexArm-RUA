@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(./rt skills)",
+      "Bash(./rt lib:*)",
+      "Bash(./rt recipe check:*)",
+      "Bash(./rt recipe status:*)",
+      "Bash(./rt recipe dry-run:*)",
+      "Bash(./rt run status)",
+      "Bash(./rt log:*)",
+      "Read(../runs/**)",
+      "Read(../libraries/**)"
+    ],
+    "deny": [
+      "Bash(./rt recipe approve:*)",
+      "Bash(./rt run resume:*)",
+      "Bash(*RT_ALLOW_HARDWARE*)",
+      "Edit(../src/**)",
+      "Edit(../machine.yaml)"
+    ]
+  }
+}

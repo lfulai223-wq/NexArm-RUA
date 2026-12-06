@@ -1,0 +1,40 @@
+# 场景库：项目二的桌面（起点区 + 放置垫）。位置都是支架相机基准画面（640×360）的像素，见 docs/repo-proposal.md 3.3。
+# 这里的数全部来自项目二的标定文件，没有新测；来源写在每一项后面。
+schema_version: 1
+id: desk_v1
+frame: ref_px
+regions:
+  start:
+    summary: 起点区（原来四个码围出来的范围）
+    view_pose: park                 # 机械臂在哪个姿态时这个区域不被挡住
+    mm_per_px: 1.75                 # 近似：药盒长 145 mm ÷ 手教点 1 里的 83.2 px（P2 agent/calibration/teach_points.jsonl）
+    bounds_px: {x: [236, 379], y: [143, 266]}   # 26 个手教点中心的范围，只给模拟后端用；真机的可达判断在项目二的 GraspMap.inside
+  pad:
+    summary: 放置垫
+    view_pose: start
+    mm_per_px: 1.84                 # 近似：145 mm ÷ 79.0 px（P2 agent/calibration/pad.json 的 target.length）
+    bounds_px: {x: [302, 501], y: [37, 168]}    # P2 pad.json 的 polygon_ref 外接矩形，只给模拟后端用
+slots:
+  pad_1:
+    summary: 放置垫上的目标位置
+    region: pad
+    pose_px: {x: 391.8, y: 98.0, yaw: 16.3}     # P2 pad.json 的 target（2026-12-03 本人同意的那个）
+    tol_mm: {across: 10, along: 35}             # P2 agent/policy_eval.py:66 的成功标准
+    tol_deg: 10
+    leaves_arm_at: start
+    p2: {carry: ["--to", "pad", "--to-start"]}
+  start_mid:
+    summary: 起点区正中，横放
+    region: start
+    pose_px: {x: 307.4, y: 184.9, yaw: 18.1}    # P2 手教点 1（正中、横放）
+    tol_mm: {across: 10, along: 35}             # 占位：沿用放置垫的标准，起点区复位精度没有单独测过，待本人确认
+    tol_deg: 10
+    leaves_arm_at: park
+    p2: {carry_to_pose: true, only_from_region: pad}   # P2 的 carry --to-pose 只支持"从放置垫夹起后放回起点区"
+wrist:                              # 手腕相机画面里的标尺和两指内沿（640×480）。来自 P2 agent/robot.py:111–120，11-28 从 31 张照片量的
+  ruler_y: 330
+  finger_left: 204
+  finger_right: 498
+  gap_ok_px: 35                     # 两指内沿到物体边缘至少留这么多才下降（P2 的 GAP_OK，11-30 定）
+p2:
+  detects: [medbox_a]               # 项目二的检测只认这一种物体

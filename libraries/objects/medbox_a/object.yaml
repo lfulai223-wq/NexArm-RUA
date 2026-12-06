@@ -1,0 +1,11 @@
+# 物体库：项目二一直在用的药盒。检测、对正、合爪都沿用项目二为它调好的实现，所以这里没有 appearance / grasp 两段；
+# 新物体（耳机盒）登记后才会有，格式见 docs/repo-proposal.md 4.1。
+schema_version: 1
+id: medbox_a
+names: [药盒, 白色药盒, medicine box]
+registered: {scene: desk_v1, date: 2026-11-26, by: 项目二手教, demo: null}
+detect: {method: p2_native}
+align: {mode: p2_native}              # 手腕对正用项目二为药盒写的自动读尺
+grip: {mode: p2_default}               # 药盒是软的，特例：沿用项目二现在的固定合爪位置（GRIP_CAP = 1660），不按力道夹
+size_mm: {length: 145, width: null, height: null}   # 长度来自 P2 vision.BOX_MM（"约 14.5 cm"）；其余没量
+stats: {attempts: 0, successes: 0, last_failure: null}
