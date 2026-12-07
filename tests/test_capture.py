@@ -1,0 +1,365 @@
+"""登记采集（空桌面、物体照片、桌面差量、示范读数），假模式：项目二的真实命令代码 + 假串口 + 存档照片。
+
+测得了：命令通路、拒绝条件、记录格式、照片登记后能不能被自动流程找到。测不了：真相机拍出来什么样、指尖到底碰没碰到桌面。
+"""
+
+import json
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from nexarm_rt import capture, config, demo, library
+from nexarm_rt.backends.p2 import LAUNCHER
+from nexarm_rt.runlog import RunLog
+
+M = config.machine()["p2"]
+ROOT, PY = Path(M["root"]).expanduser(), Path(M["python"]).expanduser()
+FRONT = ROOT / "outputs/agent_teach/img/p01_20261125_234605.jpg"
+WRIST = ROOT / "outputs/agent_teach/img/pad05_20261203_015624_wrist.jpg"
+has_p2 = pytest.mark.skipif(not (ROOT.exists() and PY.exists() and FRONT.exists()), reason="这台机器上没有项目二、它的解释器或存档照片")
+YES = lambda _q: True       # noqa: E731
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    monkeypatch.setenv("RT_BACKEND", "p2fake")
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", str(FRONT))
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(WRIST))
+    return library.scene("desk_v1")
+
+
+def words(be):
+    return [json.loads(line)["words"][0] for line in (be.out / "commands.jsonl").read_text().splitlines()]
+
+
+# ---- 照片登记 ----
+@pytest.fixture
+def teach(tmp_path):
+    """项目二 11-25/26 的手教照片（药盒在起点区不同位置）和它们的中位数（当空桌面）。"""
+    import cv2
+
+    from nexarm_rt import register
+
+    pts = [json.loads(line) for line in (ROOT / "agent/calibration/teach_points.jsonl").read_text().splitlines()]
+    pts = [p for p in pts if p["time"].startswith(("20261125", "20261126")) and p["point"] != 17]
+    files = [ROOT / "outputs/agent_teach" / p["image"] for p in pts]
+    empty = tmp_path / "empty_table.png"
+    cv2.imwrite(str(empty), register.background([cv2.imread(str(f)) for f in files]))
+    return pts, files, empty
+
+
+@has_p2
+def test_photos_register_an_object_that_the_recipe_then_finds(rt, fake, monkeypatch, teach, sandbox):
+    from nexarm_rt import cli
+
+    monkeypatch.setattr(cli, "_confirm", YES)
+    pts, files, empty = teach
+    assert "先拍空桌面" in rt("capture", "photo", "--object", "probecase")["error"]
+    for region in ("start", "pad"):
+        monkeypatch.setenv("RT_P2_FAKE_FRONT", str(empty))
+        got = rt("capture", "empty", "--region", region)
+        assert got["ok"] and got["camera_check"]["status"] == "ok", got
+    assert "已经有" in rt("capture", "empty", "--region", "start")["error"]            # 不带 --replace 不覆盖
+
+    for n, k in enumerate((0, 2, 13), 1):
+        monkeypatch.setenv("RT_P2_FAKE_FRONT", str(files[k]))
+        got = rt("capture", "photo", "--object", "probecase", "--name", "耳机盒")
+        if got.get("need_pick"):                                    # 范围里不止一块变化：按编号选，不重拍
+            ref = pts[k]["box"]["center_ref"]
+            best = min(got["candidates"], key=lambda c: abs(c["center"][0] - ref[0]) + abs(c["center"][1] - ref[1]))
+            got = rt("capture", "photo", "--object", "probecase", "--pick", str(best["n"]))
+        assert got["ok"] and got["accepted"] and got["photos"] == n and got["found_back"] == f"{n}/{n}", got
+    od = library.obj("probecase")
+    assert od["names"] == ["耳机盒"] and od["detect"]["method"] == "register_diff" and od["grip"]["mode"] == "force"
+    st = rt("capture", "status")
+    assert st["objects"]["probecase"] == dict(photos=3, appearance=True, demo=False, detect="register_diff") and st["empty"] == dict(start=True, pad=True)
+    sent = words(capture.backend(fake))
+    assert sent.count("rtsnap") == 5 and sent.count("rtsay") == 10 and set(sent) == {"rtstate", "rtsay", "rtsnap", "park", "start"}
+    # 每一张都是：读姿态 →（不在拍照姿态就先过去）→ 语音提示 → 拍 → 语音报结果
+    assert sent[:4] == ["rtstate", "rtsay", "rtsnap", "rtsay"]                          # 空的起点区：已经在停放位，没动
+    assert sent[4:11] == ["rtstate", "rtstate", "park", "start", "rtsay", "rtsnap", "rtsay"]   # 空的垫子：停放位 → 起始姿势
+    assert sent[11:16] == ["rtstate", "park", "rtsay", "rtsnap", "rtsay"]               # 物体照片在起点区：先回停放位
+
+    # 接上自动流程：照配方草稿，在一张没参加登记的照片上找到它并按力道夹
+    got = rt("recipe", "clone", "medbox_to_pad", "--object", "probecase")
+    assert got["ok"] and got["recipe"] == "probecase_to_pad" and got["status"]["status"] == "draft"
+    assert library.recipe("probecase_to_pad")["says"][0] == "把耳机盒放到垫子上"
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", str(files[4]))
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1800")
+    rt("run", "start", "--recipe", "probecase_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    assert [o["result"]["status"] for o in outs] == ["succeeded"] * 3, outs
+    sent = [json.loads(line)["words"][0] for line in (RunLog.current().dir / "p2" / "commands.jsonl").read_text().splitlines()]
+    assert [w for w in sent if w != "rtstate"] == ["park", "rtlocate", "hover", "pick"]
+
+
+@has_p2
+def test_photo_goes_to_the_view_pose_first_and_never_moves_without_consent(fake, teach, sandbox, monkeypatch):
+    import shutil
+
+    pts, files, empty = teach
+    shutil.copy2(empty, sandbox / "lib/scenes/desk_v1/empty_start.png")
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", str(files[0]))
+    be = capture.backend(fake)
+    assert be.view("pad").status.value == "succeeded" and be.arm_state()["pose"] == "start"     # 像今天真机那样：停在起始姿势，夹爪在起点区上方
+    n = len(words(be))
+    got = capture.capture_photo(fake, "probecase", "start", confirm=None)                       # 真机上没带 --allow-motion
+    assert not got["ok"] and "--allow-motion" in got["error"]
+    got = capture.capture_photo(fake, "probecase", "start", confirm=lambda q: False)
+    assert not got["ok"] and got["stopped_at"] == "view"
+    assert set(words(be)[n:]) == {"rtstate"} and not (sandbox / "lib/objects/probecase").exists()   # 没动、没说话、没拍、库里没东西
+    got = capture.capture_photo(fake, "probecase", "start", confirm=YES, shots=2, names=["耳机盒"])
+    if got.get("need_pick"):
+        pytest.skip("这张存档照片里不止一块变化，连拍在第一张就停下等人选（这本身是对的）")
+    assert got["ok"] and got["photos"] == 2 and len(got["shots"]) == 2
+    assert words(be)[n + 2:] == ["rtstate", "park", "rtsay", "rtsnap", "rtsay", "rtsay", "rtsnap", "rtsay"]
+
+
+@has_p2
+def test_register_runs_both_regions_in_one_go_and_reports_what_it_could_not_get(fake, teach, sandbox, monkeypatch):
+    import shutil
+
+    pts, files, empty = teach
+    for region in ("start", "pad"):
+        shutil.copy2(empty, sandbox / f"lib/scenes/desk_v1/empty_{region}.png")
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", str(files[0]))        # 假相机永远是这一张：药盒在起点区，垫子上什么都没有
+    assert "没有开始" in capture.register_object(fake, "probecase", ["测试盒"], lambda q: False)["error"]
+    asked = []
+    got = capture.register_object(fake, "probecase", ["测试盒"], lambda q: asked.append(q) or True,
+                                  shots={"start": 2, "pad": 0}, keep_empty=True)
+    assert len(asked) == 1 and got["ok"]                          # 只在开头问一次
+    assert got["regions"] == {"start": dict(wanted=2, accepted=2, tries=2, last_error=None)} and got["photos"] == 2
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", str(empty))            # 桌上什么都没有：认不出，重试两次后如实报，不硬收
+    got = capture.register_object(fake, "probecase", None, YES, shots={"start": 1, "pad": 1}, keep_empty=True)
+    assert not got["ok"] and got["regions"]["start"]["accepted"] == 0 and got["regions"]["start"]["tries"] == 3
+    assert got["regions"]["pad"]["accepted"] == 0 and got["photos"] == 2 and got["arm_left_at"] == "start"
+    sent = words(capture.backend(fake))
+    assert sent.count("rtsnap") == 8 and "start" in sent
+
+
+def test_capture_needs_a_camera_backend(rt):
+    with pytest.raises(SystemExit, match="mock 后端没有相机"):
+        rt("capture", "empty", "--region", "start")
+
+
+@has_p2
+def test_real_capture_needs_the_owner_switch_and_allow_motion(rt, monkeypatch):
+    monkeypatch.setenv("RT_BACKEND", "p2")
+    with pytest.raises(SystemExit, match="RT_ALLOW_HARDWARE"):
+        rt("capture", "empty", "--region", "start")
+    with pytest.raises(SystemExit, match="--allow-motion"):
+        rt("capture", "touch")
+
+
+# ---- 抓取位到桌面的差量 ----
+@has_p2
+def test_touch_steps_down_records_delta_and_returns(fake, sandbox):
+    got = capture.touch_point(fake, YES, keys="down\ndown\ndown\nup\nsave\n")
+    assert got["ok"] and got["saved"] and got["k"] == pytest.approx(0.08) and got["point"] == 1 and got["recovered"], got
+    be = capture.backend(fake)
+    assert words(be) == ["rtstate", "look", "hover", "descend", "rttouch", "recover"]
+    rec = json.loads((sandbox / "lib/scenes/desk_v1/table_touch.jsonl").read_text())
+    down = np.array(rec["touch_cmd"]) - np.array(rec["grasp_cmd"])
+    assert np.allclose(down[:5], -0.08 * np.array(rec["up"][:5]), atol=0.51) and down[5] == 0        # 沿"往上"的反方向走了 0.08 个 UP，夹爪没动
+    assert [s["k"] for s in rec["steps"]] == [0.04, 0.08, 0.12, 0.08] and got["summary"]["points"] == 1
+    assert be.arm_state()["pose"] == "park"
+
+    got = capture.touch_point(fake, YES, keys="down\nquit\n")                      # 放弃：不记，照样回去
+    assert got["ok"] and not got["saved"] and got["summary"]["points"] == 1
+
+
+@has_p2
+def test_touch_refuses_beyond_its_depth_limit_and_without_consent(fake, sandbox):
+    got = capture.touch_point(fake, YES, keys="down\ndown\ndown\nsave\n", flags=("--touch-max", "0.04"))
+    assert got["saved"] and got["k"] == pytest.approx(0.04)                         # 第 2、3 步被拒绝，没有夹到上限继续走
+    be = capture.backend(fake)
+    n = len(words(be))
+    asked = []
+    got = capture.touch_point(fake, lambda q: asked.append(q) or "hover" not in q, keys="down\nsave\n")
+    assert not got["ok"] and got["stopped_at"] == "hover" and words(be)[n:] == ["rtstate", "look"]     # 没同意就没发 hover
+    r = be._cmd("rttouch", sandbox / "x.json", stdin="down\nsave\n")
+    assert not r["ok"] and "descend" in r["error"] and not (sandbox / "x.json").exists()               # 不在抓取位不量
+
+
+@has_p2
+def test_touch_backs_off_when_the_table_pushes_back(fake, sandbox):
+    be = capture.backend(fake)
+    for w in ("look", "hover", "descend"):
+        r = be._cmd(w)
+        assert r["ok"], r
+    floor = r["joints"][1] - 6                 # 假桌面：肩关节读数最多比抓取位低 6 计数
+    r = be._cmd("rttouch", sandbox / "t.json", stdin="down\ndown\ndown\ndown\nsave\n",
+                flags=("--fake-shoulder-floor", floor, "--touch-push-stop", 3))
+    rec = json.loads((sandbox / "t.json").read_text())
+    assert r["ok"] and r["backed_off"] and rec["steps"][2]["push"] > 3 and rec["steps"][3].get("backed_off")
+    assert max(s["k"] for s in rec["steps"]) == pytest.approx(0.12) and rec["touch_read"][1] == floor      # 顶住后没有继续往下压
+
+
+@has_p2
+def test_auto_touch_finds_the_table_by_itself_and_stops_pressing(fake, sandbox):
+    """自动量桌面：假桌面让肩关节读数降不下去，rtguard 落后量一超过门槛就停，回抓取位，记下碰到的深度。"""
+    be = capture.backend(fake)
+    x, y = capture.touch_spots(fake)[0]
+    for w in (("rtaim", x, y, 89.0), ("hover",), ("descend",)):
+        r = be._cmd(*w, flags=("--grasp-k", 0))
+        assert r["ok"], r
+    grasp = r["joints"]
+    floor = grasp[1] - 20                 # 假桌面在抓取位下面 20 计数（肩），约 0.2 个 UP
+    r = be._cmd("rtguard", sandbox / "g.json", flags=("--grasp-k", 0, "--fake-shoulder-floor", floor, "--touch-step", 0.03, "--touch-push-stop", 8))
+    rec = json.loads((sandbox / "g.json").read_text())
+    assert r["ok"] and r["contact"] and r["at"] == "grasp" and abs(r["k"] - 0.2) < 0.04, r
+    assert rec["steps"][-1]["push"] > 8 and all(s["push"] <= 8 for s in rec["steps"][:-1])       # 一过门槛就停，没有再往下压
+    assert rec["touch_cmd"][1] >= floor - 8 - 4 and max(abs(a - b) for a, b in zip(r["joints"][:5], grasp[:5])) <= 2
+
+    r = be._cmd("rtguard", sandbox / "n.json", flags=("--grasp-k", 0, "--touch-max", 0.09))                # 没有桌面：走到上限，报没碰到，回去
+    assert r["ok"] and r["contact"] is False and r["reason"] == "max_depth" and r["k_trigger"] == pytest.approx(0.08)      # 每步 0.04，不越过上限
+
+
+@has_p2
+def test_auto_touch_can_stay_at_contact_lifted_a_little(fake, sandbox):
+    be = capture.backend(fake)
+    x, y = capture.touch_spots(fake)[0]
+    for w in (("rtaim", x, y, 89.0), ("hover",), ("descend",)):
+        r = be._cmd(*w, flags=("--grasp-k", 0))
+    floor = r["joints"][1] - 20
+    r = be._cmd("rtguard", sandbox / "s.json", flags=("--grasp-k", 0, "--fake-shoulder-floor", floor, "--touch-push-stop", 8,
+                                                      "--guard-stay", "--guard-lift", 0.04))
+    assert r["ok"] and r["at"] == "contact" and r["k_hold"] == pytest.approx(r["k"] - 0.04) and r["joints"][1] > floor      # 停在桌面上方一点
+
+
+@has_p2
+def test_touch_auto_one_point_records_and_parks(fake, sandbox):
+    got = capture.touch_auto(fake, 1, YES, flags=("--touch-max", 0.06))               # 假模式没有桌面：没碰到就不记
+    assert got["ok"] and got["contact"] is False and got["recovered"] and got["summary"]["points"] == 0
+    be = capture.backend(fake)
+    assert words(be)[-5:] == ["rtaim", "hover", "descend", "rtguard", "recover"] and be.arm_state()["pose"] == "park"
+    assert not capture.touch_auto(fake, 9, YES)["ok"]
+    assert capture.touch_auto(fake, 2, lambda q: False)["stopped_at"] == "confirm"
+
+
+# ---- 遥操作限力、示范读数 ----
+@has_p2
+def test_grip_lead_only_lowers_the_gripper_command_and_only_for_teleop(tmp_path):
+    def launch(*flags_and_words):
+        done = subprocess.run([str(PY), str(LAUNCHER), "--p2-root", str(ROOT), "--out", str(tmp_path / "o"), "--fake", *flags_and_words],
+                              capture_output=True, text=True, timeout=60)
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    r = launch("--fake-grip-stop", "1500", "--grip-lead", "40", "--", "rtleadprobe")
+    assert r["asked"] == 2100 and r["written"] == r["read"] + 40
+    assert "只能用于 teleop" in launch("--grip-lead", "40", "--", "pick")["error"]
+
+
+@has_p2
+def test_demo_asks_before_each_motion_and_stops_when_declined(fake, sandbox):
+    """遥操作那一步本身在假模式里跑不了（没有假主臂）；这里只测到它之前：先问、不同意就不发命令。"""
+    got = capture.record_demo(fake, "medbox_a", lambda q: "开始录" not in q)
+    be = capture.backend(fake)
+    assert not got["ok"] and got["stopped_at"] == "teleop" and words(be) == ["rtstate", "start"]
+    got = capture.record_demo(fake, "medbox_a", lambda q: False)        # 已经在起始姿势：只剩"开始录"这一问
+    assert got["stopped_at"] == "teleop" and words(be) == ["rtstate", "start", "rtstate"]
+
+
+def write_log(path, rows):
+    path.write_text("".join(f"{t:.4f} {k} {' '.join(str(int(v)) for v in q)}\n" for t, k, q in rows))
+
+
+def test_demo_summary_reads_grasp_hold_and_release(tmp_path):
+    rows, t = [], 100.0
+    home, grasp, place = [2057, 1767, 1522, 2210, 2065], [2000, 1600, 1500, 2100, 2065], [1700, 1650, 2500, 2850, 1600]
+
+    def hold(pose, cmd_g, read_g, seconds):
+        nonlocal t
+        for _ in range(int(seconds * 50)):
+            rows.append((t, "w", [*pose, cmd_g]))
+            rows.append((t + 0.005, "r", [*pose, read_g]))
+            t += 0.02
+
+    hold(home, 1198, 1200, 1.0)
+    hold(grasp, 1198, 1200, 1.0)
+    for g in range(1200, 1500, 15):             # 合爪：读数跟着走，到 1500 被物体顶住
+        hold(grasp, g + 60, g, 0.02)
+    hold(grasp, 1525, 1500, 1.0)
+    hold(place, 1525, 1500, 2.0)
+    for g in range(1500, 1200, -30):
+        hold(place, g, g, 0.02)
+    hold(place, 1198, 1200, 1.0)
+    write_log(tmp_path / "j.txt", rows)
+    s = demo.summarise(tmp_path / "j.txt")
+    assert s["ok"] and s["hold_reading"] == 1500 and s["hold_command"] == 1525 and s["gripper_open"] == 1200
+    assert s["grasp_joints"] == grasp and s["release_joints"] == place
+
+    write_log(tmp_path / "open.txt", [r for r in rows if r[2][5] <= 1201][:200])
+    assert "没有合过" in demo.summarise(tmp_path / "open.txt")["error"]
+
+
+@has_p2
+def test_demo_summary_matches_what_project_two_logged():
+    ep = ROOT / "data/pad_script_raw/ep_0000"
+    if not ep.exists():
+        pytest.skip("没有存档的示范")
+    s = demo.summarise(ep / "joints.txt")
+    assert s["ok"] and abs(s["hold_reading"] - json.loads((ep / "meta.json").read_text())["grip"]["reading"]) <= 3
+
+
+# ---- 示范给的高度差量 ----
+@has_p2
+def test_demo_height_offsets_change_grasp_and_place_height_and_are_refused_out_of_range(fake, sandbox):
+    be = capture.backend(fake)
+
+    def grasp_joints(*flags):
+        for w in ("park", "look", "hover"):
+            assert be._cmd(w, flags=flags)["ok"]
+        r = be._cmd("descend", flags=flags)
+        assert r["ok"], r
+        assert be._cmd("recover", flags=flags)["ok"]
+        return np.array(r["joints"][:5], float)
+
+    base, up = grasp_joints(), np.array([0, 102, 5, 88, 0], float)        # 项目二起点区的"往上"（robot.UP）
+    high = grasp_joints("--grasp-k", "0.35")
+    assert np.allclose(high - base, 0.35 * up, atol=1.01)                 # 抓取位正好高 0.35 个 UP，别的没变
+    r = be._cmd("hover", flags=("--grasp-k", "2.0"))
+    assert not r["ok"] and r.get("refused_by") == "rt_launcher" and "范围" in r["error"]
+
+
+@has_p2
+def test_fit_writes_grasp_and_place_height_from_a_demo(fake, sandbox):
+    import yaml
+
+    od = sandbox / "lib/objects/probecase"
+    od.mkdir()
+    (od / "object.yaml").write_text(yaml.safe_dump(dict(schema_version=1, id="probecase", names=["测试盒"], grip={"mode": "force"})))
+    assert "还没有示范" in capture.fit_demo(fake, "probecase")["error"]
+    pts = [json.loads(line) for line in (ROOT / "agent/calibration/teach_points.jsonl").read_text().splitlines()]
+    p1 = pts[0]
+    up = np.array([0, 102, 5, 88], float)
+    demo_grasp = [int(round(v)) for v in np.array(p1["grasp"][:4], float) + 0.4 * up] + [int(p1["grasp"][4])]
+    (od / "demo.json").write_text(json.dumps(dict(
+        grasp_joints=demo_grasp, release_joints=demo_grasp, hold_reading=1800, recorded="2026-12-06T00:00:00",
+        located_px=dict(x=p1["box"]["center_ref"][0], y=p1["box"]["center_ref"][1], yaw=p1["box"]["angle_ref"]))))
+    got = capture.fit_demo(fake, "probecase")
+    # 手教点 1 上抬 0.4 个 UP。读回来不是正好 0.4：手教表是 26 个点的拟合，它在自己的手教点上高度就差 ±0.2 个 UP（标准差 0.21）
+    assert got["ok"] and abs(got["grasp_k"] - 0.4) < 0.25 and got["place_k"] == pytest.approx(got["grasp_k"] + 0.1)
+    saved = yaml.safe_load((od / "object.yaml").read_text())
+    assert saved["grasp"]["k_up"] == got["grasp_k"] and saved["grasp"]["hold_reading"] == 1800 and saved["place"]["k_up"] == got["place_k"]
+    # 软材质：不合到示范的指令，改用限力合爪
+    saved.update(material="soft")
+    (od / "object.yaml").write_text(yaml.safe_dump(saved, allow_unicode=True, sort_keys=False))
+    assert capture.fit_demo(fake, "probecase")["ok"]
+    assert yaml.safe_load((od / "object.yaml").read_text())["grip"]["mode"] == "limited"
+
+
+def test_material_is_written_into_the_object_library(sandbox):
+    import yaml
+
+    od = sandbox / "lib/objects/probecase"
+    od.mkdir()
+    (od / "object.yaml").write_text("# 手写的注释\nschema_version: 1\nid: probecase\nnames:\n- 测试盒\n- box\ngrip: {mode: force}\n")
+    assert capture.set_material("probecase", "plastic") == "plastic" and capture.set_material("probecase", "metal") == "metal"       # 改写不重复
+    text = (od / "object.yaml").read_text()
+    y = yaml.safe_load(text)
+    assert y["material"] == "metal" and y["names"] == ["测试盒", "box"] and text.startswith("# 手写的注释") and text.count("material:") == 1
+    with pytest.raises(SystemExit):
+        capture.set_material("probecase", "wood")

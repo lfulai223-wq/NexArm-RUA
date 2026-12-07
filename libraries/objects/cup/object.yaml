@@ -1,0 +1,57 @@
+schema_version: 1
+id: cup
+names:
+- 杯子
+- cup
+material: metal        # 金属
+registered:
+  scene: desk_v1
+  date: '2026-12-06'
+  by: rt capture
+  demo: '2026-12-06T20:12:40'
+  pose_note: 示范只录了立着的；躺着的用规则（见 poses），倒扣的没有抓法
+detect:
+  method: register_diff
+align:
+  mode: none
+grip:
+  mode: width
+  cap: 1858
+  judge: lead
+  source: demo
+stats:
+  attempts: 0
+  successes: 0
+  last_failure: null
+grasp:
+  k_up: 0.35
+  hold_reading: 1818
+  source: demo
+  residual_counts:
+  - -13
+  - 22
+  - -24
+  - -24
+place:
+  k_up: 0.45
+  rule: grasp_k + 余量
+  demo_release_k: 0.717
+  demo_release_residual:
+  - 2
+  - -9
+  - -69
+  - -100
+shape:
+  yaw_free: true
+
+poses:
+  upright: {}
+  lying:
+    grasp:
+      mode: guarded
+      start_k: 0.35
+      source: rule
+      note: 本人 2026-12-06 定：没有示范的姿态不用固定高度，往下探到碰到（桌面或物体）就停、抬一点再合爪。开始高度 0.35 是真机第二次运行时在躺着的杯子上方到过、没有碰到的高度
+    place:
+      k_up: 0.0
+      note: 松手高度没有依据（搬运是项目二的一整条命令，中途插不进往下探）。夹的时候指尖贴着桌面，所以松手时离垫子大约有 1–2 cm

@@ -11,5 +11,5 @@ p2:                        # 项目二适配器（只读使用，输出全部改
   source: {commit: 59d00d0, note: "工作区另有 7 个未提交文件，2026-12-06；本人打 tag 后改成 tag"}
   # 从臂肩关节舵机现在是不是装反的（项目一 follower_shoulder.json 里 c 不为 null）。
   # true：必须有换算；false：必须没有换算；null：没确认，真机后端拒绝启动。
-  follower_shoulder_flipped: null     # 待本人确认（12-05 装反，会不会装回去没定）
+  follower_shoulder_flipped: true     # 本人 2026-12-06 确认：现在是装反的。换算在项目一的串口层（follower_shoulder.json，c = 4070）；舵机装回去时改成 false
   command_timeout_s: 120              # 沿用项目二 CommandRunner 的默认值

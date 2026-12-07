@@ -1,0 +1,45 @@
+schema_version: 1
+id: plush
+names:
+- 毛绒挂件
+- 挂件
+- 毛绒玩具
+- plush charm
+material: soft
+registered:
+  scene: desk_v1
+  date: '2026-12-06'
+  by: rt capture
+  demo: '2026-12-06T23:42:10'
+detect:
+  method: register_diff
+align:
+  mode: none
+grip:
+  mode: limited
+  source: demo
+  demo_command: 2100
+stats:
+  attempts: 0
+  successes: 0
+  last_failure: null
+grasp:
+  k_up: 0.01
+  hold_reading: 2073
+  source: demo
+  residual_counts:
+  - -26
+  - 36
+  - -47
+  - -40
+place:
+  k_up: 0.11
+  rule: grasp_k + 余量
+  demo_release_k: -0.294
+  demo_release_residual:
+  - 26
+  - 17
+  - 56
+  - 32
+shape:
+  yaw_free: true

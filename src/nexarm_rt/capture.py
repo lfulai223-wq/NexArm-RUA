@@ -1,0 +1,613 @@
+"""登记用的采集：空桌面照片、物体照片（1–3 张）、抓取位到桌面的差量、一条示范。
+
+都通过项目二适配器的启动器（backends/p2_launch.py）拍照和动机械臂，所以只在 p2（真机）和 p2fake（假串口假相机）后端上能用。
+拍照（empty、photo）的固定流程（本人 2026-12-06 定）：先确认机械臂在这个区域的拍照姿态（起点区是停放位），不在就先过去（会动，先问）；
+到位后语音提示摆物体、等几秒让手离开画面，再拍；拍完语音报结果。所以拍照也会开串口读姿态（项目二的 Arm() 一打开就上力矩）。
+touch 和 demo 会动，每条会动的命令先问一次。
+
+采集记录落在 runs/capture/<日期>/；确认过的结果写进库：
+  libraries/scenes/<场景>/empty_<区域>.png          空桌面（做差的底图）
+  libraries/scenes/<场景>/table_touch.jsonl         每个点"抓取位 → 指尖碰桌面"的关节差
+  libraries/objects/<物体>/object.yaml、appearance.npz、registration.json、photos/、demo.json
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import time
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+import yaml
+
+from . import config, demo, library, register
+from .backends.p2 import P2Backend
+from .contracts import NAME_RE
+
+TELEOP_GRIP_LEAD = 40      # 硬物体录示范：从臂夹爪指令最多比读数多这么多（项目二 gripfollow 12-04 上机用的 GRIPFOLLOW_LEAD）
+PHOTO_DELAY_S = 5.0        # 语音提示之后等这么久再拍，让手离开画面（初值，没有实测依据）
+TOUCH_POINTS = 5           # 本人 12-06 定：补 5 个点的差量
+
+
+def session() -> Path:
+    d = config.runs_dir() / "capture" / f"{datetime.now():%Y%m%d}"
+    (d / "img").mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def backend(scene: dict) -> P2Backend:
+    name = config.backend_name()
+    if name not in ("p2", "p2fake"):
+        raise SystemExit("采集要用真相机 / 真机械臂（RT_BACKEND=p2）或假模式（RT_BACKEND=p2fake）；mock 后端没有相机")
+    if name == "p2" and not config.hardware_allowed():
+        raise SystemExit("真机后端需要本人在自己的终端里设 RT_ALLOW_HARDWARE=1")
+    return P2Backend(session(), scene, fake=name == "p2fake")
+
+
+def _log(kind: str, **kw) -> None:
+    with (session() / "capture.jsonl").open("a") as f:
+        f.write(json.dumps(dict(t=datetime.now().isoformat(timespec="seconds"), kind=kind, **kw), ensure_ascii=False) + "\n")
+
+
+def _snap(be: P2Backend, tag: str) -> tuple[dict, Path]:
+    path = session() / "img" / f"{datetime.now():%H%M%S}_{tag}.png"
+    r = be._cmd("rtsnap", "front", path)
+    return r, path
+
+
+def _roi(scene: dict, region: str, affine) -> np.ndarray | None:
+    """区域范围（基准画面的像素）换到当前相机画面里。没有相机对齐就不限范围。"""
+    if affine is None:
+        return None
+    inv = cv2.invertAffineTransform(np.asarray(affine, float))
+    pts = np.array(register.padded_box(scene["regions"][region]["bounds_px"]), float)
+    return pts @ inv[:, :2].T + inv[:, 2]
+
+
+def _camera_problem(r: dict) -> str | None:
+    if not r.get("ok"):
+        return str(r.get("error", "拍照失败"))
+    if (r.get("camera_check") or {}).get("status") == "moved":
+        return f"支架相机相对项目二的基准照片挪了 {r['camera_check'].get('shift_px')} px（手教表会失效）：先把相机调回原位"
+    return None
+
+
+def _say(be: P2Backend, text: str) -> None:
+    """语音提示（项目二的 voice.say：朗读完才返回，同时弹桌面通知）。说不出来不算错。"""
+    be._cmd("rtsay", text)
+
+
+def _region_name(scene: dict, region: str) -> str:
+    return str(scene["regions"][region].get("summary") or region).split("（")[0]
+
+
+def ensure_view(be: P2Backend, scene: dict, region: str, confirm) -> dict | None:
+    """拍某个区域之前：机械臂要在这个区域的拍照姿态。已经在就不动；不在就问一次再过去。返回 None 表示到位，否则是要报给人的结果。
+
+    confirm 是 None 表示这次调用不许动（真机上没带 --allow-motion）。
+    """
+    want = scene["regions"][region]["view_pose"]
+    st = be.arm_state()
+    if not st.get("ok"):
+        return _stop("state", st.get("detail") or {})
+    if st["pose"] == want:
+        return None
+    route = "park → start" if want == "start" else "park"
+    if confirm is None:
+        return dict(ok=False, stopped_at="view", error=f"机械臂现在在 {st['pose']}，拍{_region_name(scene, region)}要先去 {want}：加 --allow-motion 让它过去（会先问一次）")
+    if not confirm(f"机械臂现在在 {st['pose']}，拍{_region_name(scene, region)}要先去 {want}（项目二命令 {route}）。可以动吗？"):
+        return dict(ok=False, stopped_at="view", error=f"机械臂不在 {want}，没有同意移动，没有拍")
+    out = be.view(region)
+    if out.status.value != "succeeded":
+        return dict(ok=False, stopped_at="view", status=out.status.value, error=out.reason, detail=out.detail,
+                    next="机械臂停在当前位置、保持力矩。先看一眼机械臂，再 rt capture state")
+    return None
+
+
+def _wait(be: P2Backend, delay: float) -> None:
+    if not be.fake and delay > 0:
+        time.sleep(delay)
+
+
+# ---- 空桌面 ----
+def capture_empty(scene: dict, region: str, replace: bool = False, confirm=None, delay: float = PHOTO_DELAY_S) -> dict:
+    dest = config.lib_dir() / "scenes" / scene["id"] / f"empty_{region}.png"
+    if dest.exists() and not replace:
+        return dict(ok=False, error=f"已经有 {dest.name}（{datetime.fromtimestamp(dest.stat().st_mtime):%m-%d %H:%M} 拍的）；要重拍加 --replace，旧的会留一份")
+    be = backend(scene)
+    bad = ensure_view(be, scene, region, confirm)
+    if bad:
+        return bad
+    where = _region_name(scene, region)
+    _say(be, f"拍空的{where}。请把{where}清空，手拿开，{delay:.0f} 秒后拍照")
+    _wait(be, delay)
+    r, path = _snap(be, f"empty_{region}")
+    bad = _camera_problem(r)
+    _log("empty", region=region, result=r, installed=bad is None)
+    if bad:
+        _say(be, "没拍成，请回电脑看原因")
+        return dict(ok=False, error=bad, photo=str(path) if r.get("ok") else None)
+    if dest.exists():
+        shutil.move(dest, dest.with_name(f"empty_{region}.{datetime.fromtimestamp(dest.stat().st_mtime):%Y%m%d_%H%M%S}.png"))
+    shutil.copy2(path, dest)
+    _say(be, f"空的{where}拍好了")
+    return dict(ok=True, region=region, installed=str(dest), photo=str(path), camera_check=r.get("camera_check"), align_source=r.get("align_source"),
+                brightness=r.get("brightness"), check="打开这张图看一眼：这个区域里应该什么都没有，机械臂不挡着它")
+
+
+# ---- 物体照片 ----
+def _objdir(oid: str) -> Path:
+    if not NAME_RE.match(oid):
+        raise SystemExit(f"物体名只能是小写字母开头、小写字母数字下划线：{oid!r}")
+    return config.lib_dir() / "objects" / oid
+
+
+def _reg(oid: str) -> dict:
+    p = _objdir(oid) / "registration.json"
+    return json.loads(p.read_text()) if p.exists() else {"photos": []}
+
+
+def _fp_public(c: dict) -> dict:
+    return dict(center=[round(v, 1) for v in c["center"]], angle=round(c["angle"], 1), length=round(c["length"], 1),
+                width=round(c["width"], 1), area=round(c["area"]))
+
+
+def capture_photo(scene: dict, oid: str, region: str, pick: int | None = None, names: list[str] | None = None,
+                  confirm=None, shots: int = 1, delay: float = PHOTO_DELAY_S, auto: bool = False) -> dict:
+    """拍物体照片登记外观。流程：机械臂到拍照姿态 → 语音提示摆物体 → 等几秒 → 拍 → 和空桌面做差 → 语音报结果；shots 张连着拍。
+
+    范围里只有一块变化就直接收下；有几块就停下，画出编号，让人回电脑用 --pick 选（不重拍、不动机械臂）。
+    """
+    odir = _objdir(oid)
+    if (odir / "object.yaml").exists() and not (odir / "registration.json").exists():
+        return dict(ok=False, error=f"{oid} 已经在库里，但不是用照片登记的（例如项目二的药盒），不在这里改")
+    pend_p = session() / f"pending_{oid}.json"
+    if pick is not None:
+        if not pend_p.exists():
+            return dict(ok=False, error="没有等着选的照片：先不带 --pick 拍一张")
+        pend = json.loads(pend_p.read_text())
+        return _process_photo(scene, oid, pend["region"], Path(pend["photo"]), pend["affine"], pick, names)
+    if not (config.lib_dir() / "scenes" / scene["id"] / f"empty_{region}.png").exists():
+        return dict(ok=False, error=f"先拍空桌面：rt capture empty --region {region}")
+    be = backend(scene)
+    bad = ensure_view(be, scene, region, confirm)
+    if bad:
+        return bad
+    name = (names or (library.obj(oid).get("names") if (odir / "object.yaml").exists() else None) or [oid])[0]
+    where, got, taken = _region_name(scene, region), None, []
+    for _ in range(max(1, shots)):
+        n = len(_reg(oid)["photos"]) + 1
+        _say(be, f"第 {n} 张。请把{name}放到{where}，" + ("换个位置和朝向，" if n > 1 else "") + f"手拿开，{delay:.0f} 秒后拍照")
+        _wait(be, delay)
+        r, path = _snap(be, oid)
+        bad = _camera_problem(r)
+        _log("photo", object=oid, region=region, result=r)
+        if bad:
+            _say(be, "没拍成，请回电脑看原因")
+            got = dict(ok=False, error=bad)
+            break
+        got = _process_photo(scene, oid, region, path, r.get("affine"), None, names)
+        taken.append({k: got.get(k) for k in ("ok", "accepted", "photos", "footprint", "found_back", "overlay", "error") if k in got})
+        if got.get("accepted"):
+            _say(be, f"第 {n} 张拍好了")
+        else:
+            if auto:                     # 一气呵成的流程里不让人回电脑：这张不算，由调用方提示重摆
+                pend_p.unlink(missing_ok=True)
+            else:
+                _say(be, "画面里不止一块变化，请回电脑上选" if got.get("need_pick") else f"没有找到{name}，请回电脑看一下")
+            break
+    return got if shots <= 1 else dict(got, shots=taken)
+
+
+def _process_photo(scene: dict, oid: str, region: str, path: Path, affine, pick: int | None, names: list[str] | None) -> dict:
+    """一张已经拍好的照片：和空桌面做差、（必要时按编号）选出物体那一块、收进库、重建外观、自查。"""
+    odir = _objdir(oid)
+    pend_p = session() / f"pending_{oid}.json"
+    empty_p = config.lib_dir() / "scenes" / scene["id"] / f"empty_{region}.png"
+    img, empty = cv2.imread(str(path)), cv2.imread(str(empty_p))
+    roi = _roi(scene, region, affine)
+    cands = register.candidates(img, empty, roi)
+    over = img.copy()
+    if roi is not None:
+        cv2.polylines(over, [roi.astype(np.int32)], True, (255, 0, 255), 1)
+    for i, c in enumerate(cands, 1):
+        cv2.drawContours(over, [c["contour"]], -1, (0, 255, 0), 2)
+        cv2.putText(over, str(i), (int(c["center"][0]) - 6, int(c["center"][1]) + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+    over_p = path.with_name(path.stem + "_blobs.png")
+    cv2.imwrite(str(over_p), over)
+    listing = [dict(n=i, **_fp_public(c)) for i, c in enumerate(cands, 1)]
+    if not cands:
+        return dict(ok=False, error="和空桌面比没有找到变化：物体在不在这个区域里、灯光变没变、空桌面是不是该重拍", photo=str(path), overlay=str(over_p))
+    if pick is None and len(cands) > 1:
+        pend_p.write_text(json.dumps(dict(photo=str(path), affine=affine, region=region)))
+        return dict(ok=True, accepted=False, need_pick=True, candidates=listing, overlay=str(over_p),
+                    next=f"看 overlay 里的编号，然后 rt capture photo --object {oid} --pick N（不会重拍）")
+    if pick is not None and not 1 <= pick <= len(cands):
+        return dict(ok=False, error=f"--pick 要在 1–{len(cands)} 之间", candidates=listing, overlay=str(over_p))
+    c = cands[(pick or 1) - 1]
+    pend_p.unlink(missing_ok=True)
+
+    # 收下：照片、这一张的轮廓数据、重建外观
+    reg = _reg(oid)
+    (odir / "photos").mkdir(parents=True, exist_ok=True)
+    n = len(reg["photos"]) + 1
+    shutil.copy2(path, odir / "photos" / f"{n:02d}.png")
+    reg["scene"] = scene["id"]
+    reg["photos"].append(dict(file=f"photos/{n:02d}.png", time=datetime.now().isoformat(timespec="seconds"), region=region, affine=affine,
+                              **{k: c[k] for k in ("center", "angle", "length", "width", "area")}, hist=[float(v) for v in c["hist"]]))
+    (odir / "registration.json").write_text(json.dumps(reg, ensure_ascii=False))
+    fps = [dict(p, hist=np.asarray(p["hist"], np.float32)) for p in reg["photos"]]
+    app = register.build_appearance(fps)
+    register.save_appearance(odir / "appearance.npz", app)
+    if not (odir / "object.yaml").exists():
+        (odir / "object.yaml").write_text(yaml.safe_dump(dict(
+            schema_version=1, id=oid, names=names or [oid],
+            registered=dict(scene=scene["id"], date=f"{datetime.now():%Y-%m-%d}", by="rt capture", demo=None),
+            detect={"method": "register_diff"},
+            align={"mode": "none"},          # 不读尺对正，直接下降：只适用于夹持方向比药盒宽面窄得多的物体（见 docs/roadmap.md 2026-12-06）
+            grip={"mode": "force"},          # 合到顶住为止再多压一点；软的物体要改成 {mode: width, cap: N}
+            stats=dict(attempts=0, successes=0, last_failure=None)), allow_unicode=True, sort_keys=False))
+    # 自查：用新的外观回头找每一张登记照片，都应该找回同一块
+    back = 0
+    for ph in reg["photos"]:
+        ph_empty = cv2.imread(str(config.lib_dir() / "scenes" / scene["id"] / f"empty_{ph['region']}.png"))     # 每张和它那个区域的空桌面比
+        got = register.locate(cv2.imread(str(odir / ph["file"])), ph_empty, app, _roi(scene, ph["region"], ph["affine"]))
+        back += bool(got is not None and np.hypot(got["center"][0] - ph["center"][0], got["center"][1] - ph["center"][1]) < 5)
+    # 会不会和库里别的照片登记的物体混：它们的外观也认这一块吗
+    confusable = []
+    for other in sorted(p.parent.name for p in (config.lib_dir() / "objects").glob("*/appearance.npz")):
+        if other != oid and register.match(c, dict(np.load(config.lib_dir() / "objects" / other / "appearance.npz")))["match"]:
+            confusable.append(other)
+    _log("photo_accepted", object=oid, n=n, footprint=_fp_public(c), found_back=back, confusable=confusable)
+    return dict(ok=True, accepted=True, object=oid, photos=n, footprint=_fp_public(c), overlay=str(over_p),
+                size_range_px=dict(length=[round(v, 1) for v in app["length"]], width=[round(v, 1) for v in app["width"]]),
+                found_back=f"{back}/{n}", confusable_with=confusable,
+                next="换个位置和朝向再拍一张（一共 1–3 张）" if n < 3 else "照片够了")
+
+
+# ---- 一气呵成的登记：每个区域先拍空的，再拍几张物体 ----
+REGISTER_RETRIES = 2       # 一张没认出来（没找到，或不止一块变化）时，语音提示重摆，最多再试这么多次
+
+
+def register_object(scene: dict, oid: str, names: list[str] | None, confirm, shots: dict | None = None,
+                    delay: float = PHOTO_DELAY_S, keep_empty: bool = False) -> dict:
+    """本人 2026-12-06 定的自动流程：起点区几张、放置垫几张，全程语音提示，人不用回电脑。
+
+    每个区域：机械臂去拍照姿态 → 语音让人清空 → 拍空的 → 每张语音让人摆物体 → 拍 → 报结果；没认出来就提示重摆。
+    会动机械臂（停放位、起始姿势）。只在开头问一次，中间不再问；每次动之前项目二自己会语音播报。
+    """
+    shots = {r: n for r, n in (shots or {"start": 3, "pad": 3}).items() if n > 0}
+    odir = _objdir(oid)
+    if (odir / "object.yaml").exists() and not (odir / "registration.json").exists():
+        return dict(ok=False, error=f"{oid} 已经在库里，但不是用照片登记的，不在这里改")
+    if not shots:
+        return dict(ok=False, error="两个区域的张数都是 0")
+    plan = "，".join(f"{_region_name(scene, r)} {n} 张" for r, n in shots.items())
+    if confirm is None:
+        return dict(ok=False, error="这套流程会动机械臂：真机上要带 --allow-motion")
+    if not confirm(f"登记 {oid}：{plan}。机械臂会自己去停放位、起始姿势，中间不再问，全程语音提示。开始吗？"):
+        return dict(ok=False, error="没有开始，机械臂没动")
+    be, yes = backend(scene), (lambda _q: True)
+    name = (names or (library.obj(oid).get("names") if (odir / "object.yaml").exists() else None) or [oid])[0]
+    report = {}
+    for region, want in shots.items():
+        where = _region_name(scene, region)
+        have_empty = (config.lib_dir() / "scenes" / scene["id"] / f"empty_{region}.png").exists()
+        if not (keep_empty and have_empty):
+            r = capture_empty(scene, region, replace=True, confirm=yes, delay=delay)
+            if not r.get("ok"):
+                _say(be, f"{where}的空桌面没拍成，流程停下，请回电脑看")
+                return dict(ok=False, stopped_at=f"empty_{region}", error=r.get("error"), detail=r, done=report)
+        got_n, tries, last = 0, 0, None
+        while got_n < want and tries < want + REGISTER_RETRIES:
+            tries += 1
+            last = capture_photo(scene, oid, region, names=names, confirm=yes, shots=1, delay=delay, auto=True)
+            if last.get("stopped_at") or (not last.get("ok") and "相机" in str(last.get("error", ""))):
+                _say(be, "流程停下，请回电脑看")
+                return dict(ok=False, stopped_at=f"photo_{region}", error=last.get("error"), detail=last, done=report)
+            if last.get("accepted"):
+                got_n += 1
+            else:
+                _say(be, f"这张没认出{name}，请重新摆一下，旁边别放别的东西")
+        report[region] = dict(wanted=want, accepted=got_n, tries=tries, last_error=None if got_n == want else (last or {}).get("error") or "不止一块变化")
+    n = len(_reg(oid)["photos"])
+    ok = all(v["accepted"] == v["wanted"] for v in report.values())
+    _say(be, f"{name}登记完成，一共 {n} 张" if ok else f"{name}登记结束，有几张没拍成，请回电脑看")
+    _log("register", object=oid, report=report, photos=n)
+    return dict(ok=ok, object=oid, photos=n, regions=report, arm_left_at=scene["regions"][list(shots)[-1]]["view_pose"],
+                check=f".venv/bin/python scripts/eval_registered_object.py {oid}")
+
+
+# ---- 抓取位到桌面的差量 ----
+def _stop(step: str, r: dict, **kw) -> dict:
+    return dict(ok=False, stopped_at=step, error=r.get("error") or r.get("reason") or "这一步没成", detail=r,
+                next="机械臂停在这一步的位置、保持力矩。先看一眼机械臂，再 rt capture state；没问题再 rt capture recover --allow-motion", **kw)
+
+
+def touch_point(scene: dict, confirm, keys: str | None = None, flags: tuple = ()) -> dict:
+    """量一个点：药盒摆在起点区 → 拍照定位 → 人把药盒拿走 → 机械臂走到那个抓取位 → 操作者往下点到指尖碰桌面 → 记下 → 回停放位。
+
+    confirm(问题) → bool，每条会动的命令之前问一次；keys 只在测试里给（代替键盘）。
+    """
+    be = backend(scene)
+    dest = config.lib_dir() / "scenes" / scene["id"] / "table_touch.jsonl"
+    done = [json.loads(line) for line in dest.read_text().splitlines()] if dest.exists() else []
+
+    def moving(word: str, why: str) -> dict | None:
+        if not confirm(f"{why}（项目二命令 {word}）。可以动吗？"):
+            return None
+        return be._cmd(word)
+
+    st = be.arm_state()
+    if not st.get("ok"):
+        return _stop("state", st.get("detail") or {})
+    if st["pose"] != "park":
+        r = moving("park", f"机械臂现在在 {st['pose']}，要先去停放位，让出起点区")
+        if r is None:
+            return dict(ok=False, stopped_at="park", error="没有同意，机械臂没动")
+        if not r.get("ok"):
+            return _stop("park", r)
+    r = be._cmd("look")
+    if not r.get("ok") or not r.get("found"):
+        return _stop("look", r, hint="药盒要摆在起点区里（量哪个点就摆哪）")
+    if not r.get("reachable", True):
+        return _stop("look", r, hint="这个位置不在手教覆盖的范围里，换个位置")
+    center = r.get("center_ref")
+    if not confirm(f"找到药盒，位置 {center}。现在把药盒拿走（桌面空着量），拿走了吗？"):
+        return dict(ok=False, stopped_at="remove_box", error="没有继续，机械臂没动")
+    for word, why in (("hover", "移到刚才那个位置的上方"), ("descend", "慢速下降到抓取位")):
+        r = moving(word, why)
+        if r is None:
+            return dict(ok=False, stopped_at=word, error="没有同意；机械臂停在上一步的位置", next="rt capture recover --allow-motion")
+        if not r.get("ok"):
+            return _stop(word, r)
+    rec_p = session() / f"touch_{datetime.now():%H%M%S}.json"
+    r = be._cmd("rttouch", rec_p, flags=flags, stdin=keys, interactive=keys is None, timeout=900)
+    if not r.get("ok"):
+        return _stop("rttouch", r)
+    out = dict(ok=True, saved=bool(r.get("saved")), k=r.get("k"), delta_read=r.get("delta_read"), backed_off=r.get("backed_off"))
+    if r.get("saved"):
+        rec = json.loads(rec_p.read_text())
+        rec["point"] = len(done) + 1
+        with dest.open("a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        done.append(rec)
+        out.update(point=rec["point"], center_ref=rec["target"]["center_ref"])
+    _log("touch", result=r, points=len(done))
+    back = moving("recover", "量完了，抬高回停放位")
+    out["recovered"] = bool(back and back.get("ok"))
+    if back is not None and not back.get("ok"):
+        out.update(ok=False, stopped_at="recover", error=back.get("error"), detail=back)
+    out["summary"] = touch_summary(done)
+    return out
+
+
+AUTO_TOUCH = dict(step=0.03, max_k=0.6, push_stop=12)      # 每步约 1.5 mm（肩约 3 计数）；落后多出 12 计数算碰到。12 没有实测依据，量完看记录再定
+AUTO_TOUCH_ANGLE = 89.0         # 量桌面时手腕的朝向：和杯子两次真机抓取用的（89.3°）一样
+
+
+def touch_spots(scene: dict) -> list[list[float]]:
+    """量桌面的 5 个点：起点区范围的中心，加上四个角往里收四分之一。位置来自场景库。"""
+    b = scene["regions"]["start"]["bounds_px"]
+    (x0, x1), (y0, y1) = b["x"], b["y"]
+    cx, cy, dx, dy = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 4, (y1 - y0) / 4
+    return [[cx, cy], [cx - dx, cy - dy], [cx + dx, cy - dy], [cx + dx, cy + dy], [cx - dx, cy + dy]]
+
+
+def touch_auto(scene: dict, point: int, confirm, flags: tuple = ()) -> dict:
+    """自动量一个点：桌面空着，机械臂到这个点的抓取位，自己一小步一小步往下探到指尖碰到桌面（rtguard），记下，回停放位。
+    每个点一次调用；同一个点重量会追加一条记录（汇总时取每个点最新的一条）。"""
+    be = backend(scene)
+    spots = touch_spots(scene)
+    if not 1 <= point <= len(spots):
+        return dict(ok=False, error=f"--point 要在 1–{len(spots)} 之间")
+    dest = config.lib_dir() / "scenes" / scene["id"] / "table_touch.jsonl"
+    x, y = spots[point - 1]
+    base = ("--grasp-k", 0, "--touch-step", AUTO_TOUCH["step"], "--touch-max", AUTO_TOUCH["max_k"], "--touch-push-stop", AUTO_TOUCH["push_stop"], *flags)
+    st = be.arm_state()
+    if not st.get("ok"):
+        return _stop("state", st.get("detail") or {})
+    if not confirm(f"量第 {point} 个点 {[round(x, 1), round(y, 1)]}：桌面要空着。机械臂会移到这个点上方、下降、往下探到碰到桌面，再回停放位。可以动吗？"):
+        return dict(ok=False, stopped_at="confirm", error="没有同意，机械臂没动")
+    r = be._cmd("rtaim", x, y, AUTO_TOUCH_ANGLE, flags=base)
+    if not r.get("ok"):
+        return _stop("rtaim", r)
+    for word in ("hover", "descend"):
+        r = be._cmd(word, flags=base)
+        if not r.get("ok"):
+            return _stop(word, r)
+    rec_p = session() / f"touch_auto_{datetime.now():%H%M%S}.json"
+    r = be._cmd("rtguard", rec_p, flags=base, timeout=300)
+    if not r.get("ok"):
+        return _stop("rtguard", r)
+    rec = dict(json.loads(rec_p.read_text()), point=point)
+    out = dict(ok=True, point=point, center_ref=[x, y], contact=r["contact"], k=r.get("k"), k_trigger=r.get("k_trigger"), push=r.get("push"),
+               pushes=[s.get("push") for s in rec["steps"]], record=str(rec_p))
+    if r["contact"]:
+        with dest.open("a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    _log("touch_auto", result=r, point=point)
+    back = be._cmd("recover", flags=base)
+    out["recovered"] = bool(back.get("ok"))
+    if not back.get("ok"):
+        out.update(ok=False, stopped_at="recover", error=back.get("error"), detail=back)
+    done = [json.loads(line) for line in dest.read_text().splitlines()] if dest.exists() else []
+    out["summary"] = touch_summary(done)
+    return out
+
+
+def touch_summary(points: list[dict]) -> dict:
+    """几个点量下来：下探量（k 个 UP）一致不一致。一致说明桌面和手教的抓取层平行，全场可以用一个差量。"""
+    if not points:
+        return dict(points=0, wanted=TOUCH_POINTS)
+    points = list({p.get("point", i): p for i, p in enumerate(points)}.values())       # 同一个点量了几次：取最新的
+    k = np.array([p["k"] for p in points], float)
+    return dict(points=len(points), wanted=TOUCH_POINTS, k_each=[round(float(v), 3) for v in k], k_mean=round(float(k.mean()), 3),
+                k_spread=round(float(k.max() - k.min()), 3),
+                centers=[[round(v, 1) for v in p["target"]["center_ref"]] for p in points],
+                note="k 的单位是项目二的 UP（它的注释：1 个 UP 约 5 cm，没有在这个项目里量过）")
+
+
+# ---- 一条示范 ----
+def record_demo(scene: dict, oid: str, confirm, flags: tuple = (), trial: bool = False) -> dict:
+    """录一条遥操作示范，读出：在哪合的爪、夹住时夹爪读数、在哪松的手。物体已经用照片登记过的话，开始前先拍照记下它在哪。
+
+    用的是项目二的 teleop：从臂在起始姿势、夹爪张开；主臂摆到同样姿态后开始跟随；夹起、放下、松开夹爪停 1 秒，从臂自己回起始姿势。
+    """
+    be = backend(scene)
+    od = library.obj(oid)
+    odir = _objdir(oid)
+    mode = (od.get("grip") or {}).get("mode", "p2_default")
+    extra = ("--grip-cap", "none", "--grip-lead", TELEOP_GRIP_LEAD) if mode == "force" or (od.get("grip") or {}).get("source") == "demo" else \
+        ("--grip-cap", od["grip"]["cap"]) if mode == "width" else ()
+
+    st = be.arm_state()
+    if not st.get("ok"):
+        return _stop("state", st.get("detail") or {})
+    located = None
+    if (odir / "appearance.npz").exists():
+        if st["pose"] != "park":
+            if not confirm(f"机械臂现在在 {st['pose']}，先去停放位给物体拍照（项目二命令 park）。可以动吗？"):
+                return dict(ok=False, stopped_at="park", error="没有同意，机械臂没动")
+            r = be._cmd("park")
+            if not r.get("ok"):
+                return _stop("park", r)
+            st = dict(st, pose="park")
+        obs = be.observe("start", [oid])
+        if obs.ok and obs.detections:
+            located = obs.detections[0].pose_px
+    if st["pose"] != "start":
+        if not confirm("去起始姿势（项目二命令 start），示范从这里开始。可以动吗？"):
+            return dict(ok=False, stopped_at="start", error="没有同意")
+        r = be._cmd("start")
+        if not r.get("ok"):
+            return _stop("start", r)
+    if not confirm("开始录：把主臂摆成和从臂一样的姿态就会开始跟随；夹起、放到垫子上、松开夹爪停 1 秒就结束。" +
+                   (f"夹爪限力：指令最多比读数多 {TELEOP_GRIP_LEAD}。" if mode == "force" else "") + "准备好了吗？"):
+        return dict(ok=False, stopped_at="teleop", error="没有开始")
+    log_p = session() / f"demo_{oid}_{datetime.now():%H%M%S}.joints.txt"
+    r = be._cmd("teleop", flags=(*flags, *extra), interactive=True, env={"AGENT_JOINT_LOG": str(log_p)}, timeout=240)
+    _log("demo", object=oid, result=r, joint_log=str(log_p), located=located)
+    if not r.get("ok") or r.get("ended") not in ("released", "home"):
+        return _stop("teleop", r, joint_log=str(log_p))
+    s = demo.summarise(log_p)
+    if not s["ok"]:
+        return dict(ok=False, stopped_at="summarise", error=s["error"], joint_log=str(log_p))
+    rec = dict(s, object=oid, scene=scene["id"], recorded=datetime.now().isoformat(timespec="seconds"), ended=r["ended"],
+               seconds=r.get("seconds"), located_px=located, grip_limit=dict(mode=mode, lead=TELEOP_GRIP_LEAD if mode == "force" else None),
+               joint_log=log_p.name)
+    if located is not None and not trial:          # 放下后从臂自己回到起始姿势，正好能看到垫子：记下放在哪了
+        obs = be.observe("pad", [oid])
+        if obs.ok and obs.detections:
+            rec["placed_px"] = obs.detections[0].pose_px
+    if trial:           # 试录（例如空着夹爪走一遍）：不进库，只留在采集目录里
+        return dict(ok=True, trial=True, object=oid, ended=r["ended"], seconds=r.get("seconds"), hold_reading=s["hold_reading"],
+                    hold_command=s["hold_command"], gripper_open=s["gripper_open"], max_lag=r.get("max_lag"), joint_log=str(log_p),
+                    note="试录，没有写进库")
+    ddir = odir / "demos"                 # 每条都留着（量重复性用）；demo.json 是最新的一条
+    ddir.mkdir(exist_ok=True)
+    n = len(list(ddir.glob("*.json"))) + 1
+    rec["n"] = n
+    shutil.copy2(log_p, ddir / f"{n:02d}.joints.txt")
+    (ddir / f"{n:02d}.json").write_text(json.dumps(rec, ensure_ascii=False, indent=1))
+    shutil.copy2(log_p, odir / "demo.joints.txt")
+    (odir / "demo.json").write_text(json.dumps(rec, ensure_ascii=False, indent=1))
+    return dict(ok=True, object=oid, ended=r["ended"], seconds=r.get("seconds"), hold_reading=s["hold_reading"], gripper_open=s["gripper_open"],
+                grasp_joints=s["grasp_joints"], release_joints=s["release_joints"], located_px=located, saved=str(odir / "demo.json"),
+                note="这条示范现在只是存下来：抓取高度、松手高度还没有接进自动抓放（现在用的是药盒那一层）")
+
+
+# ---- 把示范换成抓放参数 ----
+PLACE_CLEARANCE_K = 0.1    # 松手高度 = 抓取高度差量 + 这么多（约 5 mm，和项目二放药盒时留的余量同量级）
+
+
+def fit_demo(scene: dict, oid: str) -> dict:
+    """示范 → 物体库里的抓放参数。不碰硬件：只把示范的关节和项目二的手教表对照（启动器的 rtdemofit）。
+
+    抓取高度：示范合爪处比药盒那一层高几个 UP。松手高度：不直接用示范松手处的高度（人手往往是从半空松的，姿态也和模型不一样，
+    算出来的余量大），而是"抓取高度差量 + 一点余量"：同一个物体、夹在同一个高度，放回同样高的面上应该在同样的高度松手。示范松手处的数照记，供对照。
+    """
+    odir = _objdir(oid)
+    if not (odir / "demo.json").exists():
+        return dict(ok=False, error=f"{oid} 还没有示范")
+    d = json.loads((odir / "demo.json").read_text())
+    name = config.backend_name()
+    be = P2Backend(session(), scene, fake=name != "p2")          # 只算数：mock / p2fake 下走假模式，真机下也不开串口
+    r = be._cmd("rtdemofit", odir / "demo.json")
+    if not r.get("ok") or r.get("grasp_k") is None:
+        return dict(ok=False, error=r.get("error") or "示范里没有记下物体的位置，对照不了", detail=r)
+    grasp_k = round(float(r["grasp_k"]), 2)
+    place_k = round(grasp_k + PLACE_CLEARANCE_K, 2)
+    p = odir / "object.yaml"
+    od = yaml.safe_load(p.read_text())
+    od["grasp"] = dict(k_up=grasp_k, hold_reading=d["hold_reading"], source="demo", residual_counts=r["grasp_residual"])
+    if od.get("material") == "soft":
+        # 软的东西夹到哪儿厚度都不一样：不合到示范的指令，用限力合爪（顶住就停）。材质第一次决定抓法（2026-12-06，毛绒挂件）
+        od["grip"] = dict(mode="limited", source="demo", demo_command=d.get("hold_command"))
+    elif d.get("hold_command") is not None and (od.get("grip") or {}).get("mode") in (None, "force", "width"):
+        # 合爪合到示范时的指令为止。"顶住就停"的规则在真机上对杯子不成立（2026-12-06：停在 1658，比示范的 1818 松，被判成空夹）
+        od["grip"] = dict(mode="width", cap=int(d["hold_command"]), judge="lead", source="demo")
+    od["place"] = dict(k_up=place_k, rule="grasp_k + 余量", demo_release_k=r.get("place_k"), demo_release_residual=r.get("place_residual"))
+    od.setdefault("registered", {})["demo"] = d.get("recorded")
+    p.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
+    _log("fit", object=oid, fit=r, grasp_k=grasp_k, place_k=place_k)
+    return dict(ok=True, object=oid, grasp_k=grasp_k, hover_k=r.get("hover_k"), place_k=place_k, hold_reading=d["hold_reading"],
+                grasp_residual=r["grasp_residual"], demo_release_k=r.get("place_k"), demo_release_residual=r.get("place_residual"),
+                note="单位是项目二的 UP（它的注释：1 个 UP 约 5 cm）。改了物体库，用到它的配方要重新空跑和批准")
+
+
+# ---- 现在库里有什么 ----
+def set_material(oid: str, material: str) -> str:
+    """把材质写进物体库（在 names 那一行后面插一行，不重排文件，手写的注释留着）。只改库文件。"""
+    if material not in library.MATERIALS:
+        raise SystemExit(f"材质只能是 {sorted(library.MATERIALS)}")
+    p = _objdir(oid) / "object.yaml"
+    lines = [ln for ln in p.read_text().splitlines() if not ln.startswith("material:")]
+    at = next(i for i, ln in enumerate(lines) if ln.startswith("names:"))
+    while at + 1 < len(lines) and lines[at + 1].startswith(("- ", "  ")):          # names 写成多行列表时跳过列表项
+        at += 1
+    lines.insert(at + 1, f"material: {material}        # {library.MATERIALS[material]}")
+    p.write_text("\n".join(lines) + "\n")
+    return material
+
+
+def label_poses(oid: str, labels: dict[int, str]) -> dict:
+    """给登记照片标摆放姿态（编号 → 名字，名字随便起，要和 object.yaml 里 poses 的键一致），重建外观。只改库文件，不碰硬件。"""
+    odir = _objdir(oid)
+    reg = _reg(oid)
+    bad = [n for n in labels if not 1 <= n <= len(reg["photos"])]
+    if bad:
+        return dict(ok=False, error=f"没有这几张照片：{bad}（一共 {len(reg['photos'])} 张）")
+    for n, pose in labels.items():
+        reg["photos"][n - 1]["pose"] = pose
+    (odir / "registration.json").write_text(json.dumps(reg, ensure_ascii=False))
+    fps = [dict(p, hist=np.asarray(p["hist"], np.float32)) for p in reg["photos"]]
+    app = register.build_appearance(fps)
+    register.save_appearance(odir / "appearance.npz", app)
+    # 自查：每张留出来，按其余照片认它的姿态
+    loo = []
+    for i, f in enumerate(fps):
+        if not f.get("pose"):
+            continue
+        got = register.pose_of(f, register.build_appearance([g for j, g in enumerate(fps) if j != i]))
+        loo.append(dict(photo=i + 1, pose=f["pose"], read_as=got["pose"], rivals=got["pose_rivals"]))
+    _log("label", object=oid, labels={str(k): v for k, v in labels.items()})
+    return dict(ok=True, object=oid, poses={f"{i + 1:02d}": p.get("pose") for i, p in enumerate(reg["photos"])}, leave_one_out=loo)
+
+
+def status(scene: dict) -> dict:
+    sdir = config.lib_dir() / "scenes" / scene["id"]
+    touch = sdir / "table_touch.jsonl"
+    objs = {}
+    for od in sorted((config.lib_dir() / "objects").glob("*/object.yaml")):
+        d = od.parent
+        reg = _reg(d.name)
+        objs[d.name] = dict(photos=len(reg["photos"]), appearance=(d / "appearance.npz").exists(), demo=(d / "demo.json").exists(),
+                            detect=(yaml.safe_load(od.read_text()).get("detect") or {}).get("method"))
+    return dict(scene=scene["id"], backend=config.backend_name(),
+                empty={r: (sdir / f"empty_{r}.png").exists() for r in scene["regions"]},
+                table_touch=touch_summary([json.loads(x) for x in touch.read_text().splitlines()] if touch.exists() else []),
+                objects=objs, session=str(session()), t=time.strftime("%Y-%m-%d %H:%M"))

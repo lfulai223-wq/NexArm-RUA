@@ -1,0 +1,62 @@
+schema_version: 1
+id: toner
+names:
+- 爽肤水
+- 爽肤水瓶
+- 小瓶子
+- toner bottle
+material: plastic        # 塑料
+registered:
+  scene: desk_v1
+  date: '2026-12-06'
+  by: rt capture
+  demo: '2026-12-06T23:01:42'
+  pose_note: 示范录的是立着的（夹瓶盖下面那一段）；躺着的没有示范，用往下探
+detect:
+  method: register_diff
+align:
+  mode: none
+grip:
+  mode: force
+stats:
+  attempts: 0
+  successes: 0
+  last_failure: null
+shape:
+  yaw_free: true
+poses:
+  upright:
+    hover: high
+    grasp:
+      k_up: 1.77
+      res_counts:
+      - 133
+      - -23
+      - 4
+      - 27
+      hold_reading: 2034
+      source: demo
+      note: 示范的合爪处比项目二手教抓取层高这么多，比它的悬停位（0.81）还高，所以悬停要抬到平移高度。res_counts 是高度以外剩下的关节差量（底座、肩、肘、腕俯仰），只在示范位置附近可信
+    grip:
+      mode: width
+      cap: 2074
+      judge: lead
+      source: demo
+    place:
+      k_up: 1.58
+      source: demo_release
+      demo_release_residual:
+      - 23
+      - -2
+      - 37
+      - 76
+      note: 示范松手处相对放置垫模型的高度（剩余量最大 76 计数）。瓶子夹在上端，按"抓取高度 + 余量"会从更高处松手
+  lying:
+    grasp:
+      mode: guarded
+      start_k: 0.35
+      wrist_photo: true
+      source: rule
+      note: 没有示范：往下探到碰到再合爪（和杯子躺着一样）。朝向取支架相机轮廓的长轴，夹短边
+    place:
+      k_up: 0.0

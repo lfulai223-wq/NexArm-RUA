@@ -3,6 +3,7 @@
 schema_version: 1
 id: medbox_a
 names: [药盒, 白色药盒, medicine box]
+material: paper_box        # 纸盒
 registered: {scene: desk_v1, date: 2026-11-26, by: 项目二手教, demo: null}
 detect: {method: p2_native}
 align: {mode: p2_native}              # 手腕对正用项目二为药盒写的自动读尺

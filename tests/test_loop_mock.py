@@ -135,3 +135,60 @@ def test_event_log_schema(rt, monkeypatch):
     calls = [e["call_id"] for e in evs if e["kind"] == "skill_call"]
     results = [e["call_id"] for e in evs if e["kind"] == "skill_result"]
     assert calls == results and len(set(calls)) == len(calls)
+
+
+def test_round_object_is_not_judged_on_angle(sandbox, rt):
+    """物体库里写了 yaw_free 的物体，验证器不查角度（圆杯子的轮廓角度没有意义）；没写的照查。"""
+    import yaml
+
+    from nexarm_rt import library, verify
+    from nexarm_rt.backends.base import Detection, Observation
+
+    class Fake:
+        name = "fake"
+
+        def arm_state(self):
+            return dict(ok=True, pose="start")
+
+        def observe(self, region, objects):
+            return Observation(True, detections=[Detection(objects[0], region, dict(x=391.8, y=98.0, yaw=80.0), True)])
+
+    sc = library.scene("desk_v1")
+    goal = dict(type="object_at_slot", object="medbox_a", slot="pad_1")
+    assert verify.verify_goal(goal, Fake(), sc)["reason"] == "placement_off"
+    p = sandbox / "lib/objects/medbox_a/object.yaml"
+    d = yaml.safe_load(p.read_text())
+    d["shape"] = {"yaw_free": True}
+    p.write_text(yaml.safe_dump(d, allow_unicode=True))
+    got = verify.verify_goal(goal, Fake(), sc)
+    assert got["verdict"] == "pass" and got["tolerance"]["angle_deg"] is None
+
+
+def test_locate_splits_an_object_that_touches_a_bigger_one():
+    """登记过的小物体贴着一个大物体：和空桌面做差后连成一块，直接找不到；按形状拆开后能找回来，并标明是拆出来的。"""
+    import cv2
+    import numpy as np
+
+    from nexarm_rt import register
+
+    rng = np.random.default_rng(0)
+    empty = (np.full((360, 640, 3), (120, 170, 200), np.float32) + rng.normal(0, 2, (360, 640, 3))).clip(0, 255).astype(np.uint8)
+    alone = empty.copy()
+    cv2.circle(alone, (200, 200), 15, (60, 60, 70), -1)
+    fp = register.candidates(alone, empty)[0]
+    app = register.build_appearance([fp])
+    both = empty.copy()
+    cv2.rectangle(both, (300, 120), (400, 170), (230, 160, 40), -1)          # 大的：蓝盒子
+    cv2.circle(both, (350, 186), 15, (60, 60, 70), -1)                       # 小的贴在它下沿（重叠得再多，中间没有"腰"就拆不开）
+    assert all(not register.match(c, app)["match"] for c in register.candidates(both, empty))      # 连成一块，对不上
+    got = register.locate(both, empty, app)
+    assert got is not None and got.get("split") and abs(got["center"][0] - 350) < 6 and abs(got["center"][1] - 186) < 6, got
+    assert register.locate(alone, empty, app).get("split") is None           # 单独放着时不走拆分
+
+
+def test_detection_centre_must_lie_in_the_region_itself():
+    from nexarm_rt import register
+
+    start = {"x": [236, 379], "y": [143, 266]}
+    assert register.in_bounds([329.3, 227.3], start) and register.in_bounds([385, 140], start)
+    assert not register.in_bounds([404.0, 107.4], start)          # 2026-12-06 真机：这是放置垫上的杯子

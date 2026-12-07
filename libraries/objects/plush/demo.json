@@ -1,0 +1,55 @@
+{
+ "ok": true,
+ "frame": "joint_counts",
+ "gripper_open": 1204,
+ "grasp_joints": [
+  2025,
+  1575,
+  2003,
+  2441,
+  1841
+ ],
+ "release_joints": [
+  1505,
+  1318,
+  2772,
+  2968,
+  1320
+ ],
+ "hold_reading": 2073,
+ "hold_command": 2100,
+ "closing_s": 4.6,
+ "held_s": 9.64,
+ "t_close": 1796600509.1423,
+ "t_release": 1796600523.382,
+ "moved_while_held": [
+  537,
+  496,
+  782,
+  548,
+  528
+ ],
+ "n_reads": 1265,
+ "n_writes": 1259,
+ "object": "plush",
+ "scene": "desk_v1",
+ "recorded": "2026-12-06T23:42:10",
+ "ended": "released",
+ "seconds": 25.55,
+ "located_px": {
+  "x": 376.1,
+  "y": 224.7,
+  "yaw": 37.9
+ },
+ "grip_limit": {
+  "mode": "force",
+  "lead": 40
+ },
+ "joint_log": "demo_plush_234120.joints.txt",
+ "placed_px": {
+  "x": 398.8,
+  "y": 99.5,
+  "yaw": 36.5
+ },
+ "n": 1
+}

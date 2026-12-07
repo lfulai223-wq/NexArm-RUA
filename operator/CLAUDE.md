@@ -34,9 +34,11 @@
 
 物体登记进库以后（`./rt lib objects` 里能看到），要对它做已有的任务，不需要新代码，只需要一份配方：
 
-1. 读一份现成的配方（例如 `../libraries/recipes/medbox_to_pad.yaml`），另存一份，把物体名换成新物体，`id` 和 `says` 跟着改。
+1. `./rt recipe clone medbox_to_pad --object <新物体>`：照现成的配方起一份草稿（物体名、`id`、`says` 跟着换）。
 2. `./rt recipe check <id>`，再 `./rt recipe dry-run <id>`。
 3. 请本人看一眼并 `approve`。批准之后，这个物体的这件事就可以直接执行了。
+
+登记本身（`./rt capture …`：拍空桌面、拍物体照片、量桌面差量、录示范）由本人在自己的终端里做；会动的那几条你用不了。
 
 "技能说成功"不等于完成。只有验证器的 `verdict: pass` 才算数；不要在报告里把 `step_ok` 说成任务完成。
 

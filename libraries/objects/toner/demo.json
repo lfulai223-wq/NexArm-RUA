@@ -1,0 +1,55 @@
+{
+ "ok": true,
+ "frame": "joint_counts",
+ "gripper_open": 1203,
+ "grasp_joints": [
+  2039,
+  1754,
+  1917,
+  2575,
+  1945
+ ],
+ "release_joints": [
+  1478,
+  1433,
+  2690,
+  3044,
+  1374
+ ],
+ "hold_reading": 2034,
+ "hold_command": 2074,
+ "closing_s": 2.78,
+ "held_s": 6.48,
+ "t_close": 1796598086.6425,
+ "t_release": 1796598095.9031,
+ "moved_while_held": [
+  562,
+  470,
+  773,
+  474,
+  577
+ ],
+ "n_reads": 1000,
+ "n_writes": 994,
+ "object": "toner",
+ "scene": "desk_v1",
+ "recorded": "2026-12-06T23:01:42",
+ "ended": "released",
+ "seconds": 20.25,
+ "located_px": {
+  "x": 356.7,
+  "y": 179.1,
+  "yaw": 89.3
+ },
+ "grip_limit": {
+  "mode": "force",
+  "lead": 40
+ },
+ "joint_log": "demo_toner_230102.joints.txt",
+ "placed_px": {
+  "x": 388.7,
+  "y": 87.3,
+  "yaw": 89.3
+ },
+ "n": 1
+}

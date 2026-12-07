@@ -14,11 +14,25 @@ import numpy as np
 
 W, H = 640, 360                 # 和项目二一样，在这个分辨率上做
 DIFF_T = 28                     # 三个通道里差得最多的那个超过它才算"变了"
-AREA = (300, 12000)             # 轮廓面积范围（像素）；比它小的是噪声，比它大的多半是手臂或人
+ROI_PAD = 40                    # 区域范围是"物体中心"能到的范围；找轮廓时四边各放宽这么多像素，免得靠边的物体被切掉一截
+AREA = (150, 12000)             # 轮廓面积范围（像素）；比它小的当噪声，比它大的多半是手臂或人。下限原来是 300（按药盒定的）：
+                                # 2026-12-06 真相机上金属小杯子倒扣在垫子上只有 274，被当成噪声丢了；同一批 7 张真照片里下限降到 60 也没有多出别的块
 
 
 def small(img: np.ndarray) -> np.ndarray:
     return img if img.shape[:2] == (H, W) else cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+
+
+def padded_box(bounds: dict, pad: float = ROI_PAD) -> list[list[float]]:
+    """场景库里的 bounds_px（{x: [小, 大], y: [小, 大]}）→ 放宽后的四个角。"""
+    (x0, x1), (y0, y1) = bounds["x"], bounds["y"]
+    return [[x0 - pad, y0 - pad], [x1 + pad, y0 - pad], [x1 + pad, y1 + pad], [x0 - pad, y1 + pad]]
+
+
+def in_bounds(center, bounds: dict, margin: float = 10.0) -> bool:
+    """物体中心在不在区域范围里（外扩 margin 像素，和项目二 GraspMap.inside 的外扩一样）。找轮廓时范围放宽了 ROI_PAD，
+    放宽出去的那一圈可能已经是别的区域（2026-12-06 真机：起点区放宽后盖到放置垫，垫子上的杯子被当成起点区里的）。"""
+    return bool(bounds["x"][0] - margin <= center[0] <= bounds["x"][1] + margin and bounds["y"][0] - margin <= center[1] <= bounds["y"][1] + margin)
 
 
 def background(images: list[np.ndarray]) -> np.ndarray:
@@ -65,7 +79,55 @@ def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None
         m = match(c, app)
         if m["match"] and (best is None or m["hist_score"] > best["hist_score"]):
             best = dict(c, **m)
+    if best is None:
+        # 没有哪一块对得上：可能是它挨着别的东西，做差后连成了一大块。把比它大的块按形状拆开，再挑一次。
+        small_img = small(img)
+        hsv = cv2.cvtColor(small_img, cv2.COLOR_BGR2HSV)
+        for c in candidates(img, empty, roi):
+            if c["area"] <= app["area"][1]:
+                continue
+            for part in split_blob(small_img, hsv, c["contour"]):
+                m = match(part, app)
+                if m["match"] and (best is None or m["hist_score"] > best["hist_score"]):
+                    best = dict(part, split=True, **m)
     return best
+
+
+def split_blob(img: np.ndarray, hsv: np.ndarray, contour) -> list[dict]:
+    """把连在一起的一大块拆成几块：每个"鼓起来的地方"（到边缘距离的局部最大）当一个种子，分水岭沿图像里的边界分开。
+
+    2026-12-06 真机：立着的杯子贴着药盒，做差后是一块 4145 px 的轮廓，杯子找不到；这样拆开后杯子那一块和登记外观的相似度 0.83。
+    只在这一张照片上试过。拆出来的块会带一点邻居的边，中心有几个像素的偏差。
+    """
+    mask = np.zeros(img.shape[:2], np.uint8)
+    cv2.drawContours(mask, [contour], -1, 255, -1)
+    d = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+    n, _, _, cen = cv2.connectedComponentsWithStats(((d == cv2.dilate(d, np.ones((17, 17)))) & (d > 6)).astype(np.uint8))
+    if n - 1 < 2:
+        return []
+    mk = np.zeros(img.shape[:2], np.int32)
+    for i in range(1, n):
+        x, y = int(cen[i][0]), int(cen[i][1])
+        cv2.circle(mk, (x, y), max(2, int(0.5 * d[y, x])), i, -1)
+    mk[cv2.dilate(mask, np.ones((5, 5))) == 0] = n
+    ws = cv2.watershed(cv2.GaussianBlur(img, (3, 3), 0), mk)
+    out = []
+    for i in range(1, n):
+        seg = ((ws == i) & (mask > 0)).astype(np.uint8) * 255
+        cs, _ = cv2.findContours(seg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cs:
+            continue
+        c = max(cs, key=cv2.contourArea)
+        if cv2.contourArea(c) < AREA[0]:
+            continue
+        (cx, cy), (w, h), ang = cv2.minAreaRect(c)
+        if w < h:
+            w, h, ang = h, w, ang + 90
+        hist = cv2.calcHist([hsv], [0, 1], seg, [18, 8], [0, 180, 0, 256]).flatten()
+        hist /= max(hist.sum(), 1e-9)
+        out.append(dict(center=[float(cx), float(cy)], angle=float((ang + 90) % 180 - 90), length=float(w), width=float(h),
+                        area=float(cv2.contourArea(c)), hist=hist, contour=c))
+    return out
 
 
 def build_appearance(fps: list[dict], margin: float = 0.4) -> dict:
@@ -79,16 +141,73 @@ def build_appearance(fps: list[dict], margin: float = 0.4) -> dict:
         return [float(min(v) * (1 - margin)), float(max(v) * (1 + margin))]
 
     return dict(n_photos=len(fps), length=rng("length"), width=rng("width"), area=rng("area"),
-                hist=np.mean([f["hist"] for f in fps], axis=0), margin=margin)
+                hist=np.mean([f["hist"] for f in fps], axis=0), hists=np.stack([np.asarray(f["hist"], np.float32) for f in fps]), margin=margin,
+                poses=[str(f.get("pose") or "") for f in fps], elong=[elongation(f) for f in fps],
+                angles=[float(f.get("angle", 0.0)) for f in fps])
+
+
+POSE_TIE = 0.05         # 细长度（log 长宽比）差在这以内的别的姿态，一起报出来（rivals）：分不清的不装作分得清
+
+
+def elongation(fp: dict) -> float:
+    return float(np.log(max(fp["length"], 1e-6) / max(fp["width"], 1e-6)))
+
+
+AXIS_MIN_ELONG = float(np.log(1.5))     # 立着时轮廓长宽比到 1.5 以上的物体（瓶子）才按长轴方向认姿态；杯子立着是 1.35–1.44，不走这条
+AXIS_TOL_DEG = 25.0
+
+
+def _pose_by_axis(fp: dict, app: dict) -> dict | None:
+    """细长的物体（立着时轮廓也是长条）：立着的东西在斜着看的相机里总是沿"画面里的竖直方向"，这个方向从标了 upright 的登记照片里取。
+    长轴偏离它超过 AXIS_TOL_DEG：一定不是立着（躺着）。在它以内：立着，或者正好朝这个方向躺着——分不出来，所以把别的姿态一起报进 rivals。
+
+    2026-12-06 爽肤水瓶 6 张：立着的长轴 −90°、−88.5°；躺着的 4.4°、18.4°、14.0°、83.5°（最后这张就是分不出来的那种）。
+    按细长度认只有 2/6。姿态的名字约定：立着叫 upright。
+    """
+    poses, elong, angles = [str(p) for p in app.get("poses", [])], app.get("elong", []), app.get("angles")
+    up = [i for i, p in enumerate(poses) if p == "upright"]
+    if angles is None or not up or "angle" not in fp or float(np.median([elong[i] for i in up])) < AXIS_MIN_ELONG:
+        return None
+    a = np.radians([2 * float(angles[i]) for i in up])           # 方向以 180° 为周期：角度翻倍再平均
+    ref = float(np.degrees(np.arctan2(np.sin(a).mean(), np.cos(a).mean())) / 2)
+    dev = abs(((float(fp["angle"]) - ref + 90) % 180) - 90)
+    others = sorted({p for p in poses if p and p != "upright"})
+    if dev <= AXIS_TOL_DEG:
+        return dict(pose="upright", pose_photo=up[0] + 1, pose_rivals=others, axis_dev=round(dev, 1))
+    if not others:
+        return dict(pose=None, pose_photo=None, pose_rivals=[], axis_dev=round(dev, 1))
+    return dict(pose="lying" if "lying" in others else others[0], pose_photo=None, pose_rivals=[], axis_dev=round(dev, 1))
+
+
+def pose_of(fp: dict, app: dict) -> dict:
+    """这一块轮廓最像哪一张登记照片的摆放姿态（照片登记时标的：立着、躺着、倒扣……）。没有标过的照片不参与；一张都没标就是 None。
+
+    只比轮廓的细长度（长 / 宽）：2026-12-06 金属杯 11 张照片，立着的 1.35–1.44，躺着和倒扣的 1.06–1.20，
+    留一张出来按最近的那张认，"立着 / 不是立着"11/11；躺着和倒扣之间分不开（倒扣只有 1 张）。颜色直方图认姿态只有 8/11，没有用。
+    """
+    ax = _pose_by_axis(fp, app)
+    if ax is not None:
+        return ax
+    labelled = [(abs(elongation(fp) - float(e)), str(p), i + 1) for i, (p, e) in enumerate(zip(app.get("poses", []), app.get("elong", []))) if str(p)]
+    if not labelled:
+        return dict(pose=None, pose_photo=None, pose_rivals=[])
+    d, pose, n = min(labelled)
+    rivals = sorted({p for dd, p, _ in labelled if p != pose and dd - d <= POSE_TIE})
+    return dict(pose=pose, pose_photo=n, pose_rivals=rivals)
 
 
 def match(fp: dict, app: dict, min_hist: float = 0.5) -> dict:
-    """一块轮廓是不是登记过的这个物体：尺寸在范围内，颜色分布够像（直方图交集，0–1）。"""
+    """一块轮廓是不是登记过的这个物体：尺寸在范围内，颜色分布够像（直方图交集，0–1）。
+
+    颜色和每一张登记照片分别比，取最像的那张（外观记录里有 hists 时）。原来是和几张的平均比：同一个物体在木桌面和白垫子上
+    反光的颜色差得多（2026-12-06 金属杯：垫子上那块和木桌面 6 张的平均只有 0.55），平均会把两种情况都冲淡。
+    """
     size_ok = all(app[k][0] <= fp[k] <= app[k][1] for k in ("length", "width", "area"))
-    score = float(np.minimum(fp["hist"], app["hist"]).sum())
-    return dict(match=bool(size_ok and score >= min_hist), size_ok=bool(size_ok), hist_score=round(score, 3))
+    hists = np.atleast_2d(app["hists"]) if "hists" in app else np.atleast_2d(app["hist"])
+    score = float(max(np.minimum(fp["hist"], h).sum() for h in hists))
+    return dict(match=bool(size_ok and score >= min_hist), size_ok=bool(size_ok), hist_score=round(score, 3), **pose_of(fp, app))
 
 
 def save_appearance(path, app: dict) -> None:
     """外观记录存成 .npz（放在 libraries/objects/<id>/appearance.npz，只有数，不含照片）。"""
-    np.savez(path, **{k: np.asarray(app[k]) for k in ("length", "width", "area", "hist", "n_photos", "margin")})
+    np.savez(path, **{k: np.asarray(app[k]) for k in ("length", "width", "area", "hist", "hists", "n_photos", "margin", "poses", "elong", "angles") if k in app})

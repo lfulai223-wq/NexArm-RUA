@@ -124,3 +124,25 @@
 `operator`（人的放行、停止）、`fault`。`rt log` 给出一次运行的统计。
 
 还没做的：`llm_call` 里的 token 数和费用（交互会话里 CLI 拿不到）；每次运动的关节轨迹文件（项目二适配器下暂时只有它自己的记录）。
+
+## 7. 登记采集（`rt capture`）
+
+不是技能，任务层用不了会动的那几条；由本人在自己的终端里做。实现在 `src/nexarm_rt/capture.py`，都只在 `p2` / `p2fake` 后端上可用。
+
+| 命令 | 碰什么 | 产物 |
+|---|---|---|
+| `rt capture status` | 不碰硬件 | 空桌面有没有、差量量了几个点、每个物体几张照片 |
+| `rt capture state` | 开串口、上力矩，不移动 | 姿态类别 |
+| `rt capture empty --region R [--replace]` | 开串口读姿态；不在拍照姿态就先过去（会动，先问）；支架相机 | `libraries/scenes/<场景>/empty_<R>.png`（旧的改名留着） |
+| `rt capture photo --object ID [--name 叫法] [--shots N] [--pick N]` | 同上；带 `--pick` 时什么都不碰 | `libraries/objects/<ID>/` 下的 `photos/`、`registration.json`、`appearance.npz`、`object.yaml` |
+| `rt capture register --object ID [--name 叫法] [--start-shots N] [--pad-shots N] [--keep-empty]` | 会动；一气呵成：每个区域先拍空的再拍 N 张（默认各 3），全程语音，只在开头问一次 | 同 `empty` + `photo` |
+| `rt capture view --region R` / `recover` | 会动 | — |
+| `rt capture touch` | 会动；键盘往下点 | `libraries/scenes/<场景>/table_touch.jsonl`，每点一行 |
+| `rt capture demo --object ID` | 会动；主臂遥操作 | `libraries/objects/<ID>/demo.json`、`demo.joints.txt` |
+
+- 拍照的固定流程（本人 2026-12-06 定）：读姿态 → 不在这个区域的拍照姿态就先过去 → 语音提示摆物体、手拿开 → 等 `--delay` 秒（默认 5）→ 拍 → 语音报结果。
+- 参数里没有坐标：`--pick` 是叠加图上的编号。
+- 会动的命令每条动作前问一次 `[y/N]`；标准输入不是终端时一律当没同意。真机上还要 `--allow-motion`。
+- `table_touch.jsonl` 和 `demo.json` 里是关节计数（`frame: joint_counts`），只给标定用，不进技能接口。
+  一行差量的字段：`target`（项目二的目标：基准画面像素和角度）、`k`（往下走了几个 UP）、`up`、`grasp_cmd`、`grasp_read`、`touch_cmd`、`touch_read`、`delta_read`、`backed_off`、`steps`。
+- 照片和 `.png` 不进 git（`.gitignore`）；`appearance.npz`、`registration.json` 只有数。

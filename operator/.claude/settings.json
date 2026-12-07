@@ -7,6 +7,7 @@
       "Bash(./rt recipe status:*)",
       "Bash(./rt recipe dry-run:*)",
       "Bash(./rt run status)",
+      "Bash(./rt capture status)",
       "Bash(./rt log:*)",
       "Read(../runs/**)",
       "Read(../libraries/**)"
@@ -14,6 +15,10 @@
     "deny": [
       "Bash(./rt recipe approve:*)",
       "Bash(./rt run resume:*)",
+      "Bash(./rt capture touch:*)",
+      "Bash(./rt capture demo:*)",
+      "Bash(./rt capture view:*)",
+      "Bash(./rt capture recover:*)",
       "Bash(*RT_ALLOW_HARDWARE*)",
       "Edit(../src/**)",
       "Edit(../machine.yaml)"

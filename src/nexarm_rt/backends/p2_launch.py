@@ -8,6 +8,9 @@
   2. 装一道写保护：任何往项目二目录里写的调用直接抛异常。漏改了哪条路径会当场报错，而不是悄悄写进去。
   3. --fake 时把串口和相机换成假的，并且让真的串口、相机一打开就抛异常。测试只用这个模式。
 
+除了项目二自己的命令，还有几条这里加的（都以 rt 开头）：rtstate 只读姿态；rtlocate 找登记过的新物体；rtsnap 只拍照存图（不开串口）；rtsay 用项目二的语音说一句话；
+rttouch 量抓取位到桌面的差量（操作者逐步往下点）；rtguardprobe / rtleadprobe 是测试用的。
+
 不带 --fake 就是真机：要环境变量 RT_ALLOW_HARDWARE=1，并且肩关节换算的状态要和 machine.yaml 里确认过的一致。
 
 项目二的代码没有许可证文件，是本人自己的项目；这里只是导入运行，没有拷贝它的代码。
@@ -112,7 +115,8 @@ def install_write_guard(root: Path) -> None:
     cv2.imwrite = guarded_imwrite
 
 
-def install_fakes(robot, out: Path, front: str | None, wrist: str | None, grip_stop: int | None = None) -> None:
+def install_fakes(robot, out: Path, front: str | None, wrist: str | None, grip_stop: int | None = None,
+                  shoulder_floor: int | None = None) -> None:
     """假串口（读数 = 最后写下的指令，跨命令存在 --out 里）和假相机（读指定的图片文件）。真设备一碰就抛异常。"""
     import cv2
 
@@ -137,6 +141,8 @@ def install_fakes(robot, out: Path, front: str | None, wrist: str | None, grip_s
                 pose = [*[int(v) for v in robot.PARK[:5]], int(robot.GRIP_OPEN)]
             if grip_stop is not None:          # 两指之间有个硬东西：夹爪读数合不过这个数
                 pose = [*pose[:5], min(pose[5], grip_stop)]
+            if shoulder_floor is not None:     # 桌面：肩关节读数降不到这个数以下（指令照收，读数被顶住）
+                pose = [pose[0], max(pose[1], shoulder_floor), *pose[2:]]
             return types.SimpleNamespace(positions=pose)
 
     def fake_snap(cam_name: str, size=None):
@@ -196,17 +202,12 @@ def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str) -> None:
     from nexarm_rt import register
 
     app = dict(np.load(appearance))
-    big = robot.snap("front", (1920, 1080))
-    if big is None:
+    got_front = _front(robot, vision)
+    if got_front is None:
         return robot.out(ok=False, error="支架相机打不开")
-    small = cv2.resize(big, (vision.W, vision.H), interpolation=cv2.INTER_AREA)
-    A = vision.to_ref(small, vision.marker_corners_full(big))
-    source = "markers" if A is not None else "cache"
+    big, small, A, source, check = got_front
     if A is None:
-        A = vision.cached_affine()
-        if A is None:
-            return robot.out(ok=False, error="没有码也没有缓存的相机对齐")
-    check = vision.camera_shift(big, A)
+        return robot.out(ok=False, error="没有码也没有缓存的相机对齐")
     if source == "cache" and check["status"] != "ok":
         return robot.out(ok=False, error="相机可能被碰过，或者没有基准照片", camera_check=check)
     inv = cv2.invertAffineTransform(A)
@@ -229,7 +230,484 @@ def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str) -> None:
     robot.save_state(st)
     robot.out(ok=True, found=True, center_ref=[round(float(c[0]), 1), round(float(c[1]), 1)], angle_deg=round(ang, 1), reachable=reach,
               hist_score=got["hist_score"], length=round(got["length"], 1), width=round(got["width"], 1),
+              pose=got.get("pose"), pose_photo=got.get("pose_photo"), pose_rivals=got.get("pose_rivals", []), split=bool(got.get("split")),
               align_source=source, method="register_diff", camera_check=check, image=img)
+
+
+def _front(robot, vision):
+    """支架相机拍一张，做相机对齐和"相机有没有被碰"的检查（都是项目二自己的函数）。返回 (原图, 640×360 小图, 对齐矩阵或 None, 来源, 检查结果)。"""
+    import cv2
+
+    big = robot.snap("front", (1920, 1080))
+    if big is None:
+        return None
+    small = cv2.resize(big, (vision.W, vision.H), interpolation=cv2.INTER_AREA)
+    A = vision.to_ref(small, vision.marker_corners_full(big))
+    source = "markers" if A is not None else "cache"
+    if A is None:
+        A = vision.cached_affine()
+    return big, small, A, source, vision.camera_shift(big, A)
+
+
+def rtsnap(robot, vision, cam: str, path: str) -> None:
+    """只拍一张存下来，不开串口、不动机械臂。支架相机存的是 640×360 的小图（和 rtlocate 做差用的同一种），并报告相机对齐和有没有被碰。"""
+    import cv2
+
+    if cam not in ("front", "wrist"):
+        return robot.out(ok=False, error="相机只能是 front 或 wrist")
+    if cam == "wrist":
+        img = robot.snap("wrist")
+        if img is None:
+            return robot.out(ok=False, error="手腕相机打不开")
+        extra = {}
+    else:
+        got = _front(robot, vision)
+        if got is None:
+            return robot.out(ok=False, error="支架相机打不开")
+        _, img, A, source, check = got
+        extra = dict(align_source=source if A is not None else None, affine=None if A is None else [[float(v) for v in row] for row in A],
+                     camera_check=check)
+    if not cv2.imwrite(path, img):
+        return robot.out(ok=False, error=f"照片写不进 {path}")
+    robot.out(ok=True, camera=cam, path=path, size=[int(img.shape[1]), int(img.shape[0])], brightness=round(float(img.mean()), 1), **extra)
+
+
+TOUCH_MAX_K = 1.0        # 下探总量的硬上限：1 个 UP（项目二注释里 1 个 UP 约 5 cm）。命令行给得再大也不超过它
+TOUCH_NEAR = 60          # 开始时离这个目标的抓取位最多差这么多计数（和项目二 descend 判断"在上方"用的 60 一样）
+
+
+def _touch_keys():
+    """操作者的按键。终端里：↓ / j 往下一步，↑ / k 往上一步，f 切换粗 / 细步，回车 / s 记下这一点，q 放弃。
+    不是终端时（测试）：从标准输入读单词 down / up / fine / save / quit。"""
+    if not sys.stdin.isatty():
+        for line in sys.stdin:
+            yield from line.split()
+        return
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)           # 逐键读、不回显；Ctrl+C 仍然有效
+        while True:
+            ch = os.read(fd, 1)
+            if not ch:
+                return
+            if ch == b"\x1b":
+                yield {b"[A": "up", b"[B": "down"}.get(os.read(fd, 2), "")
+            else:
+                yield {b"j": "down", b"k": "up", b"f": "fine", b"\r": "save", b"\n": "save", b"s": "save", b"q": "quit"}.get(ch.lower(), "")
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def rttouch(robot, out_path: str, step: float, max_k: float, push_stop: int) -> None:
+    """量"抓取位到桌面"的差量：机械臂已经在某个目标的抓取位（look → hover → descend 之后），操作者一步步往下点，指尖碰到桌面时记下关节。
+
+    每一步都是从名义抓取位沿项目二的"竖直往上"方向（up_for）反着走 k 个 UP，k 只在 [0, max_k] 里；目标超出项目二的限位就拒绝这一步，不夹紧。
+    每步走完看读数：关节被桌面顶住时读数会比指令"高"，比开始时多出 push_stop 计数以上就自动退回一步并提示。
+    走的是项目二的 Arm.move（慢速、带它的跟踪 / 坏读 / 到位保护）。结束时回到抓取位；出故障或 Ctrl+C 时停在原地、保持力矩。
+    """
+    import time
+
+    import numpy as np
+
+    def tell(msg: str) -> None:
+        print(msg, file=sys.stderr, flush=True)
+
+    st = robot.load_state()
+    if "target" not in st or st.get("phase") != "grasp":
+        return robot.out(ok=False, error="要先 look → hover → descend，停在抓取位再量")
+    if not (0 < step <= 0.1 and 0 < max_k <= TOUCH_MAX_K and push_stop > 0):
+        return robot.out(ok=False, error=f"参数不对：每步 0–0.1 个 UP，总量不超过 {TOUCH_MAX_K} 个 UP")
+    _, grasp, _ = robot._target_poses(st)
+    up = np.asarray(robot.up_for(grasp), float)
+    watch = [j for j in range(5) if abs(up[j]) >= 0.2 * np.abs(up[:5]).max()]     # 只看"往上"方向里动得多的关节（起点区是肩和腕俯仰）
+    arm = robot.Arm()
+    keys = _touch_keys()
+    k, fine, steps, backed_off, p, tgt = 0.0, False, [], False, None, None
+    try:
+        cur = arm.read()
+        if max(abs(cur[i] - grasp[i]) for i in range(5)) > TOUCH_NEAR:
+            return robot.out(ok=False, error="不在这个目标的抓取位，先 descend", joints=cur)
+        if robot._gripper_closed(cur):
+            return robot.out(ok=False, error="夹爪要张开着量", joints=cur)
+        base = [*[int(v) for v in grasp[:5]], int(cur[5])]
+        lag0 = np.asarray(cur[:5], float) - np.asarray(base[:5], float)
+        p, tgt = cur, base
+        tell(f"在抓取位。↓ 往下一步（每步 {step} 个 UP）  ↑ 往上一步  f 细步  回车 记下  q 放弃。最多往下 {max_k} 个 UP。")
+        for key in keys:
+            if key == "fine":
+                fine = not fine
+                tell(f"{'细' if fine else '粗'}步：每步 {step / 2 if fine else step} 个 UP")
+                continue
+            if key in ("down", "up"):
+                k2 = round(k + (step / 2 if fine else step) * (1 if key == "down" else -1), 4)
+                if k2 < 0:
+                    tell("已经在抓取位，不再往上")
+                    continue
+                if k2 > max_k:
+                    tell(f"已经到下探上限（{max_k} 个 UP），不再往下")
+                    continue
+                want = np.asarray(base, float)
+                want[:5] -= k2 * up[:5]
+                want = [int(round(v)) for v in want]
+                over = [j for j in range(6) if not robot.LIMITS[j, 0] <= want[j] <= robot.LIMITS[j, 1]]
+                if over:
+                    tell(f"关节 {over[0] + 1} 会超出限位，拒绝这一步")
+                    steps.append(dict(k=k2, refused="limit", joint=over[0] + 1))
+                    continue
+                p, tgt, k = arm.move(want, robot.VSLOW), want, k2
+                err = np.asarray(p[:5], float) - np.asarray(tgt[:5], float) - lag0
+                push = float(max(np.sign(up[j]) * err[j] for j in watch))
+                steps.append(dict(k=k, cmd=tgt, read=[int(v) for v in p], push=round(push, 1)))
+                tell(f"k = {k:.3f} 个 UP，顶住量 {push:+.0f} 计数")
+                if key == "down" and push > push_stop:
+                    k2 = round(max(0.0, k - (step / 2 if fine else step)), 4)
+                    want = np.asarray(base, float)
+                    want[:5] -= k2 * up[:5]
+                    want = [int(round(v)) for v in want]
+                    p, tgt, k, backed_off = arm.move(want, robot.VSLOW), want, k2, True
+                    steps.append(dict(k=k, cmd=tgt, read=[int(v) for v in p], backed_off=True))
+                    tell(f"读数比指令高出 {push:.0f} 计数，看起来已经顶住桌面：退回一步到 k = {k:.3f}。觉得就是这里就按回车。")
+                continue
+            if key in ("save", "quit"):
+                saved = key == "save"
+                rec = dict(time=time.strftime("%Y-%m-%dT%H:%M:%S"), target=st["target"], offset=st.get("offset", [0, 0]), k=k, up=[float(v) for v in up],
+                           grasp_cmd=base, grasp_read=[int(v) for v in cur], touch_cmd=tgt, touch_read=[int(v) for v in p],
+                           delta_read=[int(p[j] - cur[j]) for j in range(5)], backed_off=backed_off, step=step, steps=steps)
+                back = arm.move(base, robot.VSLOW)
+                if saved:
+                    with open(out_path, "w") as f:
+                        json.dump(rec, f, ensure_ascii=False)
+                return robot.out(ok=True, saved=saved, k=k, delta_read=rec["delta_read"], backed_off=backed_off, n_steps=len(steps),
+                                 path=out_path if saved else None, at="grasp", joints=back)
+        back = arm.move(base, robot.VSLOW)          # 输入结束了还没说记不记：当作放弃
+        robot.out(ok=True, saved=False, k=k, n_steps=len(steps), at="grasp", joints=back)
+    except robot.MotionFault as e:
+        robot.out(ok=False, error=f"{e}。已停下、保持力矩，没有做任何补救动作", fault=e.kind, k=k, **e.info)
+    except KeyboardInterrupt:
+        robot.out(ok=False, error="被 Ctrl+C 中断：停在当前位置、保持力矩，没有回抓取位", interrupted=True, k=k)
+    finally:
+        keys.close()
+        arm.close()
+
+
+HIGH_EXTRA = 1.6          # 带 --hover-high 时差量上限放宽这么多：悬停抬到项目二的平移高度（它的 CLEAR = 1.6 个 UP）
+RES_MAX = 200             # 示范给的"高度以外的关节差量"每个关节最多这么多计数（约 17.5°）；瓶子的示范最大 133
+K_RANGE = (-0.3, 0.8)     # 示范给的高度差量（单位：项目二的 UP）允许的范围；超出就拒绝，不夹紧。0.8 大约就是药盒的悬停高度
+
+
+def _along(delta, up) -> tuple[float, list[int]]:
+    """关节差在"竖直往上"方向上的分量（几个 UP），和扣掉它之后剩下的。"""
+    import numpy as np
+
+    d, u = np.asarray(delta, float)[:4], np.asarray(up, float)[:4]
+    k = float(d @ u / (u @ u))
+    return k, [int(round(v)) for v in d - k * u]
+
+
+def rtdemofit(robot, demo_json: str) -> None:
+    """一条示范和项目二的手教表对照：合爪处比药盒那一层的抓取位高几个 UP；松手处比放置垫上药盒的夹取位高几个 UP。只算，不开串口。
+
+    示范前物体在哪（located_px）、放下后在哪（placed_px）都是支架相机基准画面的像素，由采集流程拍照得到。
+    """
+    import numpy as np
+
+    import grasp_map
+
+    d = json.loads(Path(demo_json).read_text())
+    res = dict(ok=True)
+    loc, placed = d.get("located_px"), d.get("placed_px")
+    if loc:
+        gm = robot.GraspMap(robot.load())
+        xy = np.array([loc["x"], loc["y"]], float)
+        if not gm.inside(xy):
+            return robot.out(ok=False, error="示范时物体不在手教覆盖的范围里，对照不了")
+        g = gm.pose(xy, loc.get("yaw", 0.0), "grasp")
+        h = gm.pose(xy, loc.get("yaw", 0.0), "hover")
+        k, rest = _along(np.array(d["grasp_joints"][:4], float) - np.array(g[:4], float), robot.UP)
+        res.update(grasp_k=round(k, 3), grasp_residual=rest, hover_k=round(_along(np.array(h[:4], float) - np.array(g[:4], float), robot.UP)[0], 3))
+    if placed:
+        pm = grasp_map.PadModel()
+        xy = np.array([placed["x"], placed["y"]], float)
+        if pm.inside(xy):
+            g = pm.pose(xy, pm.a0, "grasp")
+            k, rest = _along(np.array(d["release_joints"][:4], float) - np.array(g[:4], float), robot.pad_up())
+            res.update(place_k=round(k, 3), place_residual=rest)
+        else:
+            res.update(place_k=None, place_note="放下的位置不在放置垫模型的范围里")
+    robot.out(**res)
+
+
+def install_height_offsets(robot, grasp_k: float | None, place_k: float | None, res: list[int] | None = None, hover_high: bool = False) -> None:
+    """按示范给的高度差量改抓取和放置的高度（不改项目二的文件，只在这个进程里包一层）。
+
+    抓取：项目二给出的抓取位再沿"往上"抬 grasp_k 个 UP；悬停位不变。放置到垫子：松手高度在药盒夹取位上方 place_k 个 UP（项目二的 PLACE_CLEAR）。
+    结果超出项目二的关节限位就拒绝（和项目二自己"不在覆盖范围"的拒绝一样，一行 JSON 后退出），不夹紧。
+    """
+    import numpy as np
+
+    high: list[list[int]] = []          # 抬高后的悬停位（起点区的、放置垫的）：raised() 遇到它们不再往上加
+    raised0 = robot.raised
+    if grasp_k is not None or hover_high:
+        real = robot._target_poses
+
+        def target_poses(st):
+            hover, grasp, xy = real(st)
+            up = np.asarray(robot.up_for(grasp), float)
+            new = np.asarray(grasp, float)[:5] + (grasp_k or 0.0) * up[:5]
+            if res:
+                new[:len(res)] += np.asarray(res, float)          # 示范的抓取位和手教表之间除了高度以外剩下的关节差量（高的物体在照片里的中心不是它的底）
+            new = [int(round(v)) for v in new]
+            if hover_high:               # 悬停在项目二的平移高度（它自己的 raised()），高过立着的高物体再过去
+                hover = [*[int(v) for v in raised0(hover)[:5]], *hover[5:]]
+                if not any(np.array_equal(hover[:5], h[:5]) for h in high):
+                    high.append(hover)
+            for name, q in (("抓取位", new), ("悬停位", hover)):
+                if any(not robot.LIMITS[j, 0] <= q[j] <= robot.LIMITS[j, 1] for j in range(5)):
+                    raise SystemExit(json.dumps(dict(ok=False, error=f"按示范算出的{name}超出关节限位，拒绝移动", pose=[int(v) for v in q[:5]]), ensure_ascii=False))
+            return hover, [*new, *grasp[5:]], xy
+
+        robot._target_poses = target_poses
+    if hover_high:
+        pad0 = robot.grasp_map.PadModel.pose
+
+        def pad_pose(self, xy, a, kind):
+            q = pad0(self, xy, a, kind)
+            if kind != "hover":
+                return q
+            q2 = [*[int(round(v)) for v in np.asarray(q, float)[:5] + robot.CLEAR * np.asarray(robot.pad_up(), float)[:5]], *q[5:]]
+            if any(not robot.LIMITS[j, 0] <= q2[j] <= robot.LIMITS[j, 1] for j in range(5)):
+                raise SystemExit(json.dumps(dict(ok=False, error="放置垫上方抬高后超出关节限位，拒绝移动", pose=q2[:5]), ensure_ascii=False))
+            if not any(np.array_equal(q2[:5], h[:5]) for h in high):
+                high.append(q2)
+            return q2
+
+        robot.grasp_map.PadModel.pose = pad_pose
+
+        def raised(pose, k: float = robot.CLEAR):
+            """已经在抬高后的悬停位：不再往上加。别的姿势照旧抬，但不超过同一侧抬高后的悬停位那么高（按肩关节比）。"""
+            p5 = np.asarray(pose, float)[:5]
+            if any(np.abs(p5 - np.asarray(h, float)[:5]).max() <= 2 for h in high):
+                return [int(round(v)) for v in pose]
+            up = np.asarray(robot.up_for(pose), float)
+            same = [h for h in high if np.array_equal(np.asarray(robot.up_for(h), float), up)]
+            if same and abs(up[1]) > 1e-6:
+                k = min(k, max(0.0, max((h[1] - p5[1]) / up[1] for h in same)))
+            return raised0(pose, k)
+
+        robot.raised = raised
+    if place_k is not None:
+        robot.PLACE_CLEAR = float(place_k)
+
+
+def install_grip_lead(robot, lead: int) -> None:
+    """遥操作录示范时限制夹爪的力：写给从臂夹爪的指令最多比它最近一次读数多 lead 计数（只会让指令变小）。
+
+    项目二的 teleop 对夹爪只有一个固定上限 GRIP_CAP（为软药盒定的 1660）；硬的新物体没有合适的固定上限，
+    主臂捏到底时从臂夹爪会用全力顶着。这里照项目二 gripfollow 的做法（GRIPFOLLOW_LEAD = 40，12-04 上机用过）加在串口这一层。
+    """
+    real_arm = robot.Arm
+
+    class LeadArm(real_arm):
+        def __init__(self) -> None:
+            super().__init__()
+            port, last = self.port, {"g": None}
+            write0, read0 = port.write_positions, port.read_positions
+
+            def read(*a, **k):
+                r = read0(*a, **k)
+                g = r.positions[5]
+                if 0 <= g <= 4095:
+                    last["g"] = int(g)
+                return r
+
+            def write(c):
+                c = [int(v) for v in c]
+                if last["g"] is not None and c[5] > last["g"] + lead:
+                    c[5] = last["g"] + lead
+                return write0(c)
+
+            port.write_positions, port.read_positions = write, read
+
+    robot.Arm = LeadArm
+
+
+def rtaim(robot, x: str, y: str, angle: str) -> None:
+    """把项目二的目标设成一个给定的像素位置（不拍照、不开串口）：量桌面时桌上没有物体可找。位置来自场景库，不在手教覆盖范围里就拒绝。"""
+    import numpy as np
+
+    c = np.array([float(x), float(y)])
+    if not robot.GraspMap(robot.load()).inside(c):
+        return robot.out(ok=False, error="这个点不在手教覆盖的范围里", target=c.tolist())
+    st = robot.load_state()
+    st.update(target=dict(center_ref=[float(c[0]), float(c[1])], angle_ref=float(angle)), offset=[0.0, 0.0])
+    st.pop("align", None)
+    robot.save_state(st)
+    robot.out(ok=True, target_ref=c.tolist(), angle_deg=float(angle))
+
+
+def rtguard(robot, out_path: str, step: float, max_k: float, push_stop: int, stay: bool, lift: float, speed: float = 0.0) -> None:
+    """自己往下探到碰到为止（本人 2026-12-06 提出：手臂像夹爪一样"刚好碰到、不过度"）。没有力传感器，只有位置：
+    被顶住的关节读数跟不上指令，落后量就是舵机在使的劲。所以一小步一小步往下走，每步停稳读一次，
+    落后量比开始时多出 push_stop 计数就算碰到，不再往下。
+
+    起点：某个目标的抓取位（look / rtlocate / rtaim → hover → descend 之后），夹爪张开。方向、限位、每步的走法和 rttouch 一样。
+    碰到之后：stay = False（量桌面）回到抓取位；stay = True（接着要合爪）退到"指令 ≈ 读数"的地方再抬 lift 个 UP，停在那里。
+    一直没碰到（走完 max_k）：回抓取位，contact = false。出故障时停在原地、保持力矩。
+    """
+    import time
+
+    import numpy as np
+
+    st = robot.load_state()
+    if "target" not in st or st.get("phase") != "grasp":
+        return robot.out(ok=False, error="要先 hover → descend，停在抓取位再往下探")
+    if not (0 < step <= 0.1 and 0 < max_k <= TOUCH_MAX_K and push_stop > 0 and 0 <= lift <= 0.2):
+        return robot.out(ok=False, error=f"参数不对：每步 0–0.1 个 UP，总量不超过 {TOUCH_MAX_K} 个 UP，回抬 0–0.2 个 UP")
+    _, grasp, _ = robot._target_poses(st)
+    up = np.asarray(robot.up_for(grasp), float)
+    watch = [j for j in range(5) if abs(up[j]) >= 0.2 * np.abs(up[:5]).max()]
+    arm = robot.Arm()
+    k, steps, contact, reason, p, tgt = 0.0, [], False, "max_depth", None, None
+
+    def pose_at(kk: float) -> list[int]:
+        want = np.asarray(base, float)
+        want[:5] -= kk * up[:5]
+        return [int(round(v)) for v in want]
+
+    try:
+        cur = arm.read()
+        if max(abs(cur[i] - grasp[i]) for i in range(5)) > TOUCH_NEAR:
+            return robot.out(ok=False, error="不在这个目标的抓取位，先 descend", joints=cur)
+        if robot._gripper_closed(cur):
+            return robot.out(ok=False, error="夹爪要张开着往下探", joints=cur)
+        base = [*[int(v) for v in grasp[:5]], int(cur[5])]
+        lag0 = np.asarray(cur[:5], float) - np.asarray(base[:5], float)
+        p, tgt, push, jmax = cur, base, 0.0, watch[0]
+        if speed > 0:
+            # 连续慢速往下（本人 2026-12-06：一步一停太慢）。项目二的 follow 每个周期（50 Hz）读一次，monitor 说停就停在读数上——
+            # 指令不再超前读数，也就不再使劲。匀速走时读数本来就落后一点：先取开始 0.2–0.5 秒的落后量当基线，比基线多出 push_stop 才算碰到。
+            end = pose_at(max_k)
+            over = [j for j in range(6) if not robot.LIMITS[j, 0] <= end[j] <= robot.LIMITS[j, 1]]
+            if over:
+                return robot.out(ok=False, error=f"往下探的终点会让关节 {over[0] + 1} 超出限位，拒绝", joints=cur)
+            n = max(2, int(float(np.abs(np.asarray(end, float) - np.asarray(base, float))[:5].max()) / speed * robot.traj.RATE))
+            rows = np.asarray(base, float) + (np.asarray(end, float) - np.asarray(base, float)) * (np.arange(1, n + 1)[:, None] / n)
+            trace, early = [], []
+
+            def monitor(i, r):
+                e = np.asarray(r[:5], float) - rows[i][:5] - lag0
+                v = float(max(np.sign(up[j]) * e[j] for j in watch))
+                trace.append(round(v, 1))
+                if 10 <= i < 25:
+                    early.append(v)
+                ref = float(np.median(early)) if i >= 25 else 10.0          # 基线还没取到时用一个宽一点的固定值
+                return v - ref > push_stop
+
+            p, stopped = arm.follow(rows, monitor=monitor)
+            contact, reason = stopped is not None, "contact" if stopped is not None else "max_depth"
+            gone = [(base[j] - p[j]) / up[j] for j in watch]          # 停下的读数离抓取位多少个 UP
+            k = round(float(min(gone)) if contact else float(np.median(gone)), 3)       # 碰到时取被顶住最多的那个关节
+            push = trace[-1] if trace else 0.0
+            steps, tgt = [dict(continuous=True, speed=speed, rows=n, stopped_row=stopped, push_trace=trace[::5])], [int(v) for v in p]
+        while speed <= 0 and k + step <= max_k + 1e-9:
+            k2 = round(k + step, 4)
+            want = pose_at(k2)
+            over = [j for j in range(6) if not robot.LIMITS[j, 0] <= want[j] <= robot.LIMITS[j, 1]]
+            if over:
+                reason = "limit"
+                steps.append(dict(k=k2, refused="limit", joint=over[0] + 1))
+                break
+            p, tgt, k = arm.move(want, robot.VSLOW), want, k2
+            err = np.asarray(p[:5], float) - np.asarray(tgt[:5], float) - lag0
+            pushes = {j: float(np.sign(up[j]) * err[j]) for j in watch}
+            jmax = max(pushes, key=pushes.get)
+            push = pushes[jmax]
+            steps.append(dict(k=k, cmd=tgt, read=[int(v) for v in p], push=round(push, 1), err=[round(float(v), 1) for v in err]))
+            if push > push_stop:
+                contact, reason = True, "contact"
+                break
+        # 碰到的地方：从触发的那一步往回扣掉落后量（按落后最多的那个关节折成 UP）
+        k_touch = (k if speed > 0 else round(max(0.0, k - push / abs(up[jmax])), 3)) if contact else None
+        rec = dict(time=time.strftime("%Y-%m-%dT%H:%M:%S"), auto=True, target=st["target"], offset=st.get("offset", [0, 0]),
+                   k=k_touch, k_trigger=k, push=round(push, 1), push_stop=push_stop, contact=contact, reason=reason, up=[float(v) for v in up],
+                   grasp_cmd=base, grasp_read=[int(v) for v in cur], touch_cmd=tgt, touch_read=[int(v) for v in p],
+                   delta_read=[int(p[j] - cur[j]) for j in range(5)], step=step, steps=steps)
+        if stay and contact:
+            # 从停下时的实际读数整体往上抬 lift（本人 2026-12-06 看到：按"碰到的深度"退回去指尖还顶着桌面——
+            # 肩被顶住时腕俯仰还在往下走，只按肩折算的深度偏浅）。连续模式停下时指令已经等于读数。
+            k_hold = round(max(0.0, k_touch - lift), 4)
+            src = p if speed > 0 else pose_at(k_touch)
+            hold_pose = [*[int(round(src[j] + lift * up[j])) for j in range(5)], int(base[5])]
+            end, at = arm.move(hold_pose, robot.VSLOW), "contact"
+            rec.update(k_hold=k_hold, hold_cmd=hold_pose, hold_read=[int(v) for v in end])
+        else:
+            end, at, k_hold = arm.move(base, robot.VSLOW), "grasp", None
+        with open(out_path, "w") as f:
+            json.dump(rec, f, ensure_ascii=False)
+        robot.out(ok=True, contact=contact, reason=reason, k=k_touch, k_trigger=k, k_hold=k_hold, push=round(push, 1), n_steps=len(steps),
+                  delta_read=rec["delta_read"], path=out_path, at=at, joints=end)
+    except robot.MotionFault as e:
+        robot.out(ok=False, error=f"{e}。已停下、保持力矩，没有做任何补救动作", fault=e.kind, k=k, steps=steps, **e.info)
+    finally:
+        arm.close()
+
+
+GRIP_GUARD = dict(step=20, period=0.06, lead=25, settle=0.15, squeeze=30)
+
+
+def rtgrip(robot) -> None:
+    """合爪合到"刚好夹住"为止（没有示范的姿态用；本人 2026-12-06 定的"有限的、固定的力"）。
+
+    指令每 60 ms 加 20 计数；读数落后指令超过 25 就停 0.15 秒再读一次，还落后这么多才算顶住（匀速合的时候读数本来就落后）。
+    顶住后最终指令 = 读数 + 30（示范时本人合到落后 40，立着自动抓成功那次落后 30）。一路没顶住、合到项目二的"夹住"读数上限（HOLD_MAX）就是夹空，
+    夹空时停在那里不张开，由调用方决定。手臂关节保持当前指令不动。
+    """
+    import time
+
+    g = GRIP_GUARD
+    arm = robot.Arm()
+    try:
+        cur = arm.read()
+        hold = [int(v) for v in arm.cmd[:5]]
+        c, r, contact = int(cur[5]), int(cur[5]), False
+        while c < robot.GRIP_MAX and r < robot.HOLD_MAX:
+            c = min(c + g["step"], int(robot.GRIP_MAX))
+            arm.port.write_positions([*hold, c])
+            time.sleep(g["period"])
+            r = int(robot._quick_read(arm)[5])
+            if c - r > g["lead"]:
+                time.sleep(g["settle"])
+                r = int(robot._quick_read(arm)[5])
+                if c - r > g["lead"]:
+                    contact = True
+                    break
+        final = min(r + g["squeeze"], int(robot.GRIP_MAX)) if contact else c
+        arm.port.write_positions([*hold, final])
+        arm.cmd = [*hold, final]
+        time.sleep(0.4)
+        p = arm.read()
+        st = robot.load_state()
+        st["grip_cmd"] = int(final)
+        robot.save_state(st)
+        robot.out(ok=True, holding=bool(contact and p[5] < robot.HOLD_MAX), judged=True, gripper=int(p[5]), command=int(final),
+                  contact_reading=r if contact else None, squeeze=int(final - p[5]))
+    finally:
+        arm.close()
+
+
+def lead_probe(robot, pose_file: Path) -> None:
+    """测试用（只在假模式）：夹爪指令给到合爪上限，看实际写下去的是多少。"""
+    arm = robot.Arm()
+    try:
+        p = arm.read()
+        arm.port.write_positions([*p[:5], int(robot.GRIP_MAX)])
+        print(json.dumps(dict(ok=True, read=int(p[5]), asked=int(robot.GRIP_MAX), written=json.loads(pose_file.read_text())[5])))
+    finally:
+        arm.close()
 
 
 def guard_probe(root: Path) -> None:
@@ -269,6 +747,18 @@ def main() -> None:
     ap.add_argument("--shoulder-flipped", choices=["true", "false", "null"], default="null")
     ap.add_argument("--grip-cap", help="none = 合到顶住为止再多压一点（固定力道）；整数 = 合到这个指令就停（软的物体）；不给 = 用项目二现在的设置")
     ap.add_argument("--fake-grip-stop", type=int)
+    ap.add_argument("--fake-shoulder-floor", type=int)
+    ap.add_argument("--grip-lead", type=int, help="只用于 teleop：从臂夹爪指令最多比读数多这么多计数（硬物体录示范时限力）")
+    ap.add_argument("--grasp-k", type=float, help="抓取位比项目二手教的那一层高几个 UP（来自这个物体的示范）")
+    ap.add_argument("--place-k", type=float, help="放到垫子上时，松手高度比药盒夹取位高几个 UP（来自示范）")
+    ap.add_argument("--touch-step", type=float, default=0.04, help="rttouch 每步往下多少个 UP（0.04 约 2 mm，按项目二\"1 个 UP 约 5 cm\"估）")
+    ap.add_argument("--touch-max", type=float, default=0.6, help="rttouch 最多往下多少个 UP")
+    ap.add_argument("--touch-push-stop", type=int, default=30, help="rttouch：读数比指令高出这么多计数就当顶住桌面、退回一步（没有实测依据的初值）")
+    ap.add_argument("--hover-high", action="store_true", help="悬停抬到项目二的平移高度（立着的高物体）；放置垫上方也一样")
+    ap.add_argument("--grasp-res", help="抓取位在高度差量之外再加的关节差量：底座,肩,肘,腕俯仰（计数，来自示范）")
+    ap.add_argument("--guard-stay", action="store_true", help="rtguard：碰到后停在刚碰到的地方（接着合爪），不回抓取位")
+    ap.add_argument("--guard-speed", type=float, default=0.0, help="rtguard：连续往下的速度（计数/秒，按动得最多的关节）；0 = 一步一停")
+    ap.add_argument("--guard-lift", type=float, default=0.04, help="rtguard --guard-stay：碰到后再抬起多少个 UP 才停（免得指尖贴着桌面合爪）")
     ap.add_argument("words", nargs=argparse.REMAINDER)
     a = ap.parse_args()
     words = a.words[1:] if a.words[:1] == ["--"] else a.words
@@ -280,9 +770,23 @@ def main() -> None:
 
     if not words:
         refuse("没有给命令")
+    if a.grip_lead is not None and (words[0] not in ("teleop", "rtleadprobe") or a.grip_lead <= 0):
+        refuse("--grip-lead 只能用于 teleop：自动合爪靠\"指令比读数多 80\"判断顶住，限了就判断不出来")
+    k_hi = K_RANGE[1] + (HIGH_EXTRA if a.hover_high else 0.0)
+    for name, k in (("--grasp-k", a.grasp_k), ("--place-k", a.place_k)):
+        if k is not None and not K_RANGE[0] <= k <= k_hi:
+            refuse(f"{name} {k} 不在允许的范围 [{K_RANGE[0]}, {k_hi}] 里（单位 UP）")
+    res = None
+    if a.grasp_res:
+        res = [int(v) for v in a.grasp_res.split(",")]
+        if len(res) != 4 or max(abs(v) for v in res) > RES_MAX:
+            refuse(f"--grasp-res 要 4 个数（底座、肩、肘、腕俯仰），每个不超过 ±{RES_MAX} 计数")
+    if words[0] == "rtleadprobe" and not a.fake:
+        refuse("rtleadprobe 只在假模式下用")
     if out == root or str(out).startswith(str(root) + os.sep):
         refuse("--out 不能在项目二目录里")
-    if not a.fake and a.shoulder_flipped == "null":
+    camera_only = words[0] in ("rtsnap", "rtsay", "rtdemofit", "rtaim")     # 只拍照 / 只说话：不开串口，所以不需要肩关节那一项确认；硬件开关照样要
+    if not a.fake and a.shoulder_flipped == "null" and not camera_only:
         refuse("machine.yaml 里 p2.follower_shoulder_flipped 还没确认（肩关节舵机现在是不是装反的）")
     if not a.fake and os.environ.get("RT_ALLOW_HARDWARE") != "1":
         refuse("真机模式需要本人设 RT_ALLOW_HARDWARE=1")
@@ -299,11 +803,22 @@ def main() -> None:
         return guard_probe(root)
 
     sys.path.insert(0, str(root / "agent"))
-    sys.argv = [str(root / "agent" / "robot.py"), *[w for w in words if words[0] not in ("rtstate", "rtlocate")]]
+    sys.argv = [str(root / "agent" / "robot.py"), *[w for w in words if not words[0].startswith("rt")]]
     import robot
     import vision
 
-    if not a.fake:
+    if camera_only and not a.fake:
+        def no_serial(*_a, **_k):
+            raise RuntimeError("rt：只拍照的命令不允许打开串口")
+
+        robot.NexArmPort = no_serial
+        try:
+            import serial
+
+            serial.Serial = no_serial
+        except ImportError:
+            pass
+    elif not a.fake:
         from nexarm_teleop import FOLLOWER_PORT, follower_fix
 
         active = follower_fix.shoulder_c(FOLLOWER_PORT) is not None
@@ -320,11 +835,32 @@ def main() -> None:
     if a.grip_cap is not None:
         robot.GRIP_CAP = None if a.grip_cap == "none" else int(a.grip_cap)
     if a.fake:
-        install_fakes(robot, out, a.fake_front, a.fake_wrist, a.fake_grip_stop)
+        install_fakes(robot, out, a.fake_front, a.fake_wrist, a.fake_grip_stop, a.fake_shoulder_floor)
+    if a.grip_lead is not None:
+        install_grip_lead(robot, a.grip_lead)
+    install_height_offsets(robot, a.grasp_k, a.place_k, res, a.hover_high)
+    if words[0].startswith("rt"):
+        robot._CMD[:] = words
     if words[0] == "rtstate":
         return rtstate(robot)
+    if words[0] == "rtsnap":
+        return rtsnap(robot, vision, *words[1:3])
+    if words[0] == "rtdemofit":
+        return rtdemofit(robot, words[1])
+    if words[0] == "rtsay":
+        robot.say(" ".join(words[1:]))          # 项目二的语音：朗读完才返回，同时弹桌面通知
+        return print(json.dumps(dict(ok=True, said=" ".join(words[1:])), ensure_ascii=False))
+    if words[0] == "rttouch":
+        return rttouch(robot, words[1], a.touch_step, a.touch_max, a.touch_push_stop)
+    if words[0] == "rtguard":
+        return rtguard(robot, words[1], a.touch_step, a.touch_max, a.touch_push_stop, a.guard_stay, a.guard_lift, a.guard_speed)
+    if words[0] == "rtgrip":
+        return rtgrip(robot)
+    if words[0] == "rtaim":
+        return rtaim(robot, *words[1:4])
+    if words[0] == "rtleadprobe":
+        return lead_probe(robot, out / "fake_pose.json")
     if words[0] == "rtlocate":
-        robot._CMD[:] = words
         return rtlocate(robot, vision, *words[1:4])
     robot.main()
 
