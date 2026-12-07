@@ -70,6 +70,8 @@ def resolve(f: dict) -> dict:
     """事实 → 抓法。每个决定由最先匹配的那条规则给出；没有规则管到的决定列在 missing 里。"""
     method, by, params, used = {}, {}, {}, []
     for r in rules():
+        if r.get("status") == "retired":         # 被换掉的规则留在文件里（名下还有证据），不再参与选择
+            continue
         if any(f.get(k) is None or f[k] != v for k, v in (r.get("when") or {}).items()):
             continue
         took = [k for k in r["then"] if k not in method]
@@ -85,7 +87,7 @@ def resolve(f: dict) -> dict:
 def method_of_fields(od: dict, fields: dict) -> dict:
     """适配器实际要用的开关（物体库里写的）→ 同一套说法，好和规则给的抓法比。"""
     native = (od.get("detect") or {}).get("method") == "p2_native"
-    close = "limited" if fields.get("grip_close") == "limited" else "demo_command" if isinstance(fields.get("grip_cap"), int) else "p2"
+    close = fields["grip_close"] if fields.get("grip_close") in ("limited", "full") else "demo_command" if isinstance(fields.get("grip_cap"), int) else "p2"
     return dict(descent="p2" if native else fields.get("grasp_mode"), close=close, hover="high" if fields.get("hover_high") else "normal")
 
 
@@ -126,7 +128,8 @@ def observed_method(od: dict, cmds: list[dict]) -> dict:
     native = (od.get("detect") or {}).get("method") == "p2_native"
     pick = next((c.get("result") or {} for c in cmds if c["words"][0] == "pick"), None)
     if "rtgrip" in words:
-        close = "limited"
+        grip = next(c.get("result") or {} for c in cmds if c["words"][0] == "rtgrip")
+        close = "full" if grip.get("mode") == "full" else "limited"
     elif pick is not None:
         # 带固定合爪上限时项目二不判断夹没夹住。原生物体（药盒）用的是项目二自己的固定上限，也不判断，但那是它的默认合爪
         close = "demo_command" if pick.get("judged") is False and not native else "p2"

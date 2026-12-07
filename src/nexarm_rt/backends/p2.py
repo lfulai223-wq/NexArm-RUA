@@ -143,13 +143,15 @@ class P2Backend(Backend):
         guarded = gr.get("mode") == "guarded"        # 往下探到碰到为止再合爪：k 是开始往下探的高度，不是抓取高度
         # limited：高度照示范（固定），合爪用自己的限力合爪（rtgrip），不合到示范的指令。给夹到哪儿厚度都不一样的软物体用
         #（2026-12-06 毛绒挂件：示范合到 2073 / 2100，自动抓那次在 2003 就顶住，按固定指令合会一直顶着）
-        limited = guarded or grip.get("mode") == "limited"
+        # full：软物体，一路合到合爪上限、一直顶着（本人 2026-12-07 定，"夹到不能夹为止"）。高度同样照示范
+        full = not guarded and grip.get("mode") == "full"
+        limited = guarded or grip.get("mode") in ("limited", "full")
         if limited:
             cap = "none"          # 限力合爪后读数分得出夹没夹住：让项目二搬运途中照常看夹爪读数（有固定上限时它不看），掉了能发现
         return dict(pose=pose, grip_cap=cap, align=(od.get("align") or {}).get("mode", "p2_native"), grasp_mode="guarded" if guarded else "fixed",
                     grasp_k=gr.get("start_k") if guarded else gr.get("k_up"), place_k=pl.get("k_up"), hold_reading=gr.get("hold_reading"),
                     grip_judge=grip.get("judge"), hover_high=od.get("hover") == "high", grasp_res=None if guarded else gr.get("res_counts"),
-                    grip_close="limited" if limited else "p2",
+                    grip_close="full" if full else "limited" if limited else "p2",
                     wrist_photo=bool(gr.get("wrist_photo")))
 
     def _adapter(self) -> dict:
@@ -196,7 +198,8 @@ class P2Backend(Backend):
             from ..register import padded_box       # 只在找新物体时才需要 OpenCV
 
             roi = padded_box(self.scene["regions"][region]["bounds_px"])
-            r = self._cmd("rtlocate", odir / "appearance.npz", empty, json.dumps(roi))
+            others = [str(p) for p in sorted((config.lib_dir() / "objects").glob("*/appearance.npz")) if p.parent.name != oid]
+            r = self._cmd("rtlocate", odir / "appearance.npz", empty, json.dumps(roi), region, json.dumps(others))
         cam, img = r.get("camera_check") or {}, r.get("image")
         if not r.get("ok"):
             err = str(r.get("error", ""))
@@ -239,7 +242,9 @@ class P2Backend(Backend):
         det = Detection(oid, region, dict(x=float(c[0]), y=float(c[1]), yaw=float(r["angle_deg"])), bool(r.get("reachable")),
                         mm_per_px=(r.get("error") or {}).get("mm_per_px"),
                         extra={"p2_seq": ad["look_seq"], "snapped": bool(r.get("snapped")), "method": r.get("method"),
-                               "pose": pose, "pose_rivals": r.get("pose_rivals", [])})
+                               "pose": pose, "pose_rivals": r.get("pose_rivals", []),
+                               # 立着的细长物体：它的底在哪（验证"放在哪"用这个点，不用轮廓中心）
+                               **({"base_px": {"x": float(r["base_ref"][0]), "y": float(r["base_ref"][1])}} if r.get("base_ref") else {})})
         return Observation(True, detections=[det], image=img, camera=cam)
 
     def pick(self, obs_row: dict) -> Outcome:
@@ -329,12 +334,18 @@ class P2Backend(Backend):
             if not guard.get("contact"):
                 return soft("no_contact", k_trigger=guard.get("k_trigger"), guard_reason=guard.get("reason"))
             p, bad = self._step("rtgrip")          # 合到刚好顶住为止，自己判断夹没夹住
-        elif self._adapter().get("grip_close") == "limited":
-            # 高度照示范，合爪限力：降到示范的抓取高度（项目二的 descend，带 --grasp-k），再合到刚好顶住为止
+        elif self._adapter().get("grip_close") in ("limited", "full"):
+            # 高度照示范：降到示范的抓取高度（项目二的 descend，带 --grasp-k）。合爪：limited 合到刚好顶住为止；full（软物体）一路合到底、一直顶着
             _, bad = self._step("descend")
             if bad:
                 return bad
-            p, bad = self._step("rtgrip")
+            full = self._adapter().get("grip_close") == "full"
+            p, bad = self._step("rtgrip", flags=("--grip-full",) if full else ())
+            if not bad and full and p.get("holding"):
+                # 合到底时读数可以越过项目二的"夹住"上限，它搬运途中的夹爪检查会误报掉了：之后的命令带上这个固定指令，它就不查
+                ad = self._adapter()
+                ad["grip_cap"] = int(p["command"])
+                (self.out / "adapter.json").write_text(json.dumps(ad))
         else:
             p, bad = self._step("pick")
         if bad:

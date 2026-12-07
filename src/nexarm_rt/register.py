@@ -72,25 +72,49 @@ def candidates(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None
     return out
 
 
-def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None = None) -> dict | None:
-    """在一张新照片里找登记过的物体：所有变化块里，尺寸对得上、颜色最像的那一块。没有就是 None。"""
+def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None = None, rivals: list[dict] | None = None,
+           region: str | None = None) -> dict | None:
+    """在一张新照片里找登记过的物体：所有变化块里，尺寸对得上、颜色最像的那一块。没有就是 None。
+
+    rivals 是库里别的物体的外观：一块轮廓如果更像别的物体（那个物体的尺寸也对得上、颜色分更高），就不算这个物体的。
+    region 给了，尺寸范围只用在这个区域拍的登记照片（同一个物体在起点区和垫子上因为透视能差一倍多，合在一起范围太宽）。
+    2026-12-07 真机：四个物体同时在起点区，瓶子、"杯子 + 瓶子"连成的一块都被当成过挂件。
+    """
+    def mine(c, part=False):
+        return claim(c, app, rivals, region, part)
+
     best = None
     for c in candidates(img, empty, roi):
-        m = match(c, app)
-        if m["match"] and (best is None or m["hist_score"] > best["hist_score"]):
+        m = mine(c)
+        if m and (best is None or m["hist_score"] > best["hist_score"]):
             best = dict(c, **m)
     if best is None:
         # 没有哪一块对得上：可能是它挨着别的东西，做差后连成了一大块。把比它大的块按形状拆开，再挑一次。
         small_img = small(img)
         hsv = cv2.cvtColor(small_img, cv2.COLOR_BGR2HSV)
         for c in candidates(img, empty, roi):
-            if c["area"] <= app["area"][1]:
+            if c["area"] <= size_range(app, "area", region)[1]:
                 continue
             for part in split_blob(small_img, hsv, c["contour"]):
-                m = match(part, app)
-                if m["match"] and (best is None or m["hist_score"] > best["hist_score"]):
+                m = mine(part, part=True)
+                if m and (best is None or m["hist_score"] > best["hist_score"]):
                     best = dict(part, split=True, **m)
     return best
+
+
+def claim(fp: dict, app: dict, rivals: list[dict] | None = None, region: str | None = None, part: bool = False) -> dict | None:
+    """这一块轮廓算不算这个物体的：自己对得上（match），并且库里没有别的物体更像它。算就返回 match 的结果，不算返回 None。
+
+    整块：别的物体尺寸也对得上、颜色分更高，才让给它。拆出来的一块（part）：尺寸说明不了什么（它可能只是别的物体的一部分），只比颜色。
+    """
+    m = match(fp, app, region=region)
+    if not m["match"]:
+        return None
+    for r in rivals or []:
+        mr = match(fp, r, region=region)
+        if mr["hist_score"] > m["hist_score"] and (part or mr["match"]):
+            return None
+    return m
 
 
 def split_blob(img: np.ndarray, hsv: np.ndarray, contour) -> list[dict]:
@@ -141,6 +165,8 @@ def build_appearance(fps: list[dict], margin: float = 0.4) -> dict:
         return [float(min(v) * (1 - margin)), float(max(v) * (1 + margin))]
 
     return dict(n_photos=len(fps), length=rng("length"), width=rng("width"), area=rng("area"),
+                lengths=[float(f["length"]) for f in fps], widths=[float(f["width"]) for f in fps], areas=[float(f["area"]) for f in fps],
+                regions=[str(f.get("region") or "") for f in fps],
                 hist=np.mean([f["hist"] for f in fps], axis=0), hists=np.stack([np.asarray(f["hist"], np.float32) for f in fps]), margin=margin,
                 poses=[str(f.get("pose") or "") for f in fps], elong=[elongation(f) for f in fps],
                 angles=[float(f.get("angle", 0.0)) for f in fps])
@@ -196,13 +222,43 @@ def pose_of(fp: dict, app: dict) -> dict:
     return dict(pose=pose, pose_photo=n, pose_rivals=rivals)
 
 
-def match(fp: dict, app: dict, min_hist: float = 0.5) -> dict:
+REGION_MIN_PHOTOS = 2     # 一个区域至少有这么多张登记照片，才单独用它们定尺寸范围；不够就用全部照片的范围
+
+
+def size_range(app: dict, key: str, region: str | None = None) -> list[float]:
+    """尺寸范围（长 / 宽 / 面积，像素）。给了区域、而且外观记录里这个区域的登记照片够多，就只用那几张（同样放宽 margin）。"""
+    regs = [str(r) for r in app.get("regions", [])] if "regions" in app else []
+    vals = [float(v) for v, r in zip(app.get(key + "s", []), regs) if r == region] if region else []
+    if len(vals) < REGION_MIN_PHOTOS:
+        return [float(app[key][0]), float(app[key][1])]
+    m = float(app.get("margin", 0.4))
+    return [min(vals) * (1 - m), max(vals) * (1 + m)]
+
+
+def base_point(fp: dict) -> list[float] | None:
+    """立着的细长物体（瓶子）：它的底在照片里的位置。轮廓中心在物体半高处，斜着看的相机里比底偏上；验证"放在哪"要看底。
+
+    做法：沿长轴往画面下方走"半个长度减半个宽度"（底面在画面里大约是一个宽度那么大的椭圆，它的中心离最下端半个宽度）。
+    只对读成 upright、长宽比 ≥ 1.5 的轮廓给；别的返回 None。2026-12-06 示范放下的瓶子：中心 (388.7, 87.3)、49 × 22 px，
+    这样算出的底 (388.7, 100.8) 离槽位目标 (391.8, 98.0) 约 4 px；按中心算差 11 px。只在两次摆放上核对过（另一次是 12-07 01:02）。
+    """
+    if fp.get("pose") != "upright" or elongation(fp) < AXIS_MIN_ELONG:
+        return None
+    a = np.radians(fp["angle"])
+    u = np.array([np.cos(a), np.sin(a)])
+    if u[1] < 0:
+        u = -u                      # 画面里 y 向下：底在下面那一头
+    c = np.asarray(fp["center"], float) + (fp["length"] / 2 - fp["width"] / 2) * u
+    return [float(c[0]), float(c[1])]
+
+
+def match(fp: dict, app: dict, min_hist: float = 0.5, region: str | None = None) -> dict:
     """一块轮廓是不是登记过的这个物体：尺寸在范围内，颜色分布够像（直方图交集，0–1）。
 
     颜色和每一张登记照片分别比，取最像的那张（外观记录里有 hists 时）。原来是和几张的平均比：同一个物体在木桌面和白垫子上
     反光的颜色差得多（2026-12-06 金属杯：垫子上那块和木桌面 6 张的平均只有 0.55），平均会把两种情况都冲淡。
     """
-    size_ok = all(app[k][0] <= fp[k] <= app[k][1] for k in ("length", "width", "area"))
+    size_ok = all(lo <= fp[k] <= hi for k in ("length", "width", "area") for lo, hi in [size_range(app, k, region)])
     hists = np.atleast_2d(app["hists"]) if "hists" in app else np.atleast_2d(app["hist"])
     score = float(max(np.minimum(fp["hist"], h).sum() for h in hists))
     return dict(match=bool(size_ok and score >= min_hist), size_ok=bool(size_ok), hist_score=round(score, 3), **pose_of(fp, app))
@@ -210,4 +266,5 @@ def match(fp: dict, app: dict, min_hist: float = 0.5) -> dict:
 
 def save_appearance(path, app: dict) -> None:
     """外观记录存成 .npz（放在 libraries/objects/<id>/appearance.npz，只有数，不含照片）。"""
-    np.savez(path, **{k: np.asarray(app[k]) for k in ("length", "width", "area", "hist", "hists", "n_photos", "margin", "poses", "elong", "angles") if k in app})
+    np.savez(path, **{k: np.asarray(app[k]) for k in ("length", "width", "area", "hist", "hists", "n_photos", "margin", "poses", "elong", "angles",
+                                                     "lengths", "widths", "areas", "regions") if k in app})

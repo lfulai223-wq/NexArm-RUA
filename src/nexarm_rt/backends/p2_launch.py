@@ -189,7 +189,7 @@ def rtstate(robot) -> None:
                           at_start=bool(at_start), gripper_open=bool(p[5] < robot.GRIP_OPEN + 40)), ensure_ascii=False))
 
 
-def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str) -> None:
+def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: str = "", rivals_json: str = "[]") -> None:
     """支架相机找一个登记过的新物体（不是药盒）：和空桌面做差，按登记的外观挑出它，设成项目二 hover / pick 的目标。
 
     相机对齐、相机有没有被碰、可达范围都用项目二自己的函数，和它的 look 一致；只有"哪一块是物体"换成 nexarm_rt.register。
@@ -212,14 +212,19 @@ def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str) -> None:
         return robot.out(ok=False, error="相机可能被碰过，或者没有基准照片", camera_check=check)
     inv = cv2.invertAffineTransform(A)
     roi = np.array([vision.apply(inv, np.array(p, float)) for p in json.loads(roi_json)])
-    got = register.locate(small, cv2.imread(empty), app, roi)
+    # region：只用这个区域的登记照片定尺寸范围；rivals：库里别的物体的外观，更像它们的块不算这个物体的（2026-12-07 认错物体之后加的）
+    rivals = [dict(np.load(p)) for p in json.loads(rivals_json)]
+    got = register.locate(small, cv2.imread(empty), app, roi, rivals=rivals, region=region or None)
+    raw = robot.save_img(small, "locate_raw")          # 没画线的原图：以后离线查认错的问题要用
     over = small.copy()
     cv2.polylines(over, [roi.astype(np.int32)], True, (255, 0, 255), 1)
     if got is not None:
         cv2.drawContours(over, [got["contour"]], -1, (0, 255, 0), 2)
     img = robot.save_img(over, "locate")
     if got is None:
-        return robot.out(ok=True, found=False, align_source=source, camera_check=check, image=img)
+        return robot.out(ok=True, found=False, align_source=source, camera_check=check, image=img, raw=raw)
+    base = register.base_point(got)
+    base_ref = None if base is None else [round(float(v), 1) for v in vision.apply(A, np.array(base))]
     d = A[:, :2] @ np.array([np.cos(np.radians(got["angle"])), np.sin(np.radians(got["angle"]))])
     ang = float(((np.degrees(np.arctan2(d[1], d[0])) + 90) % 180) - 90)
     c = vision.apply(A, np.array(got["center"]))
@@ -231,7 +236,7 @@ def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str) -> None:
     robot.out(ok=True, found=True, center_ref=[round(float(c[0]), 1), round(float(c[1]), 1)], angle_deg=round(ang, 1), reachable=reach,
               hist_score=got["hist_score"], length=round(got["length"], 1), width=round(got["width"], 1),
               pose=got.get("pose"), pose_photo=got.get("pose_photo"), pose_rivals=got.get("pose_rivals", []), split=bool(got.get("split")),
-              align_source=source, method="register_diff", camera_check=check, image=img)
+              align_source=source, method="register_diff", camera_check=check, image=img, raw=raw, base_ref=base_ref)
 
 
 def _front(robot, vision):
@@ -247,6 +252,33 @@ def _front(robot, vision):
     if A is None:
         A = vision.cached_affine()
     return big, small, A, source, vision.camera_shift(big, A)
+
+
+def rtcamwatch(robot, vision, seconds: str) -> None:
+    """把支架相机调回原位用（本人 2026-12-07 要的）：反复拍照，把"相机偏了多少像素"念出来，越小越好。只拍照、只说话，不开串口。
+
+    用的是项目二自己的相机检查（和 rtlocate 报 camera_moved 的是同一个数，门槛 4 px）。连续 3 次都在 1 px 以内就说"好了"并结束；到时间也结束。
+    """
+    import time
+
+    t0, rows, good = time.monotonic(), [], 0
+    while time.monotonic() - t0 < float(seconds):
+        got = _front(robot, vision)
+        if got is None:
+            robot.say("相机打不开")
+            return robot.out(ok=False, error="支架相机打不开", readings=rows)
+        check = got[4]
+        shift, rot = check.get("shift_px"), check.get("rotation_deg")
+        rows.append(dict(t=round(time.monotonic() - t0, 1), shift_px=shift, rotation_deg=rot, status=check.get("status")))
+        if shift is None:
+            robot.say("比不出来")
+            continue
+        robot.say(f"{shift:.1f}")
+        good = good + 1 if shift < 1.0 else 0
+        if good >= 3:
+            robot.say("好了，一像素以内")
+            break
+    robot.out(ok=True, settled=good >= 3, readings=rows)
 
 
 def rtsnap(robot, vision, cam: str, path: str) -> None:
@@ -657,6 +689,39 @@ def rtguard(robot, out_path: str, step: float, max_k: float, push_stop: int, sta
 
 
 GRIP_GUARD = dict(step=20, period=0.06, lead=25, settle=0.15, squeeze=30)
+# 合到底时读数到这个数以上算夹空。真机 2026-12-07：两指之间什么都没有时读数 2094 / 2095 / 2096 / 2094 / 2096（4 次运行）；
+# 挂件被判成"夹空"的 6 次是 2079–2088，示范夹住时 2073。门槛取两堆中间。余量只有几个计数，样本也少。
+FULL_EMPTY_MIN = 2091
+
+
+def rtgrip_full(robot) -> None:
+    """软物体的合爪（本人 2026-12-07 定："夹到不能夹为止"）：指令匀速一路加到项目二的合爪上限，中途顶住也不停，一直顶着。
+
+    软的东西没有明显的顶住点，"顶住就停"会停在夹得很松的地方；夹到薄的地方时读数又会越过项目二的"夹住"上限被当成夹空（见 FULL_EMPTY_MIN）。
+    夹没夹住只看最后的读数：到 FULL_EMPTY_MIN 以上才算夹空。舵机会一直带着这个差量顶着，直到松手。
+    """
+    import time
+
+    g = GRIP_GUARD
+    arm = robot.Arm()
+    try:
+        cur = arm.read()
+        hold = [int(v) for v in arm.cmd[:5]]
+        c = int(cur[5])
+        while c < robot.GRIP_MAX:
+            c = min(c + g["step"], int(robot.GRIP_MAX))
+            arm.port.write_positions([*hold, c])
+            time.sleep(g["period"])
+        arm.cmd = [*hold, c]
+        time.sleep(0.5)
+        p = arm.read()
+        st = robot.load_state()
+        st["grip_cmd"] = int(c)
+        robot.save_state(st)
+        robot.out(ok=True, holding=bool(p[5] < FULL_EMPTY_MIN), judged=True, gripper=int(p[5]), command=int(c), mode="full",
+                  squeeze=int(c - p[5]))
+    finally:
+        arm.close()
 
 
 def rtgrip(robot) -> None:
@@ -756,6 +821,7 @@ def main() -> None:
     ap.add_argument("--touch-push-stop", type=int, default=30, help="rttouch：读数比指令高出这么多计数就当顶住桌面、退回一步（没有实测依据的初值）")
     ap.add_argument("--hover-high", action="store_true", help="悬停抬到项目二的平移高度（立着的高物体）；放置垫上方也一样")
     ap.add_argument("--grasp-res", help="抓取位在高度差量之外再加的关节差量：底座,肩,肘,腕俯仰（计数，来自示范）")
+    ap.add_argument("--grip-full", action="store_true", help="rtgrip：软物体，一路合到合爪上限，不在顶住时停")
     ap.add_argument("--guard-stay", action="store_true", help="rtguard：碰到后停在刚碰到的地方（接着合爪），不回抓取位")
     ap.add_argument("--guard-speed", type=float, default=0.0, help="rtguard：连续往下的速度（计数/秒，按动得最多的关节）；0 = 一步一停")
     ap.add_argument("--guard-lift", type=float, default=0.04, help="rtguard --guard-stay：碰到后再抬起多少个 UP 才停（免得指尖贴着桌面合爪）")
@@ -785,7 +851,7 @@ def main() -> None:
         refuse("rtleadprobe 只在假模式下用")
     if out == root or str(out).startswith(str(root) + os.sep):
         refuse("--out 不能在项目二目录里")
-    camera_only = words[0] in ("rtsnap", "rtsay", "rtdemofit", "rtaim")     # 只拍照 / 只说话：不开串口，所以不需要肩关节那一项确认；硬件开关照样要
+    camera_only = words[0] in ("rtsnap", "rtsay", "rtdemofit", "rtaim", "rtcamwatch")     # 只拍照 / 只说话：不开串口，所以不需要肩关节那一项确认；硬件开关照样要
     if not a.fake and a.shoulder_flipped == "null" and not camera_only:
         refuse("machine.yaml 里 p2.follower_shoulder_flipped 还没确认（肩关节舵机现在是不是装反的）")
     if not a.fake and os.environ.get("RT_ALLOW_HARDWARE") != "1":
@@ -847,6 +913,8 @@ def main() -> None:
         return rtsnap(robot, vision, *words[1:3])
     if words[0] == "rtdemofit":
         return rtdemofit(robot, words[1])
+    if words[0] == "rtcamwatch":
+        return rtcamwatch(robot, vision, words[1])
     if words[0] == "rtsay":
         robot.say(" ".join(words[1:]))          # 项目二的语音：朗读完才返回，同时弹桌面通知
         return print(json.dumps(dict(ok=True, said=" ".join(words[1:])), ensure_ascii=False))
@@ -855,13 +923,13 @@ def main() -> None:
     if words[0] == "rtguard":
         return rtguard(robot, words[1], a.touch_step, a.touch_max, a.touch_push_stop, a.guard_stay, a.guard_lift, a.guard_speed)
     if words[0] == "rtgrip":
-        return rtgrip(robot)
+        return rtgrip_full(robot) if a.grip_full else rtgrip(robot)
     if words[0] == "rtaim":
         return rtaim(robot, *words[1:4])
     if words[0] == "rtleadprobe":
         return lead_probe(robot, out / "fake_pose.json")
     if words[0] == "rtlocate":
-        return rtlocate(robot, vision, *words[1:4])
+        return rtlocate(robot, vision, *words[1:6])
     robot.main()
 
 

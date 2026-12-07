@@ -43,8 +43,9 @@ def test_thresholds_are_the_same_numbers_as_the_code_they_mirror():
 
 def test_first_matching_rule_decides_and_unknown_facts_match_nothing():
     soft = strategy.resolve(dict(native=False, rigidity="soft", has_demo=True, tall_at_demo=False, elongated=False))
-    assert soft["method"] == dict(close="limited", descent="fixed", hover="normal", orient="unreliable")
-    assert soft["by"]["close"] == "soft_limited_close@1" and "demo_close_to_command@1" not in soft["rules"]      # 软的排在前面，后面那条没用上
+    assert soft["method"] == dict(close="full", descent="fixed", hover="normal", orient="unreliable")
+    assert soft["by"]["close"] == "soft_full_close@1" and "demo_close_to_command@1" not in soft["rules"]      # 软的排在前面，后面那条没用上
+    assert "soft_limited_close@1" not in soft["rules"]                         # 被换掉的规则不再参与选择
     none = strategy.resolve(dict(native=False, rigidity=None, has_demo=None, tall_at_demo=None, elongated=None))
     assert none["method"] == dict(hover="normal") and set(none["missing"]) == {"descent", "close", "orient"}
     new = strategy.resolve(dict(native=False, rigidity="rigid", has_demo=False, elongated=True))                  # 没示范的新物体
@@ -63,16 +64,17 @@ def test_facts_say_where_each_value_came_from():
 
 def test_cli_lists_rules_with_evidence_and_answers_for_an_object(rt):
     rules = rt("lib", "rules")
-    assert [r["rule"] for r in rules][:3] == ["native_p2@1", "soft_limited_close@1", "no_demo_guarded@1"] and all(r["n"] == 0 for r in rules)
+    assert [r["rule"] for r in rules][:4] == ["native_p2@1", "soft_full_close@1", "soft_limited_close@1", "no_demo_guarded@1"]
+    assert all(r["n"] == 0 for r in rules) and rules[2]["status"] == "retired"
     got = rt("lib", "strategy", "--object", "plush")
-    assert got["method"]["close"] == "limited" and got["by"]["close"] == "soft_limited_close@1" and got["sources"]["material"] == "user"
+    assert got["method"]["close"] == "full" and got["by"]["close"] == "soft_full_close@1" and got["sources"]["material"] == "user"
 
 
 def _soft_testbox(sandbox):
     p = next(sandbox.rglob("objects/testbox/object.yaml"))
     od = yaml.safe_load(p.read_text())
     od.update(material="soft", material_source="user", registered=dict(demo="2026-12-06T00:00:00"),
-              grip=dict(mode="limited"), grasp=dict(k_up=0.2), place=dict(k_up=0.3))
+              grip=dict(mode="full"), grasp=dict(k_up=0.2), place=dict(k_up=0.3))
     p.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
 
 
@@ -86,10 +88,11 @@ def test_a_run_becomes_one_record_under_the_rules_it_used(rt, monkeypatch, testb
     run_dir = RunLog.current().dir
     pick = next(e["payload"] for e in RunLog.current().read_events() if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick")
     st = pick["detail"]["strategy"]
-    assert st["agrees"] and st["rules"][:2] == ["soft_limited_close@1", "demo_fixed_height@1"] and st["facts"]["rigidity"] == "soft"
+    assert st["agrees"] and st["rules"][:2] == ["soft_full_close@1", "demo_fixed_height@1"] and st["facts"]["rigidity"] == "soft"
     (rec,) = strategy.collect(run_dir)
-    assert rec["rules_source"] == "run" and rec["rules"] == st["rules"] and rec["observed"] == dict(descent="fixed", close="limited")
-    assert rec["pick"]["status"] == "succeeded" and rec["pick"]["gripper"] == 2000 and rec["place"]["status"] == "succeeded"
+    assert rec["rules_source"] == "run" and rec["rules"] == st["rules"] and rec["observed"] == dict(descent="fixed", close="full")
+    assert rec["pick"]["status"] == "succeeded" and rec["place"]["status"] == "succeeded"
+    assert (rec["pick"]["gripper"], rec["pick"]["command"]) == (2000, 2100)            # 软的：一路合到上限，顶住也不停
     assert rec["outcome"] == "not_verified" and rec["object"] == "testbox" and rec["located"]["length"] > 0
     assert "/" not in json.dumps({k: v for k, v in rec.items() if k != "t"})          # 记录里不带本机路径
 
@@ -100,7 +103,7 @@ def test_a_run_becomes_one_record_under_the_rules_it_used(rt, monkeypatch, testb
     rt("run", "stop")
     rt("run", "start", "--recipe", "testbox_to_pad")
     assert strategy.sync()["added"] == 1 and strategy.sync()["added"] == 0            # 不是最新的了：收进来，而且只收一次
-    row = next(r for r in strategy.stats() if r["rule"] == "soft_limited_close@1")
+    row = next(r for r in strategy.stats() if r["rule"] == "soft_full_close@1")
     assert (row["n"], row["picked"], row["placed"], row["verified"], row["objects"]) == (1, 1, 1, 0, ["testbox"])
 
 
@@ -113,3 +116,18 @@ def test_a_grasp_the_rules_would_not_have_chosen_is_recorded_but_counts_for_no_r
     (rec,) = strategy.collect(RunLog.current().dir)
     assert rec["rules"] == [] and rec["method"] is None and rec["note"] and rec["observed"] == dict(descent="fixed", close="p2")
     assert rec["facts"]["has_demo"] is False and rec["pick"]["status"] == "succeeded"
+
+
+@has_p2
+def test_full_close_calls_a_thin_pinch_held_and_a_closed_gripper_empty(rt, monkeypatch, testbox, sandbox):  # noqa: F811
+    """软物体合到底：读数停在 2085（越过项目二的"夹住"上限 2080，但没到真正夹空的 2094 以上）算夹住，而且搬运不因为它报掉了；一路合到底才算夹空。"""
+    _soft_testbox(sandbox)
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "2085")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(4)]
+    assert [o["result"]["status"] for o in outs] == ["succeeded"] * 4, outs
+    monkeypatch.delenv("RT_P2_FAKE_GRIP_STOP")
+    rt("run", "stop")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    out = [rt("run", "next") for _ in range(3)][2]
+    assert out["result"]["reason"] == "empty_grasp"

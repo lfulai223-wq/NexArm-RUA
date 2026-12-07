@@ -546,8 +546,8 @@ def fit_demo(scene: dict, oid: str) -> dict:
     od["grasp"] = dict(k_up=grasp_k, hold_reading=d["hold_reading"], source="demo", residual_counts=r["grasp_residual"])
     # 合爪方式问规则库（libraries/strategies/rules.yaml）：有示范时，软的 → 限力合爪，其余 → 合到示范时的指令
     close = strategy.resolve(dict(native=False, has_demo=True, rigidity=strategy.rigidity(od.get("material"))))
-    if close["method"].get("close") == "limited":
-        od["grip"] = dict(mode="limited", source="demo", demo_command=d.get("hold_command"), rule=close["by"]["close"])
+    if close["method"].get("close") in ("limited", "full"):
+        od["grip"] = dict(mode=close["method"]["close"], source="demo", demo_command=d.get("hold_command"), rule=close["by"]["close"])
     elif d.get("hold_command") is not None and (od.get("grip") or {}).get("mode") in (None, "force", "width"):
         # 合爪合到示范时的指令为止。"顶住就停"的规则在真机上对杯子不成立（2026-12-06：停在 1658，比示范的 1818 松，被判成空夹）
         od["grip"] = dict(mode="width", cap=int(d["hold_command"]), judge="lead", source="demo")

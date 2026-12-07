@@ -17,7 +17,7 @@ detect:
 align:
   mode: none
 grip:
-  mode: limited
+  mode: full
   source: demo
   demo_command: 2100
 stats:
