@@ -14,6 +14,7 @@ def sandbox(tmp_path, monkeypatch):
         "*.status.json", "*.png", "*.jpg", "*.npz", "photos", "demos", "registration.json", "demo.json", "demo.joints.txt", "table_touch.jsonl"))
     monkeypatch.setenv("RT_RUNS_DIR", str(tmp_path / "runs"))
     monkeypatch.setenv("RT_LIB_DIR", str(tmp_path / "lib"))
+    monkeypatch.setenv("RT_RECORDS_DIR", str(tmp_path / "records"))
     monkeypatch.setenv("RT_BACKEND", "mock")
     monkeypatch.delenv("RT_ALLOW_HARDWARE", raising=False)
     monkeypatch.delenv("RT_MOCK_SCENARIO", raising=False)

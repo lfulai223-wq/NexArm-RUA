@@ -60,6 +60,9 @@
 .venv/bin/python scripts/eval_demo_summary.py   # 用项目二存档示范离线检查"从示范读抓取参数"（只读）
 .venv/bin/rt capture status                     # 登记采集的进度（不碰硬件）
 .venv/bin/rt capture label --object cup --poses 1=upright,2=lying   # 给登记照片标摆放姿态（只改库文件）
+.venv/bin/rt lib rules                          # 抓法规则库 + 每条规则名下的真机证据（不碰硬件）
+.venv/bin/rt lib strategy --object cup --pose lying   # 规则对这个物体、这个摆法会选什么抓法
+.venv/bin/rt lib records                        # 把还没记过的真机运行追加进 records/grasps.jsonl（真机运行结束时也会自动做）
 ```
 
 `rt capture` 除了 `status` 都是硬件命令，受硬规则 1 约束。本人在终端里跑时每条动作问 `[y/N]`；Claude 代跑时带 `--yes`（由权限确认代替终端里的那一问），要键盘的 `touch` 仍由本人跑。拍照（`empty`、`photo`）的固定流程（本人 2026-12-06 定）：
@@ -70,6 +73,9 @@
 ## 架构规则
 
 - 依赖只许向下：`cli → executor → skills / gate / verify → backends`。`verify.py` 不 import `skills`；`backends/` 不 import 上面任何一层。
+- **抓法规则是数据。** "什么属性、什么情况用什么抓法"写在 `libraries/strategies/rules.yaml`，由 `strategy.py` 查表（它和 `library.py` 一层，不 import 上层）。
+  改规则的条件或结论要把 `version` 加 1。证据是 `records/grasps.jsonl`，只由运行日志生成，不手写；抓法和规则不一致的抓取留记录但不算证据。
+  物体库里手写的抓法目前优先于规则（规则只记录、不改执行），`tests/test_strategy.py` 检查两边一致。
 - **大模型不输出坐标。** 技能的位置参数只收观测句柄和库里的名字，命令行不接受坐标数字。
 - **技能必须说实话。** 返回 `succeeded / failed / refused / cancelled / unknown` 之一，带原因码。不许用"执行完毕"代替结果。
 - **验证器独立。** 只看目标定义、自己拍的图和库；不读技能返回值、不读大模型的文字。

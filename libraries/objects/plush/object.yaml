@@ -6,6 +6,7 @@ names:
 - 毛绒玩具
 - plush charm
 material: soft
+material_source: user        # 谁说的：user 本人填的 / llm 大模型从名字猜的 / measured 量出来的
 registered:
   scene: desk_v1
   date: '2026-12-06'

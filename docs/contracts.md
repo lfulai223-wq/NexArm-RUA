@@ -146,3 +146,28 @@
 - `table_touch.jsonl` 和 `demo.json` 里是关节计数（`frame: joint_counts`），只给标定用，不进技能接口。
   一行差量的字段：`target`（项目二的目标：基准画面像素和角度）、`k`（往下走了几个 UP）、`up`、`grasp_cmd`、`grasp_read`、`touch_cmd`、`touch_read`、`delta_read`、`backed_off`、`steps`。
 - 照片和 `.png` 不进 git（`.gitignore`）；`appearance.npz`、`registration.json` 只有数。
+
+## 8. 抓法规则库和抓取记录（2026-12-07）
+
+规则在 `libraries/strategies/rules.yaml`，查表在 `src/nexarm_rt/strategy.py`，命令 `rt lib rules | strategy | records`。
+
+- **事实**（`strategy.facts`）：`native`、`rigidity`（从材质来）、`has_demo`（这个摆法有没有示范）、`tall_at_demo`、`elongated`（这次轮廓长宽比 ≥ 1.5）、`pose`。
+  每一项带来源：`user` 本人填的、`measured` 这次拍照量的、`library` 库里的登记、`derived:…` 从别的项推的、`llm` 大模型猜的（还没有）。不知道就是 `null`，不匹配任何规则。
+- **决定**：`descent`（`fixed` 照示范的高度 / `guarded` 限力往下探 / `p2`）、`close`（`demo_command` 合到示范指令 / `limited` 限力合爪 / `p2`）、
+  `hover`（`normal` / `high`）、`orient`（`short_side` / `unreliable` / `p2`，目前只记录）。每个决定由文件里最先匹配的规则给出。
+- **现在的作用范围**：规则只解释和记录，执行用的仍是物体库里写的抓法；`rt capture fit` 选合爪方式时查规则。让规则直接决定没有示范的新物体怎么抓，是下一步。
+
+抓取记录 `records/grasps.jsonl`，一次真的去抓了的 `pick` 一行，只由运行日志生成（`strategy.collect`），只收真机运行：
+
+| 字段 | 含义 |
+|---|---|
+| `schema` `run` `call` `t` `backend` `code` `libraries_hash` `recipe` | 哪次运行的哪次调用，当时的代码和库版本 |
+| `object` `material` `facts` `sources` `assumed` | 物体和当时的事实；`assumed` 是回填时反推的项 |
+| `located` | 这次定位：中心、角度、轮廓长宽（px）、颜色相似度 |
+| `rules` `rules_source` `method` | 用的规则（`编号@版本`）；`run` = 运行时记下的，`backfill` = 事后按规则重算且和实际命令一致 |
+| `observed` | 从实际发给项目二的命令读出的抓法（不看技能自己怎么说） |
+| `note` | 抓法和规则不一致时的说明；这种记录 `rules` 为空，不算任何规则的证据 |
+| `pick` `place` `verify` `outcome` | 夹爪读数和指令、放置结果、验证结论；`outcome` ∈ `verified` / `verify_failed` / `not_verified` / `not_placed` / `pick_failed` 等 |
+
+`picked`（夹爪判为夹住）会高估成功：搬运途中滑掉的那次也算夹住。说成功率用 `verified`，并且要看 `verify.reason`——验证失败里有验证器自己量不准的情况。
+

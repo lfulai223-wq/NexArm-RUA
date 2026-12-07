@@ -1,0 +1,80 @@
+# 抓法规则库：物体属性 + 当前情况 → 用哪种抓法。查表的代码在 src/nexarm_rt/strategy.py，证据在 records/grasps.jsonl。
+#
+# 怎么读：
+# - 一次抓取要做四个决定：descent（怎么下去）、close（怎么合爪）、hover（悬停多高）、orient（手腕朝向）。
+# - 规则从上往下看。when 里每一项都和当前事实相等才算匹配（事实不知道 = 不匹配）；每个决定由**最先匹配**的那条规则给出。
+# - 改一条规则的 when / then / params 就把 version 加 1：证据按"编号@版本"记，改之前和改之后的成败不混在一起。
+# - 物体库里手写的抓法（object.yaml 的 grip / grasp / hover / poses）优先于这里；tests/test_strategy.py 检查两边对现有物体给出的抓法一致。
+#
+# 事实（strategy.facts）：
+#   native        项目二原生的物体（detect.method: p2_native）
+#   rigidity      soft / rigid，从材质来（material: soft → soft，其余 → rigid；没填材质 = 不知道）
+#   has_demo      这个摆法有没有示范（registered.demo 有，并且认出的摆法 = registered.demo_pose；物体没分摆法就看有没有示范）
+#   tall_at_demo  示范的合爪处比正常悬停范围还高（grasp.k_up > 0.8，启动器 K_RANGE 的上限）
+#   elongated     这次拍到的轮廓长宽比 ≥ 1.5（register.AXIS_MIN_ELONG）
+schema_version: 1
+rules:
+- id: native_p2
+  version: 1
+  when: {native: true}
+  then: {descent: p2, close: p2, hover: normal, orient: p2}
+  why: 项目二原生的物体（药盒）：读尺对正、高度、合爪整套沿用项目二为它调好的实现
+  origin: CLAUDE.md 架构规则（12-12 之前真机后端是项目二命令的适配器）
+
+- id: soft_limited_close
+  version: 1
+  when: {rigidity: soft}
+  then: {close: limited}
+  why: 软的东西夹在哪儿厚度都不一样，合到示范的指令会一直顶着；限力合爪顶住就停、只多压 30 计数
+  origin: 2026-12-06 毛绒挂件。按示范指令 2100 硬合，读数停在 2003、多 97，报 grip_stalled_early（r_20261206_234928_fe59）；改限力后 1879 / 1904 夹住（r_20261206_235457_7bd4）
+
+- id: no_demo_guarded
+  version: 1
+  when: {has_demo: false}
+  then: {descent: guarded, close: limited, hover: normal}
+  params: {start_k: 0.35, place_k: 0.0}
+  why: 没有示范的摆法不用固定高度：降到开始高度，限力往下探，碰到（桌面或物体）就停、抬一点，再限力合爪
+  origin: 本人 2026-12-06 定（"除了我示范的那个情况使用固定的高度之外，其他的都用这个方法"）。start_k 0.35 是真机上在躺着的杯子上方到过、没有碰到的高度
+
+- id: demo_fixed_height
+  version: 1
+  when: {has_demo: true}
+  then: {descent: fixed}
+  why: 这个摆法有示范：抓取高度照示范（比项目二手教的抓取层高 grasp.k_up 个 UP）
+  origin: 本人 2026-12-06 定（同上）
+
+- id: demo_close_to_command
+  version: 1
+  when: {has_demo: true}
+  then: {close: demo_command}
+  why: 有示范、不是软的：合爪合到示范时的指令为止，按"指令比读数多 20 以上"判夹住。项目二的"顶住就停"对杯子不成立（停在 1658，比示范的 1818 松，被判成空夹）
+  origin: 2026-12-06 杯子立着
+
+- id: tall_hover_high
+  version: 1
+  when: {has_demo: true, tall_at_demo: true}
+  then: {hover: high}
+  why: 示范的合爪处比正常悬停位还高：照常悬停会撞到立着的物体，所以悬停抬到项目二的平移高度再过去
+  origin: 2026-12-06 爽肤水瓶立着（示范 1.77 个 UP，正常悬停 0.81）。真机还没跑过
+
+- id: default_hover
+  version: 1
+  when: {}
+  then: {hover: normal}
+  why: 其余情况用项目二的悬停高度
+  origin: 项目二
+
+- id: elongated_short_side
+  version: 1
+  when: {elongated: true}
+  then: {orient: short_side}
+  why: 细长的东西夹短边：手腕按轮廓长轴转（项目二按这个角度转手腕），两指跨过窄的那一边
+  origin: 本人 2026-12-06 定（"默认的点就是一定抓物体的短边"）。挂件示范时本人的手腕角度和按长轴算的一致（1841 对 1837）
+
+- id: round_orientation_unknown
+  version: 1
+  status: open          # 已知不会：现在还是按轮廓长轴转手腕，但这个角度不可信
+  when: {elongated: false}
+  then: {orient: unreliable}
+  why: 轮廓接近圆时长轴方向是随便的（同一个挂件几乎没动，43.8° 和 −58.9°）。还没有规则，记下来是为了统计这种情况下的成败
+  origin: 2026-12-06 毛绒挂件
