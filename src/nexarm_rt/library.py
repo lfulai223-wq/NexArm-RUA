@@ -31,6 +31,10 @@ def scene(scene_id: str) -> dict:
     return _load(config.lib_dir() / "scenes" / scene_id / "scene.yaml")
 
 
+# 物体的材质（本人 2026-12-06 定：技能库里除了名字还要标材质）。只有 soft 影响抓法：rt capture fit 给它写限力合爪（grip.mode: limited）；其余只是标签。
+MATERIALS = {"plastic": "塑料", "paper_box": "纸盒", "metal": "金属", "soft": "软材质"}       # soft：毛绒这类会被夹扁的（本人 2026-12-06 加）
+
+
 def obj(object_id: str) -> dict:
     return _load(config.lib_dir() / "objects" / object_id / "object.yaml")
 

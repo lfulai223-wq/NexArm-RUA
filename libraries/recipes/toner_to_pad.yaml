@@ -1,0 +1,44 @@
+# 由 rt recipe clone 从 cup_to_pad 生成，物体换成 toner。草稿：先 rt recipe dry-run，再由本人 approve。
+schema_version: 1
+id: toner_to_pad
+scene: desk_v1
+says:
+- 把爽肤水放到垫子上
+- 爽肤水挪到垫子那边
+- put the 爽肤水 on the pad
+steps:
+- skill: view
+  region: start
+- skill: locate
+  object: toner
+  region: start
+  as: box
+- skill: pick
+  target: $box
+- skill: place
+  slot: pad_1
+- skill: view
+  region: pad
+goal:
+  type: object_at_slot
+  object: toner
+  slot: pad_1
+retry:
+  max_attempts: 3
+  on_failure:
+    empty_grasp: restart
+    align_low_confidence: restart
+    align_no_progress: restart
+    align_limit: restart
+    align_refused: restart
+    object_missing: restart
+    not_found: ask_task_layer
+    placement_off: ask_task_layer
+    dropped: ask_operator
+    camera_moved: ask_operator
+    out_of_coverage: ask_operator
+  task_layer_options:
+  - restart
+  - abort
+budget:
+  max_motions: 30

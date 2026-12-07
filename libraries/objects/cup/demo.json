@@ -1,0 +1,57 @@
+{
+ "ok": true,
+ "frame": "joint_counts",
+ "gripper_open": 1194,
+ "grasp_joints": [
+  2036,
+  1607,
+  1995,
+  2466,
+  1504
+ ],
+ "release_joints": [
+  1501,
+  1365,
+  2613,
+  2853,
+  1348
+ ],
+ "hold_reading": 1818,
+ "hold_command": 1858,
+ "closing_s": 2.39,
+ "held_s": 9.46,
+ "t_close": 1796587972.9192,
+ "t_release": 1796587984.7733,
+ "moved_while_held": [
+  556,
+  423,
+  754,
+  571,
+  158
+ ],
+ "n_reads": 1154,
+ "n_writes": 1148,
+ "object": "cup",
+ "scene": "desk_v1",
+ "recorded": "2026-12-06T20:12:40",
+ "ended": "released",
+ "seconds": 23.32,
+ "located_px": {
+  "x": 370.8,
+  "y": 223.1,
+  "yaw": 89.3
+ },
+ "pose": "upright",
+ "grip_limit": {
+  "mode": "force",
+  "lead": 40
+ },
+ "joint_log": "demo_cup_201240.joints.txt",
+ "n": 1,
+ "note": "作为试录（--trial）发起，但操作时实际夹起杯子放到了垫子上，事后收进库",
+ "placed_px": {
+  "x": 408.1,
+  "y": 106.8,
+  "yaw": 89.3
+ }
+}

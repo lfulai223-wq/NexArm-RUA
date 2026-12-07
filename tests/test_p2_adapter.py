@@ -10,6 +10,7 @@ import os
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from nexarm_rt import config
@@ -59,6 +60,8 @@ def test_real_mode_refused_without_confirmation_and_switch(tmp_path):
     assert code == 3 and "RT_ALLOW_HARDWARE" in res["error"]
     code, res = launch(ROOT / "outputs" / "x", "state")
     assert code == 3 and "--out" in res["error"]
+    code, res = launch(tmp_path / "out", "rtsnap", "front", str(tmp_path / "a.png"), fake=False, flipped="null")
+    assert code == 3 and "RT_ALLOW_HARDWARE" in res["error"]         # 只拍照不需要肩关节那一项，但硬件开关照样要
 
 
 def test_recipe_through_p2_commands_leaves_p2_untouched(rt, monkeypatch, sandbox):
@@ -169,3 +172,240 @@ def test_force_grip_zones(rt, monkeypatch, testbox, stop, held):
     rt("run", "start", "--recipe", "testbox_to_pad")
     out = [rt("run", "next") for _ in range(3)][2]["result"]
     assert (out["status"] == "succeeded") is held and (out["reason"] == "empty_grasp") is (not held)
+
+
+@pytest.mark.parametrize("stop, held", [(1800, True), (None, False)])
+def test_grip_closes_to_the_demo_command_and_judges_by_lead(rt, monkeypatch, testbox, sandbox, stop, held):
+    """合爪上限来自示范（grip.judge = lead）：项目二合到这个指令就停、自己不判断；适配器看读数落后指令多少。
+    真机 2026-12-06：杯子按"顶住就停"只合到 1658（示范是 1818），被判成空夹后松开，所以改成合到示范的指令。"""
+    import yaml
+
+    p = next(sandbox.rglob("objects/testbox/object.yaml"))
+    od = yaml.safe_load(p.read_text())
+    od["grip"] = dict(mode="width", cap=1840, judge="lead", source="demo")
+    p.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
+    if stop:
+        monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", str(stop))
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    out = [rt("run", "next") for _ in range(3)][2]
+    rows, sent = p2_words(RunLog.current().dir)
+    pick = next(r for r in rows if r["words"][0] == "pick")
+    assert pick["result"]["command"] == 1840 and pick["result"]["holding"] is None
+    if held:
+        assert out["result"]["status"] == "succeeded" and pick["result"]["gripper"] == 1800
+        evs = RunLog.current().read_events()
+        env = next(e["payload"] for e in evs if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick")
+        assert env["claims"]["object_in_gripper"] is True and env["detail"]["judged"] is True
+    else:
+        assert out["result"]["reason"] == "empty_grasp" and sent[-3:] == ["pick", "grip", "park"]      # 先张开再让出画面
+
+
+def _relabel_testbox(sandbox, poses, variants):
+    """把沙盒里测试盒的外观记录标上姿态（3 张登记照片各一个名字），并在物体库里给其中一些姿态写抓法。"""
+    import numpy as np
+    import yaml
+
+    od = next(sandbox.rglob("objects/testbox/object.yaml"))
+    app = dict(np.load(od.with_name("appearance.npz")))
+    app["poses"], app["elong"] = np.array(poses), app.get("elong", np.zeros(len(poses)))
+    np.savez(od.with_name("appearance.npz"), **app)
+    y = yaml.safe_load(od.read_text())
+    y["poses"] = variants
+    od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+
+
+def test_pose_read_from_registered_photos_selects_that_poses_grasp(rt, monkeypatch, testbox, sandbox):
+    """登记照片标了姿态：定位时报出最像哪个姿态，适配器用物体库里那个姿态的抓法（这里是抓取高度）。"""
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1800")
+    _relabel_testbox(sandbox, ["flat", "flat", "flat"], {"flat": {"grasp": {"k_up": 0.2}, "place": {"k_up": 0.3}}})
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    assert outs[2]["result"]["status"] == "succeeded", outs
+    run_dir = RunLog.current().dir
+    rows, _ = p2_words(run_dir)
+    assert next(r["result"] for r in rows if r["words"][0] == "rtlocate")["pose"] == "flat"
+    ad = json.loads((run_dir / "p2" / "adapter.json").read_text())
+    assert ad["pose"] == "flat" and ad["grasp_k"] == 0.2 and ad["place_k"] == 0.3 and ad["pose_supported"] is True
+
+
+def test_pose_without_a_grasp_is_refused_before_moving(rt, monkeypatch, testbox, sandbox):
+    """认出的姿态在物体库里没有抓法：pick 拒绝，一条运动命令都不发（不拿别的姿态的抓法去试）。"""
+    _relabel_testbox(sandbox, ["tipped", "tipped", "tipped"], {"flat": {"grasp": {"k_up": 0.2}}})
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    assert outs[2]["result"]["status"] == "refused" and outs[2]["result"]["reason"] == "pose_unsupported", outs[2]
+    assert p2_words(RunLog.current().dir)[1] == ["park", "rtlocate"]
+
+
+def test_pose_of_reports_rivals_it_cannot_tell_apart():
+    from nexarm_rt import register
+
+    app = dict(poses=["upright", "lying", "inverted", ""], elong=[0.34, 0.10, 0.11, 0.2])
+    assert register.pose_of(dict(length=40, width=29), app) == dict(pose="upright", pose_photo=1, pose_rivals=[])
+    got = register.pose_of(dict(length=31, width=28), app)
+    assert got["pose"] == "lying" and got["pose_rivals"] == ["inverted"]
+    assert register.pose_of(dict(length=31, width=28), dict(poses=["", ""], elong=[0.1, 0.2]))["pose"] is None
+
+
+def test_grip_that_stalls_far_before_the_demo_command_is_opened_and_reported(rt, monkeypatch, testbox, sandbox):
+    """合到示范指令的路上早早就顶死（落后超过 80）：夹的不是示范的部位，张开、回停放位，不带着大力搬。"""
+    import yaml
+
+    p = next(sandbox.rglob("objects/testbox/object.yaml"))
+    od = yaml.safe_load(p.read_text())
+    od["grip"] = dict(mode="width", cap=1840, judge="lead", source="demo")
+    p.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1600")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    out = [rt("run", "next") for _ in range(3)][2]
+    assert out["result"]["reason"] == "grip_stalled_early" and p2_words(RunLog.current().dir)[1][-3:] == ["pick", "grip", "park"]
+
+
+def test_guarded_grasp_descends_until_contact_then_closes(rt, monkeypatch, testbox, sandbox):
+    """姿态的抓法是"往下探到碰到再合爪"：没有桌面（假模式默认）走到上限报 no_contact、不合爪；有桌面就停在碰到的地方上面一点合爪。"""
+    import yaml
+
+    p = next(sandbox.rglob("objects/testbox/object.yaml"))
+    od = yaml.safe_load(p.read_text())
+    od.update(grip=dict(mode="width", cap=1840, judge="lead"), grasp=dict(mode="guarded", start_k=0.3), place=dict(k_up=0.0))
+    p.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1800")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    out = [rt("run", "next") for _ in range(3)][2]
+    rows, sent = p2_words(RunLog.current().dir)
+    assert out["result"]["reason"] == "no_contact" and sent[-4:] == ["hover", "descend", "rtguard", "park"]
+    start = next(r["result"]["joints"] for r in rows if r["words"][0] == "descend")
+    monkeypatch.setenv("RT_P2_FAKE_SHOULDER_FLOOR", str(start[1] - 40))          # 桌面在开始高度下面约 0.4 个 UP
+    assert rt("run", "next")["phase"] == "needs_decision"              # 没碰到不是能自动重来的失败：交给任务层决定
+    rt("run", "stop")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    out = [rt("run", "next") for _ in range(3)][2]
+    rows, sent = p2_words(RunLog.current().dir)
+    assert out["result"]["status"] == "succeeded" and sent[-4:] == ["hover", "descend", "rtguard", "rtgrip"], (out, sent)
+    g = [r["result"] for r in rows if r["words"][0] == "rtguard"][-1]
+    assert g["contact"] and abs(g["k"] - 0.4) < 0.05 and g["at"] == "contact" and g["joints"][1] > start[1] - 40
+    evs = RunLog.current().read_events()
+    env = [e["payload"] for e in evs if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick"][-1]
+    assert env["claims"]["object_in_gripper"] is True and env["detail"]["guard"]["k_hold"] == pytest.approx(g["k"] - 0.12)
+    grip = [r["result"] for r in rows if r["words"][0] == "rtgrip"][-1]
+    assert grip["holding"] and grip["gripper"] == 1800 and grip["command"] == 1830           # 顶住后只多压 30
+
+    monkeypatch.delenv("RT_P2_FAKE_GRIP_STOP")                 # 两指之间没有东西：合到底，报夹空，张开，回停放位
+    rt("run", "stop")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    out = [rt("run", "next") for _ in range(3)][2]
+    assert out["result"]["reason"] == "empty_grasp" and p2_words(RunLog.current().dir)[1][-3:] == ["rtgrip", "grip", "park"]
+
+
+def test_limited_grip_closes_by_force_at_the_demonstrated_height(rt, monkeypatch, testbox, sandbox):
+    """软物体的抓法：高度照示范（不往下探），合爪用限力合爪——顶在哪儿就停在哪儿，不合到示范的指令；搬运时项目二照常看夹爪读数。"""
+    import yaml
+
+    p = next(sandbox.rglob("objects/testbox/object.yaml"))
+    od = yaml.safe_load(p.read_text())
+    od.update(grip=dict(mode="limited"), grasp=dict(k_up=0.2, hold_reading=2073), place=dict(k_up=0.3))
+    p.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "2000")          # 比示范（2073）早顶住：夹到了厚一点的地方
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(5)]
+    assert [o["result"]["status"] for o in outs] == ["succeeded"] * 5, outs
+    rows, sent = p2_words(RunLog.current().dir)
+    assert sent == ["park", "rtlocate", "hover", "descend", "rtgrip", "carry"]
+    grip = next(r["result"] for r in rows if r["words"][0] == "rtgrip")
+    assert grip["holding"] and grip["gripper"] == 2000 and grip["command"] == 2030           # 顶住后只多压 30，不是合到 2100
+    flags = next(r for r in rows if r["words"][0] == "descend")
+    ad = json.loads((RunLog.current().dir / "p2" / "adapter.json").read_text())
+    assert ad["grip_cap"] == "none" and ad["grasp_mode"] == "fixed" and ad["grasp_k"] == 0.2 and ad["grip_close"] == "limited", (ad, flags)
+
+    monkeypatch.delenv("RT_P2_FAKE_GRIP_STOP")                 # 什么都没夹到：合到底，报夹空，张开
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    out = [rt("run", "next") for _ in range(3)][2]
+    assert out["result"]["reason"] == "empty_grasp" and p2_words(RunLog.current().dir)[1][-3:] == ["rtgrip", "grip", "park"]
+
+
+def test_ambiguous_pose_prefers_the_guarded_grasp(rt, monkeypatch, testbox, sandbox):
+    """认出的姿态用固定高度，但细长度和另一个姿态的照片分不开，而那个姿态是"往下探"：用往下探的。"""
+    import numpy as np
+
+    _relabel_testbox(sandbox, ["flat", "tipped", "flat"], {"flat": {"grasp": {"k_up": 0.2}}, "tipped": {"grasp": {"mode": "guarded", "start_k": 0.3}}})
+    od = next(sandbox.rglob("objects/testbox/object.yaml"))
+    app = dict(np.load(od.with_name("appearance.npz")))
+    app["elong"] = np.array([0.50, 0.51, 0.50])            # 三张登记照片细长度几乎一样：怎么认都分不开
+    np.savez(od.with_name("appearance.npz"), **app)
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    [rt("run", "next") for _ in range(2)]
+    ad = json.loads((RunLog.current().dir / "p2" / "adapter.json").read_text())
+    assert ad["grasp_mode"] == "guarded" and ad["pose"] == "tipped" and ad["grip_cap"] == "none"
+
+
+# ---- 立着的高物体：悬停抬到平移高度、示范的整份关节差量、夹空后换姿态 ----
+def test_hover_high_and_demo_offset_reach_project_two_commands(rt, monkeypatch, testbox, sandbox):
+    from nexarm_rt import capture, library
+
+    monkeypatch.setenv("RT_BACKEND", "p2fake")
+    be = capture.backend(library.scene("desk_v1"))
+    up = np.array([0, 102, 5, 88, 0])
+    plain = {}
+    for w in ("look", "hover", "descend"):
+        plain[w] = be._cmd(w)
+        assert plain[w]["ok"], plain[w]
+    assert be._cmd("recover")["ok"]
+    r = be._cmd("look", flags=("--grasp-k", 1.2))                         # 不带 --hover-high：这么高的差量被拒绝
+    assert not r["ok"] and r.get("refused_by") == "rt_launcher"
+    flags = ("--hover-high", "--grasp-k", 1.2, "--grasp-res", "30,-10,0,10")
+    assert be._cmd("look", flags=flags)["ok"]
+    h = be._cmd("hover", flags=flags)
+    assert h["ok"] and np.abs(np.array(h["joints"][:5]) - (np.array(plain["hover"]["joints"][:5]) + 1.6 * up)).max() <= 3, h     # 悬停在项目二的平移高度
+    g = be._cmd("descend", flags=flags)
+    want = np.array(plain["descend"]["joints"][:5]) + 1.2 * up + np.array([30, -10, 0, 10, 0])
+    assert g["ok"] and np.abs(np.array(g["joints"][:5]) - want).max() <= 3, (g, want)
+    assert be._cmd("grip", "close", flags=(*flags, "--grip-cap", 1840))["ok"]
+    log = sandbox / "carry.joints.txt"
+    c = be._cmd("carry", "--to", "pad", "--to-start", flags=(*flags, "--grip-cap", 1840, "--place-k", 1.5), env={"AGENT_JOINT_LOG": str(log)})
+    assert c["ok"] and c["placed"], c
+    writes = np.array([[int(v) for v in ln.split()[2:8]] for ln in log.read_text().splitlines() if ln.split()[1] == "w"])
+    # 全程没有在抬高后的悬停位上面再抬 1.6 个 UP（那样肩关节会再多 163 计数）；项目二固定的中转姿势比它高几个计数是正常的
+    assert writes[:, 1].max() <= h["joints"][1] + 40
+    c2 = be._cmd("rtstate")
+    assert c2["ok"]
+    assert not be._cmd("look", flags=("--hover-high", "--grasp-k", 1.2, "--grasp-res", "300,0,0,0")).get("ok")        # 差量太大：拒绝
+
+
+def test_upright_guess_falls_back_to_lying_when_the_grasp_is_empty(rt, monkeypatch, testbox, sandbox):
+    """长轴沿"竖直方向"：可能是立着，也可能正好朝那边躺着。先按立着来（悬停抬高），夹空了在同一次 pick 里换成躺着的抓法（往下探）。"""
+    import cv2
+    import yaml
+
+    from nexarm_rt import register
+
+    od = next(sandbox.rglob("objects/testbox/object.yaml"))
+    app = dict(np.load(od.with_name("appearance.npz")))
+    seen = register.locate(cv2.imread(os.environ["RT_P2_FAKE_FRONT"]), cv2.imread(str(sandbox / "lib/scenes/desk_v1/empty_start.png")), app)
+    app.update(poses=np.array(["upright", "upright", "lying"]), elong=np.array([0.7, 0.7, 0.7]), angles=np.array([seen["angle"], seen["angle"], 0.0]))
+    np.savez(od.with_name("appearance.npz"), **app)
+    y = yaml.safe_load(od.read_text())
+    y["poses"] = {"upright": {"hover": "high", "grasp": {"k_up": 1.0, "res_counts": [20, 0, 0, 0]}, "grip": {"mode": "width", "cap": 1840, "judge": "lead"}},
+                  "lying": {"grasp": {"mode": "guarded", "start_k": 0.3}}}
+    od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    out = [rt("run", "next") for _ in range(3)][2]
+    rows, sent = p2_words(RunLog.current().dir)
+    loc = next(r["result"] for r in rows if r["words"][0] == "rtlocate")
+    assert loc["pose"] == "upright" and loc["pose_rivals"] == ["lying"]
+    # 立着：hover（抬高）→ pick → 夹空张开；躺着：hover → descend → 往下探。假模式没有桌面，探不到，报 no_contact
+    assert sent[-7:] == ["hover", "pick", "grip", "hover", "descend", "rtguard", "park"] and out["result"]["reason"] == "no_contact", (sent, out)
+    hovers = [r["result"]["joints"] for r in rows if r["words"][0] == "hover"]
+    assert hovers[0][1] - hovers[1][1] > 100                                 # 第一次悬停比第二次高（肩关节计数大 = 更高）
+    ad = json.loads((RunLog.current().dir / "p2" / "adapter.json").read_text())
+    assert ad["pose"] == "lying" and ad["grasp_mode"] == "guarded" and ad["fallback"] is None and not ad["hover_high"]
+
+
+def test_axis_rule_tells_lying_from_upright_or_unsure():
+    from nexarm_rt import register
+
+    app = dict(poses=["upright", "lying", "lying", "upright"], elong=[0.62, 0.67, 0.95, 0.80], angles=[-90.0, 4.4, 83.5, -88.5])
+    assert register.pose_of(dict(length=60, width=30, angle=10.0), app)["pose"] == "lying"
+    got = register.pose_of(dict(length=60, width=30, angle=84.0), app)        # 沿竖直方向：立着，或者朝这个方向躺着
+    assert got["pose"] == "upright" and got["pose_rivals"] == ["lying"]
+    cup = dict(poses=["upright", "lying"], elong=[0.34, 0.10], angles=[80.0, 10.0])        # 立着也不细长的物体：不走长轴规则
+    assert register.pose_of(dict(length=31, width=28, angle=80.0), cup) == dict(pose="lying", pose_photo=2, pose_rivals=[])

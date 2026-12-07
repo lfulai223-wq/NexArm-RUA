@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 
+from . import library
 from .backends.base import Backend
 
 VERSION = 1
@@ -28,6 +29,10 @@ def verify_goal(goal: dict, backend: Backend, scene: dict) -> dict:
     slot = scene["slots"][goal["slot"]]
     region = scene["regions"][slot["region"]]
     tol = dict(across_mm=slot["tol_mm"]["across"], along_mm=slot["tol_mm"]["along"], angle_deg=slot["tol_deg"])
+    # 圆的物体（俯视没有朝向）：轮廓算出的角度没有意义，不查角度。这一项写在物体库里，不是技能告诉验证器的。
+    yaw_free = bool((library.obj(goal["object"]).get("shape") or {}).get("yaw_free"))
+    if yaw_free:
+        tol["angle_deg"] = None
     base = dict(goal=goal, tolerance=tol, method=f"{backend.name}_observe", version=VERSION)
     arm = backend.arm_state()        # 机械臂挡着画面时不看：按实测姿态判断，不信任何记录
     if not arm.get("ok") or arm.get("pose") != region["view_pose"]:
@@ -41,6 +46,6 @@ def verify_goal(goal: dict, backend: Backend, scene: dict) -> dict:
         return dict(base, verdict="fail", reason="object_missing", measured=None, evidence=evidence, camera=ob.camera)
     m = deviation(det.pose_px, slot["pose_px"], det.mm_per_px or region["mm_per_px"])
     ok = (abs(m["across_mm"]) <= tol["across_mm"] and abs(m["along_mm"]) <= tol["along_mm"]
-          and abs(m["angle_deg"]) <= tol["angle_deg"])
+          and (yaw_free or abs(m["angle_deg"]) <= tol["angle_deg"]))
     return dict(base, verdict="pass" if ok else "fail", reason=None if ok else "placement_off", measured=m,
                 evidence=evidence, camera=ob.camera)

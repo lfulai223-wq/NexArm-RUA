@@ -8,6 +8,14 @@
     rt skill NAME [--key value …]     在当前运行里单独调一个技能
     rt verify                         对当前运行的配方目标单独验证一次
     rt log [RUN_ID]                   一次运行的统计
+    rt recipe clone ID --object OBJ   照一份已有配方给新物体起一份草稿（要重新空跑、重新批准）
+    rt capture status | state         采集进度 / 机械臂现在的姿态
+    rt capture register --object OBJ [--name 叫法]   一气呵成：起点区 3 张、放置垫 3 张，全程语音，开头问一次（会动）
+    rt capture empty --region R       拍空桌面：先到拍照姿态（要动就先问），语音提示，再拍
+    rt capture photo --object OBJ [--shots N]   拍物体照片登记外观（1–3 张），流程同上
+    rt capture touch                  量一个点"抓取位到桌面"的差量（会动，逐条确认，方向键往下点）
+    rt capture demo --object OBJ      录一条遥操作示范（会动）
+    rt capture view --region R        去能拍到这个区域的姿态（会动）；rt capture recover 抬高回停放位（会动）
 
 后端：RT_BACKEND=mock（默认）| p2fake | p2。p2 是真机，还要本人设 RT_ALLOW_HARDWARE=1，会动的命令还要带 --allow-motion。
 """
@@ -18,6 +26,8 @@ import argparse
 import json
 import os
 import sys
+
+import yaml
 
 from . import config, executor, library
 from .backends import get_backend
@@ -56,7 +66,8 @@ def cmd_lib(a) -> None:
             out.append(dict(id=rid, says=r.get("says", []), goal=r.get("goal"), status=library.recipe_status(rid)["status"]))
         return emit(out)
     if a.kind == "objects":
-        return emit([dict(id=i, names=library.obj(i).get("names", [])) for i in library.list_ids("objects")])
+        return emit([dict(id=i, names=o.get("names", []), material=o.get("material"), material_zh=library.MATERIALS.get(o.get("material")),
+                          poses=sorted(o.get("poses") or {})) for i in library.list_ids("objects") for o in [library.obj(i)]])
     out = []
     for i in library.list_ids("scenes"):
         sc = library.scene(i)
@@ -103,6 +114,32 @@ def cmd_recipe(a) -> None:
         if errs:
             return emit(dict(recipe=a.id, dry_run_passed=False, problems=errs))
         return emit(_dry_run(a.id))
+    if a.action == "clone":
+        if not a.object:
+            raise SystemExit("clone 要给 --object 新物体名")
+        library.obj(a.object)                       # 物体要已经登记
+        src = library.recipe(a.id)
+        old = src["goal"]["object"]
+        new_id = a.new_id or a.id.replace(old.split("_")[0], a.object, 1)
+        dest = library.recipe_path(new_id)
+        if new_id == a.id or dest.exists():
+            raise SystemExit(f"配方 {new_id} 已经存在；用 --as 另起名字")
+        new_name = (library.obj(a.object).get("names") or [a.object])[0]
+        old_names = sorted(library.obj(old).get("names") or [], key=len, reverse=True)      # 长的先换（"白色药盒"在"药盒"之前）
+        says = []
+        for phrase in src.get("says") or []:
+            hit = next((n for n in old_names if n in phrase), None)
+            if hit and phrase.replace(hit, new_name) not in says:
+                says.append(phrase.replace(hit, new_name))
+        src.update(id=new_id, says=says)
+        for st in src["steps"]:
+            if st.get("object") == old:
+                st["object"] = a.object
+        src["goal"]["object"] = a.object
+        dest.write_text(f"# 由 rt recipe clone 从 {a.id} 生成，物体换成 {a.object}。草稿：先 rt recipe dry-run，再由本人 approve。\n"
+                        + yaml.safe_dump(src, allow_unicode=True, sort_keys=False))
+        errs = library.check_recipe(library.recipe(new_id), load_specs())
+        return emit(dict(recipe=new_id, cloned_from=a.id, object=a.object, ok=not errs, problems=errs, status=library.recipe_status(new_id)))
     if a.action == "approve":
         if not a.by:
             raise SystemExit("批准要写明是谁：--by 名字")
@@ -157,6 +194,78 @@ def cmd_skill(a) -> None:
     emit(run_skill(ctx, a.name, args, parent="direct"))
 
 
+def _confirm(question: str) -> bool:
+    """会动的命令之前问一次。不是终端（没人在看）就当没同意。"""
+    if not sys.stdin.isatty():
+        return False
+    return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def cmd_capture(a) -> None:
+    from . import capture       # 采集才用得到 OpenCV 和适配器，别的命令不付这个启动时间
+
+    global _confirm
+    if a.yes:                   # Claude 代跑：没有终端可问，由 Claude Code 的权限确认代替
+        _confirm = lambda q: (print(f"[--yes] {q}", file=sys.stderr), True)[1]       # noqa: E731
+    sc = library.scene(a.scene)
+    real = config.backend_name() in config.REAL_BACKENDS
+    if a.action in ("touch", "demo", "recover", "view", "register") and real and not a.allow_motion:
+        raise SystemExit("真机上会动的采集命令要带 --allow-motion，并且在本人自己的终端里跑（每条动作都会再问一次）")
+    ask = _confirm if (not real or a.allow_motion) else None      # 拍照前要不要先挪机械臂：真机上没带 --allow-motion 就不许挪
+    if a.action == "status":
+        return emit(capture.status(sc))
+    if a.action == "state":
+        return emit(capture.backend(sc).arm_state())
+    if a.action == "empty":
+        if not a.region:
+            raise SystemExit("empty 要给 --region")
+        return emit(capture.capture_empty(sc, a.region, replace=a.replace, confirm=ask, delay=a.delay))
+    if a.action == "fit":
+        if not a.object:
+            raise SystemExit("fit 要给 --object")
+        return emit(capture.fit_demo(sc, a.object))
+    if a.action == "label":
+        if not a.object or not (a.poses or a.material):
+            raise SystemExit("label 要给 --object，以及 --poses 1=名字,2=名字 或 --material")
+        out = {}
+        if a.material:
+            out["material"] = capture.set_material(a.object, a.material)
+        if a.poses:
+            out.update(capture.label_poses(a.object, {int(k): v.strip() for k, v in (kv.split("=") for kv in a.poses.split(","))}))
+        return emit(out)
+    if a.action == "register":
+        if not a.object:
+            raise SystemExit("register 要给 --object")
+        got = capture.register_object(sc, a.object, a.name, ask, shots={"start": a.start_shots, "pad": a.pad_shots},
+                                      delay=a.delay, keep_empty=a.keep_empty)
+        if a.material and (capture._objdir(a.object) / "object.yaml").exists():
+            got["material"] = capture.set_material(a.object, a.material)
+        return emit(got)
+    if a.action in ("photo", "demo") and not a.object:
+        raise SystemExit(f"{a.action} 要给 --object")
+    if a.action == "photo":
+        return emit(capture.capture_photo(sc, a.object, a.region or "start", pick=a.pick, names=a.name, confirm=ask,
+                                          shots=a.shots, delay=a.delay))
+    if a.action == "touch":
+        if a.point:
+            return emit(capture.touch_auto(sc, a.point, _confirm))
+        return emit(capture.touch_point(sc, _confirm))
+    if a.action == "demo":
+        return emit(capture.record_demo(sc, a.object, _confirm, trial=a.trial))
+    if a.action == "view":
+        if not a.region:
+            raise SystemExit("view 要给 --region")
+        pose = sc["regions"][a.region]["view_pose"]
+        if not _confirm(f"去 {pose} 姿态，让出 {a.region} 区域（项目二命令 park{' → start' if pose == 'start' else ''}）。可以动吗？"):
+            return emit(dict(ok=False, error="没有同意，机械臂没动"))
+        out = capture.backend(sc).view(a.region)
+        return emit(dict(ok=out.status.value == "succeeded", status=out.status.value, reason=out.reason, detail=out.detail))
+    if a.action == "recover":
+        if not _confirm("抬高再回停放位（项目二命令 recover）。可以动吗？"):
+            return emit(dict(ok=False, error="没有同意，机械臂没动"))
+        emit(capture.backend(sc)._cmd("recover"))
+
+
 def cmd_verify(a) -> None:
     log = RunLog.current()
     ctx = _ctx(log)
@@ -197,9 +306,11 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("kind", choices=["recipes", "objects", "scenes"])
     p.set_defaults(fn=cmd_lib)
     p = sub.add_parser("recipe")
-    p.add_argument("action", choices=["check", "status", "dry-run", "approve"])
+    p.add_argument("action", choices=["check", "status", "dry-run", "approve", "clone"])
     p.add_argument("id")
     p.add_argument("--by")
+    p.add_argument("--object")
+    p.add_argument("--as", dest="new_id")
     p.set_defaults(fn=cmd_recipe)
     p = sub.add_parser("run")
     p.add_argument("action", choices=["start", "next", "all", "status", "decide", "stop", "resume"])
@@ -215,6 +326,26 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("args", nargs=argparse.REMAINDER)
     p.set_defaults(fn=cmd_skill)
     sub.add_parser("verify").set_defaults(fn=cmd_verify)
+    p = sub.add_parser("capture")
+    p.add_argument("action", choices=["status", "state", "fit", "label", "register", "empty", "photo", "touch", "demo", "view", "recover"])
+    p.add_argument("--point", type=int, help="touch：自动量第几个点（1–5，位置来自场景库；桌面空着）。不给就是用方向键手动量")
+    p.add_argument("--material", choices=sorted(library.MATERIALS), help="register / photo / label：物体的材质，写进物体库")
+    p.add_argument("--poses", help="label：给登记照片标摆放姿态，例如 1=upright,2=lying（照片编号 = 名字）")
+    p.add_argument("--scene", default="desk_v1")
+    p.add_argument("--region", choices=["start", "pad"])
+    p.add_argument("--object")
+    p.add_argument("--name", action="append", help="物体的叫法（可以给几次），第一次拍照时写进库")
+    p.add_argument("--pick", type=int, help="照片里有几块变化时选第几块（编号，不是坐标）")
+    p.add_argument("--replace", action="store_true")
+    p.add_argument("--start-shots", type=int, default=3, help="register：起点区拍几张（0 = 跳过这个区域）")
+    p.add_argument("--pad-shots", type=int, default=3, help="register：放置垫拍几张（0 = 跳过）")
+    p.add_argument("--yes", action="store_true", help="不在终端里逐条问（调用方已经确认过）；仍然需要 --allow-motion")
+    p.add_argument("--trial", action="store_true", help="demo：试录，不写进库")
+    p.add_argument("--keep-empty", action="store_true", help="register：已有空桌面照片就不重拍")
+    p.add_argument("--shots", type=int, default=1, help="photo：连着拍几张，每张之间语音提示换位置")
+    p.add_argument("--delay", type=float, default=5.0, help="语音提示之后等几秒再拍")
+    p.add_argument("--allow-motion", action="store_true")
+    p.set_defaults(fn=cmd_capture)
     p = sub.add_parser("log")
     p.add_argument("run_id", nargs="?")
     p.set_defaults(fn=cmd_log)

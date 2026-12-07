@@ -1,0 +1,15 @@
+{
+ "dry_run": {
+  "hash": "2e9b79fc4b6268f6",
+  "run_id": "r_20261206_235457_7cb6",
+  "scenarios": [
+   "nominal"
+  ],
+  "at": "2026-12-06T23:54:57"
+ },
+ "approved": {
+  "hash": "2e9b79fc4b6268f6",
+  "by": "tyler",
+  "at": "2026-12-06T23:48:53"
+ }
+}

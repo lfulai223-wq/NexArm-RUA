@@ -11,6 +11,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/rt recipe dry-run medbox_to_pad
 ```
 
+- 真机日清单：[docs/hardware-day.md](docs/hardware-day.md)；登记采集（空桌面、物体照片、桌面差量、示范）：`rt capture …`，见 `rt --help`
 - 接口：[docs/contracts.md](docs/contracts.md)
 - 设计和评审：[docs/repo-proposal.md](docs/repo-proposal.md)、[docs/plan-review.md](docs/plan-review.md)
 - 调研：[docs/research-notes.md](docs/research-notes.md)
