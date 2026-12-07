@@ -164,6 +164,30 @@ def test_round_object_is_not_judged_on_angle(sandbox, rt):
     assert got["verdict"] == "pass" and got["tolerance"]["angle_deg"] is None
 
 
+def test_upright_tall_object_is_judged_at_its_base(sandbox, rt):
+    """立着的高物体：观测里给了底的位置（base_px）就按底量，并写明量的是哪个点。数字是 2026-12-07 01:02 立着放下的瓶子。"""
+    from nexarm_rt import library, verify
+    from nexarm_rt.backends.base import Detection, Observation
+
+    class Fake:
+        name = "fake"
+        extra: dict = {}
+
+        def arm_state(self):
+            return dict(ok=True, pose="start")
+
+        def observe(self, region, objects):
+            return Observation(True, detections=[Detection(objects[0], region, dict(x=387.7, y=86.3, yaw=16.3), True, extra=dict(self.extra))])
+
+    sc = library.scene("desk_v1")
+    goal = dict(type="object_at_slot", object="medbox_a", slot="pad_1")
+    got = verify.verify_goal(goal, Fake(), sc)
+    assert got["reason"] == "placement_off" and got["measured"]["point"] == "center" and abs(got["measured"]["across_mm"]) > 15
+    Fake.extra = {"base_px": {"x": 387.9, "y": 98.8}}
+    got = verify.verify_goal(goal, Fake(), sc)
+    assert got["verdict"] == "pass" and got["measured"]["point"] == "base" and abs(got["measured"]["across_mm"]) < 5
+
+
 def test_locate_splits_an_object_that_touches_a_bigger_one():
     """登记过的小物体贴着一个大物体：和空桌面做差后连成一块，直接找不到；按形状拆开后能找回来，并标明是拆出来的。"""
     import cv2

@@ -265,7 +265,7 @@ def cmd_capture(a) -> None:
             return emit(capture.touch_auto(sc, a.point, _confirm))
         return emit(capture.touch_point(sc, _confirm))
     if a.action == "demo":
-        return emit(capture.record_demo(sc, a.object, _confirm, trial=a.trial))
+        return emit(capture.record_demo(sc, a.object, _confirm, trial=a.trial, slot=a.slot))
     if a.action == "view":
         if not a.region:
             raise SystemExit("view 要给 --region")
@@ -356,6 +356,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--start-shots", type=int, default=3, help="register：起点区拍几张（0 = 跳过这个区域）")
     p.add_argument("--pad-shots", type=int, default=3, help="register：放置垫拍几张（0 = 跳过）")
     p.add_argument("--yes", action="store_true", help="不在终端里逐条问（调用方已经确认过）；仍然需要 --allow-motion")
+    p.add_argument("--slot", help="demo：这条示范是在手教一个放置区域（名字，例如 pad_ll）：只记松手处的关节和落点，不进物体库")
     p.add_argument("--trial", action="store_true", help="demo：试录，不写进库")
     p.add_argument("--keep-empty", action="store_true", help="register：已有空桌面照片就不重拍")
     p.add_argument("--shots", type=int, default=1, help="photo：连着拍几张，每张之间语音提示换位置")

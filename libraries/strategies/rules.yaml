@@ -21,8 +21,16 @@ rules:
   why: 项目二原生的物体（药盒）：读尺对正、高度、合爪整套沿用项目二为它调好的实现
   origin: CLAUDE.md 架构规则（12-12 之前真机后端是项目二命令的适配器）
 
+- id: soft_full_close
+  version: 1
+  when: {rigidity: soft}
+  then: {close: full}
+  why: 软的东西要夹狠一点，夹到不能夹为止：指令一路加到合爪上限、一直顶着，不在顶住时停。夹没夹住只看最后的读数（到 2091 以上才算夹空）
+  origin: 本人 2026-12-07 定（看着真机说的："不能夹到一定程度就停止了，要夹到不能夹为止"）。当晚挂件被"限力合爪"判成夹空的 6 次读数是 2079–2088，而两指之间真的什么都没有时是 2094–2096：那 6 次很可能夹到了薄的地方，被当成夹空松开了。真机还没跑过
+
 - id: soft_limited_close
   version: 1
+  status: retired       # 2026-12-07 被 soft_full_close 换掉；留着是因为名下有证据
   when: {rigidity: soft}
   then: {close: limited}
   why: 软的东西夹在哪儿厚度都不一样，合到示范的指令会一直顶着；限力合爪顶住就停、只多压 30 计数

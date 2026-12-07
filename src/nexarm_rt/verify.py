@@ -10,7 +10,7 @@ import math
 from . import library
 from .backends.base import Backend
 
-VERSION = 1
+VERSION = 2          # 2：立着的细长物体按"底"的位置量（2026-12-07），不按轮廓中心
 
 
 def deviation(pose: dict, slot_pose: dict, mm_per_px: float) -> dict:
@@ -44,7 +44,10 @@ def verify_goal(goal: dict, backend: Backend, scene: dict) -> dict:
     det = next((d for d in ob.detections if d.object == goal["object"]), None)
     if det is None:
         return dict(base, verdict="fail", reason="object_missing", measured=None, evidence=evidence, camera=ob.camera)
-    m = deviation(det.pose_px, slot["pose_px"], det.mm_per_px or region["mm_per_px"])
+    # 立着的高物体：轮廓中心在半高处，斜着看比底偏上（瓶子约 17 mm），放得再准也会被判偏。观测里给了底的位置就按底量。
+    base_px = (det.extra or {}).get("base_px")
+    pose = dict(det.pose_px, **base_px) if base_px else det.pose_px
+    m = dict(deviation(pose, slot["pose_px"], det.mm_per_px or region["mm_per_px"]), point="base" if base_px else "center")
     ok = (abs(m["across_mm"]) <= tol["across_mm"] and abs(m["along_mm"]) <= tol["along_mm"]
           and (yaw_free or abs(m["angle_deg"]) <= tol["angle_deg"]))
     return dict(base, verdict="pass" if ok else "fail", reason=None if ok else "placement_off", measured=m,

@@ -348,7 +348,7 @@ def test_fit_writes_grasp_and_place_height_from_a_demo(fake, sandbox):
     saved.update(material="soft")
     (od / "object.yaml").write_text(yaml.safe_dump(saved, allow_unicode=True, sort_keys=False))
     assert capture.fit_demo(fake, "probecase")["ok"]
-    assert yaml.safe_load((od / "object.yaml").read_text())["grip"]["mode"] == "limited"
+    assert yaml.safe_load((od / "object.yaml").read_text())["grip"]["mode"] == "full"
 
 
 def test_material_is_written_into_the_object_library(sandbox):

@@ -100,10 +100,13 @@
 ```json
 {"goal": {"type": "object_at_slot", "object": "medbox_a", "slot": "pad_1"},
  "verdict": "pass | fail | uncertain", "reason": null,
- "measured": {"along_mm": 0.4, "across_mm": -21.9, "angle_deg": 0.0, "along_px": 0.2, "across_px": -11.9, "mm_per_px": 1.84},
+ "measured": {"along_mm": 0.4, "across_mm": -21.9, "angle_deg": 0.0, "along_px": 0.2, "across_px": -11.9, "mm_per_px": 1.84, "point": "center"},
  "tolerance": {"across_mm": 10, "along_mm": 35, "angle_deg": 10},
- "evidence": ["…look_pad.jpg"], "method": "p2_observe", "version": 1}
+ "evidence": ["…look_pad.jpg"], "method": "p2_observe", "version": 2}
 ```
+
+- `measured.point`：量的是物体的哪个点。`center` 是轮廓中心；`base` 是立着的细长物体的底（观测的 `extra.base_px`，算法见 `register.base_point`）。
+  版本 2（2026-12-07）起有这一项：立着的瓶子按中心量会偏约 17 mm，版本 1 的这类结果不可比。
 
 - `fail` 的原因：`object_missing`（槽位所在区域里没找到）、`placement_off`（找到了但超差）。
 - `uncertain` 的原因：`view_blocked`（机械臂挡着）、`camera_moved`、`camera_error`。看不清就说看不清，不猜。
@@ -153,7 +156,7 @@
 
 - **事实**（`strategy.facts`）：`native`、`rigidity`（从材质来）、`has_demo`（这个摆法有没有示范）、`tall_at_demo`、`elongated`（这次轮廓长宽比 ≥ 1.5）、`pose`。
   每一项带来源：`user` 本人填的、`measured` 这次拍照量的、`library` 库里的登记、`derived:…` 从别的项推的、`llm` 大模型猜的（还没有）。不知道就是 `null`，不匹配任何规则。
-- **决定**：`descent`（`fixed` 照示范的高度 / `guarded` 限力往下探 / `p2`）、`close`（`demo_command` 合到示范指令 / `limited` 限力合爪 / `p2`）、
+- **决定**：`descent`（`fixed` 照示范的高度 / `guarded` 限力往下探 / `p2`）、`close`（`demo_command` 合到示范指令 / `limited` 限力合爪 / `full` 软物体一路合到底、一直顶着 / `p2`）、
   `hover`（`normal` / `high`）、`orient`（`short_side` / `unreliable` / `p2`，目前只记录）。每个决定由文件里最先匹配的规则给出。
 - **现在的作用范围**：规则只解释和记录，执行用的仍是物体库里写的抓法；`rt capture fit` 选合爪方式时查规则。让规则直接决定没有示范的新物体怎么抓，是下一步。
 
