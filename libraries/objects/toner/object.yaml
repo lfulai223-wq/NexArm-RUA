@@ -6,11 +6,13 @@ names:
 - 小瓶子
 - toner bottle
 material: plastic        # 塑料
+material_source: user        # 谁说的：user 本人填的 / llm 大模型从名字猜的 / measured 量出来的
 registered:
   scene: desk_v1
   date: '2026-12-06'
   by: rt capture
   demo: '2026-12-06T23:01:42'
+  demo_pose: upright          # 示范录的是哪个摆法（规则库用它判断这次的摆法有没有示范）
   pose_note: 示范录的是立着的（夹瓶盖下面那一段）；躺着的没有示范，用往下探
 detect:
   method: register_diff

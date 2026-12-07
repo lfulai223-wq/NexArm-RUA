@@ -29,7 +29,7 @@ import sys
 
 import yaml
 
-from . import config, executor, library
+from . import config, executor, library, strategy
 from .backends import get_backend
 from .contracts import load_specs
 from .gate import Ctx
@@ -65,6 +65,14 @@ def cmd_lib(a) -> None:
             r = library.recipe(rid)
             out.append(dict(id=rid, says=r.get("says", []), goal=r.get("goal"), status=library.recipe_status(rid)["status"]))
         return emit(out)
+    if a.kind == "rules":           # 规则库 + 每条规则名下的真机证据（records/grasps.jsonl）
+        return emit(strategy.stats())
+    if a.kind == "strategy":        # 给物体（和摆法），规则会选什么抓法；不拍照，所以不判断细长与否
+        if not a.object:
+            raise SystemExit("要给 --object（可以再给 --pose）")
+        return emit(strategy.for_object(a.object, a.pose))
+    if a.kind == "records":         # 把还没记过的真机运行追加进抓取记录（只读运行日志，写 records/grasps.jsonl）
+        return emit(strategy.sync())
     if a.kind == "objects":
         return emit([dict(id=i, names=o.get("names", []), material=o.get("material"), material_zh=library.MATERIALS.get(o.get("material")),
                           poses=sorted(o.get("poses") or {})) for i in library.list_ids("objects") for o in [library.obj(i)]])
@@ -168,13 +176,19 @@ def cmd_run(a) -> None:
         return emit(dict(run_id=log.run_id, stopped=True, note="之后所有会动的技能都会被拒绝；删掉 STOP 文件才恢复"))
     ctx = _ctx(log, allow_motion=a.allow_motion)
     if a.action == "next":
-        return emit(executor.step(ctx))
-    if a.action == "all":
-        return emit(executor.run_all(ctx))
-    if a.action == "decide":
-        return emit(executor.decide(ctx, a.arg, a.why, os.environ.get("RT_TASK_MODEL")))
-    if a.action == "resume":
-        emit(executor.operator_resume(ctx, a.arg, a.why or ""))
+        out = executor.step(ctx)
+    elif a.action == "all":
+        out = executor.run_all(ctx)
+    elif a.action == "decide":
+        out = executor.decide(ctx, a.arg, a.why, os.environ.get("RT_TASK_MODEL"))
+    else:
+        out = executor.operator_resume(ctx, a.arg, a.why or "")
+    if ctx.backend.real and out.get("phase") in strategy.FINAL:
+        try:                        # 真机运行一结束就记进抓取记录；记录出错不能影响运行本身的结果
+            strategy.sync()
+        except Exception as e:      # noqa: BLE001
+            out = dict(out, records_error=str(e))
+    emit(out)
 
 
 def cmd_skill(a) -> None:
@@ -303,7 +317,9 @@ def main(argv: list[str] | None = None) -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("skills").set_defaults(fn=cmd_skills)
     p = sub.add_parser("lib")
-    p.add_argument("kind", choices=["recipes", "objects", "scenes"])
+    p.add_argument("kind", choices=["recipes", "objects", "scenes", "rules", "strategy", "records"])
+    p.add_argument("--object")
+    p.add_argument("--pose")
     p.set_defaults(fn=cmd_lib)
     p = sub.add_parser("recipe")
     p.add_argument("action", choices=["check", "status", "dry-run", "approve", "clone"])

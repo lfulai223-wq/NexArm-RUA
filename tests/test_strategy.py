@@ -1,0 +1,115 @@
+"""抓法规则库：规则是不是解释得了现在物体库里写的抓法；查表的规矩；一次运行怎么变成一条证据。不碰硬件。"""
+
+import json
+import math
+import re
+
+import pytest
+import yaml
+
+from nexarm_rt import config, library, strategy
+from nexarm_rt.backends.p2 import LAUNCHER, P2Backend
+from nexarm_rt.runlog import RunLog
+
+from test_p2_adapter import pytestmark as _needs_p2
+from test_p2_adapter import testbox  # noqa: F401  （假硬件上的"新物体"）
+
+has_p2 = _needs_p2
+
+
+def test_rules_reproduce_every_grasp_written_in_the_object_library():
+    """现有四个物体、每个摆法：规则给的抓法（怎么下去、怎么合爪、悬停多高）和物体库里手写的一样。规则库是从它们总结出来的，对不上就是总结错了。"""
+    seen = 0
+    for oid in library.list_ids("objects"):
+        od = library.obj(oid)
+        for pose in (list(od.get("poses") or {}) or [None]):
+            var = (od.get("poses") or {}).get(pose) if od.get("poses") else {}
+            fields = P2Backend._variant_fields(od, var, pose)
+            e = strategy.explain(od, pose, None, fields)
+            assert e["agrees"], (oid, pose, e["method"], e["pinned"])
+            if e["method"]["descent"] == "guarded":          # 往下探的开始高度、松手高度也来自规则
+                assert (fields["grasp_k"], fields["place_k"]) == (e["params"]["start_k"], e["params"]["place_k"]), (oid, pose)
+            seen += 1
+    assert seen >= 6
+
+
+def test_thresholds_are_the_same_numbers_as_the_code_they_mirror():
+    from nexarm_rt import register
+
+    assert strategy.ELONG_MIN == pytest.approx(math.exp(register.AXIS_MIN_ELONG))
+    k_range = re.search(r"^K_RANGE = \(([-\d.]+), ([-\d.]+)\)", LAUNCHER.read_text(), re.M)
+    assert float(k_range.group(2)) == strategy.NORMAL_K_MAX
+
+
+def test_first_matching_rule_decides_and_unknown_facts_match_nothing():
+    soft = strategy.resolve(dict(native=False, rigidity="soft", has_demo=True, tall_at_demo=False, elongated=False))
+    assert soft["method"] == dict(close="limited", descent="fixed", hover="normal", orient="unreliable")
+    assert soft["by"]["close"] == "soft_limited_close@1" and "demo_close_to_command@1" not in soft["rules"]      # 软的排在前面，后面那条没用上
+    none = strategy.resolve(dict(native=False, rigidity=None, has_demo=None, tall_at_demo=None, elongated=None))
+    assert none["method"] == dict(hover="normal") and set(none["missing"]) == {"descent", "close", "orient"}
+    new = strategy.resolve(dict(native=False, rigidity="rigid", has_demo=False, elongated=True))                  # 没示范的新物体
+    assert new["method"] == dict(descent="guarded", close="limited", hover="normal", orient="short_side")
+    assert new["params"] == dict(start_k=0.35, place_k=0.0)
+
+
+def test_facts_say_where_each_value_came_from():
+    cup = library.obj("cup")
+    f, src = strategy.facts(cup, "lying", dict(length=60.0, width=44.0))
+    assert f == dict(native=False, rigidity="rigid", has_demo=False, tall_at_demo=None, elongated=False, pose="lying")
+    assert src["material"] == "user" and src["elongated"] == "measured" and src["rigidity"] == "derived:material"
+    assert strategy.facts(cup, None)[0]["has_demo"] is None                  # 认不出摆法：不知道有没有示范，不瞎猜
+    assert strategy.facts(library.obj("toner"), "upright")[0]["tall_at_demo"] is True
+
+
+def test_cli_lists_rules_with_evidence_and_answers_for_an_object(rt):
+    rules = rt("lib", "rules")
+    assert [r["rule"] for r in rules][:3] == ["native_p2@1", "soft_limited_close@1", "no_demo_guarded@1"] and all(r["n"] == 0 for r in rules)
+    got = rt("lib", "strategy", "--object", "plush")
+    assert got["method"]["close"] == "limited" and got["by"]["close"] == "soft_limited_close@1" and got["sources"]["material"] == "user"
+
+
+def _soft_testbox(sandbox):
+    p = next(sandbox.rglob("objects/testbox/object.yaml"))
+    od = yaml.safe_load(p.read_text())
+    od.update(material="soft", material_source="user", registered=dict(demo="2026-12-06T00:00:00"),
+              grip=dict(mode="limited"), grasp=dict(k_up=0.2), place=dict(k_up=0.3))
+    p.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
+
+
+@has_p2
+def test_a_run_becomes_one_record_under_the_rules_it_used(rt, monkeypatch, testbox, sandbox):  # noqa: F811
+    _soft_testbox(sandbox)
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "2000")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(5)]
+    assert [o["result"]["status"] for o in outs] == ["succeeded"] * 5, outs
+    run_dir = RunLog.current().dir
+    pick = next(e["payload"] for e in RunLog.current().read_events() if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick")
+    st = pick["detail"]["strategy"]
+    assert st["agrees"] and st["rules"][:2] == ["soft_limited_close@1", "demo_fixed_height@1"] and st["facts"]["rigidity"] == "soft"
+    (rec,) = strategy.collect(run_dir)
+    assert rec["rules_source"] == "run" and rec["rules"] == st["rules"] and rec["observed"] == dict(descent="fixed", close="limited")
+    assert rec["pick"]["status"] == "succeeded" and rec["pick"]["gripper"] == 2000 and rec["place"]["status"] == "succeeded"
+    assert rec["outcome"] == "not_verified" and rec["object"] == "testbox" and rec["located"]["length"] > 0
+    assert "/" not in json.dumps({k: v for k, v in rec.items() if k != "t"})          # 记录里不带本机路径
+
+    # 只收真机的运行；假硬件、模拟后端的不算证据
+    assert strategy.sync()["added"] == 0
+    monkeypatch.setattr(config, "is_real", lambda name: name in ("p2", "p2fake"))
+    assert strategy.sync()["waiting"] == [run_dir.name]                               # 最新的一次还没结束：先不收
+    rt("run", "stop")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    assert strategy.sync()["added"] == 1 and strategy.sync()["added"] == 0            # 不是最新的了：收进来，而且只收一次
+    row = next(r for r in strategy.stats() if r["rule"] == "soft_limited_close@1")
+    assert (row["n"], row["picked"], row["placed"], row["verified"], row["objects"]) == (1, 1, 1, 0, ["testbox"])
+
+
+@has_p2
+def test_a_grasp_the_rules_would_not_have_chosen_is_recorded_but_counts_for_no_rule(rt, monkeypatch, testbox):  # noqa: F811
+    """测试盒没填材质、没有示范，物体库里写的是项目二的"顶住就停"：规则会选往下探。记录留着，但不记到任何规则名下。"""
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1800")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    [rt("run", "next") for _ in range(3)]
+    (rec,) = strategy.collect(RunLog.current().dir)
+    assert rec["rules"] == [] and rec["method"] is None and rec["note"] and rec["observed"] == dict(descent="fixed", close="p2")
+    assert rec["facts"]["has_demo"] is False and rec["pick"]["status"] == "succeeded"

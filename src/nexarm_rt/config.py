@@ -20,6 +20,11 @@ def lib_dir() -> Path:
     return Path(os.environ.get("RT_LIB_DIR", REPO / "libraries"))
 
 
+def records_dir() -> Path:
+    """抓取记录（规则的证据）。不放在 libraries/ 里：那里的内容哈希记进每次运行，记录一追加哈希就变。"""
+    return Path(os.environ.get("RT_RECORDS_DIR", REPO / "records"))
+
+
 def machine() -> dict:
     return yaml.safe_load((REPO / "machine.yaml").read_text())
 

@@ -15,7 +15,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .. import config, library
+from .. import config, library, strategy
 from ..contracts import Outcome
 from .base import Backend, Detection, Observation
 
@@ -219,9 +219,13 @@ class P2Backend(Backend):
                     pose = alts[0]
         var = (variants or {}).get(pose) if variants else {}
         ad = self._adapter()
+        fields = self._variant_fields(od, var, pose)
         ad.update(look_seq=ad["look_seq"] + 1, look_region=region, pose_supported=bool(not variants or var is not None) if r.get("found") else None,
-                  **self._variant_fields(od, var, pose),
-                  fallback=self._variant_fields(od, variants[fallback], fallback) if fallback else None)
+                  **fields,
+                  fallback=self._variant_fields(od, variants[fallback], fallback) if fallback else None,
+                  # 规则库对这次定位怎么说（只记录、不改执行：执行用的还是上面物体库里写的抓法）。pick 把它带进结果，证据从那里来
+                  strategy=dict(strategy.explain(od, pose, r, fields), pose_read=r.get("pose"), ambiguous=bool(r.get("pose_rivals")),
+                                split=bool(r.get("split"))) if r.get("found") else None)
         (self.out / "adapter.json").write_text(json.dumps(ad))
         if not r.get("found"):
             return Observation(True, image=img, camera=cam, detail={"reason": r.get("reason")})
@@ -248,7 +252,7 @@ class P2Backend(Backend):
 
         def soft(reason: str, **detail) -> Outcome:
             _, bad = self._step("park")          # 软失败：回 park 让出画面，再报告
-            return bad or Outcome.fail(reason, evidence={"images": images}, detail=detail)
+            return bad or Outcome.fail(reason, evidence={"images": images}, detail={**detail, "strategy": self._adapter().get("strategy")})
 
         tried = []
         while True:
@@ -272,6 +276,7 @@ class P2Backend(Backend):
         return Outcome.ok(claims={"object_in_gripper": p.get("holding")}, evidence={"images": images},
                           detail={**info, "gripper": p.get("gripper"), "command": p.get("command"), "judged": p.get("holding") is not None,
                                   "pose": self._adapter().get("pose"), "grasp_k": self._adapter().get("grasp_k"), "tried": tried,
+                                  "strategy": self._adapter().get("strategy"),
                                   # 和示范时夹住的读数差多少：只记录，不拿来判成败（差多少算不对还没有数据）
                                   "hold_vs_demo": None if self._adapter().get("hold_reading") is None or p.get("gripper") is None
                                   else int(p["gripper"] - self._adapter()["hold_reading"])})

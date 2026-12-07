@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 import yaml
 
-from . import config, demo, library, register
+from . import config, demo, library, register, strategy
 from .backends.p2 import P2Backend
 from .contracts import NAME_RE
 
@@ -544,9 +544,10 @@ def fit_demo(scene: dict, oid: str) -> dict:
     p = odir / "object.yaml"
     od = yaml.safe_load(p.read_text())
     od["grasp"] = dict(k_up=grasp_k, hold_reading=d["hold_reading"], source="demo", residual_counts=r["grasp_residual"])
-    if od.get("material") == "soft":
-        # 软的东西夹到哪儿厚度都不一样：不合到示范的指令，用限力合爪（顶住就停）。材质第一次决定抓法（2026-12-06，毛绒挂件）
-        od["grip"] = dict(mode="limited", source="demo", demo_command=d.get("hold_command"))
+    # 合爪方式问规则库（libraries/strategies/rules.yaml）：有示范时，软的 → 限力合爪，其余 → 合到示范时的指令
+    close = strategy.resolve(dict(native=False, has_demo=True, rigidity=strategy.rigidity(od.get("material"))))
+    if close["method"].get("close") == "limited":
+        od["grip"] = dict(mode="limited", source="demo", demo_command=d.get("hold_command"), rule=close["by"]["close"])
     elif d.get("hold_command") is not None and (od.get("grip") or {}).get("mode") in (None, "force", "width"):
         # 合爪合到示范时的指令为止。"顶住就停"的规则在真机上对杯子不成立（2026-12-06：停在 1658，比示范的 1818 松，被判成空夹）
         od["grip"] = dict(mode="width", cap=int(d["hold_command"]), judge="lead", source="demo")
@@ -565,11 +566,12 @@ def set_material(oid: str, material: str) -> str:
     if material not in library.MATERIALS:
         raise SystemExit(f"材质只能是 {sorted(library.MATERIALS)}")
     p = _objdir(oid) / "object.yaml"
-    lines = [ln for ln in p.read_text().splitlines() if not ln.startswith("material:")]
+    lines = [ln for ln in p.read_text().splitlines() if not ln.startswith(("material:", "material_source:"))]
     at = next(i for i, ln in enumerate(lines) if ln.startswith("names:"))
     while at + 1 < len(lines) and lines[at + 1].startswith(("- ", "  ")):          # names 写成多行列表时跳过列表项
         at += 1
     lines.insert(at + 1, f"material: {material}        # {library.MATERIALS[material]}")
+    lines.insert(at + 2, "material_source: user        # 谁说的：user 本人填的 / llm 大模型从名字猜的 / measured 量出来的")
     p.write_text("\n".join(lines) + "\n")
     return material
 
