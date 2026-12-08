@@ -18,6 +18,7 @@
     rt capture touch                  量一个点"抓取位到桌面"的差量（会动，逐条确认，方向键往下点）
     rt capture demo --object OBJ      录一条遥操作示范（会动）
     rt capture view --region R        去能拍到这个区域的姿态（会动）；rt capture recover 抬高回停放位（会动）
+    rt capture wristref --object OBJ --pose P   拍手腕参考画面：到示范位置的夹取高度，本人摆瓶子，合爪推正后拍，再标定（会动，本人终端里跑）
 
 后端：RT_BACKEND=mock（默认）| p2fake | p2。p2 是真机，还要本人设 RT_ALLOW_HARDWARE=1，会动的命令还要带 --allow-motion。
 """
@@ -301,8 +302,10 @@ def cmd_capture(a) -> None:
         _confirm = lambda q: (print(f"[--yes] {q}", file=sys.stderr), True)[1]       # noqa: E731
     sc = library.scene(a.scene)
     real = config.backend_name() in config.REAL_BACKENDS
-    if a.action in ("touch", "demo", "recover", "view", "register") and real and not a.allow_motion:
+    if a.action in ("touch", "demo", "recover", "view", "register", "wristref") and real and not a.allow_motion:
         raise SystemExit("真机上会动的采集命令要带 --allow-motion，并且在本人自己的终端里跑（每条动作都会再问一次）")
+    if a.action == "wristref" and real and a.yes:
+        raise SystemExit("wristref 要本人摆瓶子、摆好了再确认：真机上不接受 --yes，在自己的终端里跑")
     ask = _confirm if (not real or a.allow_motion) else None      # 拍照前要不要先挪机械臂：真机上没带 --allow-motion 就不许挪
     if a.action == "status":
         return emit(capture.status(sc))
@@ -337,13 +340,17 @@ def cmd_capture(a) -> None:
         raise SystemExit(f"{a.action} 要给 --object")
     if a.action == "photo":
         return emit(capture.capture_photo(sc, a.object, a.region or "start", pick=a.pick, names=a.name, confirm=ask,
-                                          shots=a.shots, delay=a.delay))
+                                          shots=a.shots or 1, delay=a.delay))
     if a.action == "touch":
         if a.point:
             return emit(capture.touch_auto(sc, a.point, _confirm))
         return emit(capture.touch_point(sc, _confirm))
     if a.action == "demo":
         return emit(capture.record_demo(sc, a.object, _confirm, trial=a.trial, slot=a.slot))
+    if a.action == "wristref":
+        if not a.object or not a.pose:
+            raise SystemExit("wristref 要给 --object 和 --pose")
+        return emit(capture.wrist_reference(sc, a.object, a.pose, _confirm, shots=a.shots or capture.WRISTREF_SHOTS))
     if a.action == "view":
         if not a.region:
             raise SystemExit("view 要给 --region")
@@ -445,7 +452,8 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(fn=cmd_skill)
     sub.add_parser("verify").set_defaults(fn=cmd_verify)
     p = sub.add_parser("capture")
-    p.add_argument("action", choices=["status", "state", "fit", "label", "register", "empty", "photo", "touch", "demo", "view", "recover"])
+    p.add_argument("action", choices=["status", "state", "fit", "label", "register", "empty", "photo", "touch", "demo", "view", "recover", "wristref"])
+    p.add_argument("--pose", help="wristref：物体的哪个摆法（物体库 poses 里的名字，例如 upright）")
     p.add_argument("--point", type=int, help="touch：自动量第几个点（1–5，位置来自场景库；桌面空着）。不给就是用方向键手动量")
     p.add_argument("--material", choices=sorted(library.MATERIALS), help="register / photo / label：物体的材质，写进物体库")
     p.add_argument("--poses", help="label：给登记照片标摆放姿态，例如 1=upright,2=lying（照片编号 = 名字）")
@@ -461,7 +469,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--slot", help="demo：这条示范是在手教一个放置区域（名字，例如 pad_ll）：只记松手处的关节和落点，不进物体库")
     p.add_argument("--trial", action="store_true", help="demo：试录，不写进库")
     p.add_argument("--keep-empty", action="store_true", help="register：已有空桌面照片就不重拍")
-    p.add_argument("--shots", type=int, default=1, help="photo：连着拍几张，每张之间语音提示换位置")
+    p.add_argument("--shots", type=int, help="photo：连着拍几张，每张之间语音提示换位置（默认 1）；wristref：摆几次瓶子（默认 3）")
     p.add_argument("--delay", type=float, default=5.0, help="语音提示之后等几秒再拍")
     p.add_argument("--allow-motion", action="store_true")
     p.set_defaults(fn=cmd_capture)

@@ -108,7 +108,7 @@ def testbox(sandbox, monkeypatch):
     import cv2
     import yaml
 
-    from nexarm_rt import register
+    from nexarm_rt import library, register
 
     pts = [json.loads(line) for line in (ROOT / "agent/calibration/teach_points.jsonl").read_text().splitlines()]
     pts = [p for p in pts if p["time"].startswith(("20261125", "20261126")) and p["point"] != 17]
@@ -117,6 +117,7 @@ def testbox(sandbox, monkeypatch):
     lib = sandbox / "lib"
     for region in ("start", "pad"):
         cv2.imwrite(str(lib / "scenes/desk_v1" / f"empty_{region}.png"), empty)
+        library.record_empty_photo(library.scene("desk_v1"), region, None, by="test")
     fps = [min(register.candidates(imgs[k], empty), key=lambda c: abs(c["center"][0] - pts[k]["box"]["center_ref"][0])) for k in (0, 2, 13)]
     (lib / "objects/testbox").mkdir()
     register.save_appearance(lib / "objects/testbox/appearance.npz", register.build_appearance(fps))
@@ -371,8 +372,9 @@ def test_hover_high_and_demo_offset_reach_project_two_commands(rt, monkeypatch, 
     assert not be._cmd("look", flags=("--hover-high", "--grasp-k", 1.2, "--grasp-res", "300,0,0,0")).get("ok")        # 差量太大：拒绝
 
 
-def test_upright_guess_falls_back_to_lying_when_the_grasp_is_empty(rt, monkeypatch, testbox, sandbox):
-    """长轴沿"竖直方向"：可能是立着，也可能正好朝那边躺着。先按立着来（悬停抬高），夹空了在同一次 pick 里换成躺着的抓法（往下探）。"""
+def test_an_upright_tall_object_is_grasped_once_and_never_probed_downward(rt, monkeypatch, testbox, sandbox):
+    """长轴沿"竖直方向"：可能是立着，也可能正好朝那边躺着。认成立着的高物体就只按立着抓一次（悬停抬高、示范高度），
+    夹空了报 empty_grasp、回 park，不在同一次 pick 里换成往下探（本人 2026-12-08 定：往下探把立着的瓶子顶歪了）。"""
     import cv2
     import yaml
 
@@ -392,12 +394,87 @@ def test_upright_guess_falls_back_to_lying_when_the_grasp_is_empty(rt, monkeypat
     rows, sent = p2_words(RunLog.current().dir)
     loc = next(r["result"] for r in rows if r["words"][0] == "rtlocate")
     assert loc["pose"] == "upright" and loc["pose_rivals"] == ["lying"]
-    # 立着：hover（抬高）→ pick → 夹空张开；躺着：hover → descend → 往下探。假模式没有桌面，探不到，报 no_contact
-    assert sent[-7:] == ["hover", "pick", "grip", "hover", "descend", "rtguard", "park"] and out["result"]["reason"] == "no_contact", (sent, out)
-    hovers = [r["result"]["joints"] for r in rows if r["words"][0] == "hover"]
-    assert hovers[0][1] - hovers[1][1] > 100                                 # 第一次悬停比第二次高（肩关节计数大 = 更高）
+    # 立着：hover（抬高）→ pick（示范高度合爪，假硬件里夹空）→ 张开 → 回 park。没有第二次下降
+    assert sent[-4:] == ["hover", "pick", "grip", "park"] and out["result"]["reason"] == "empty_grasp", (sent, out)
+    assert "descend" not in sent and "rtguard" not in sent
     ad = json.loads((RunLog.current().dir / "p2" / "adapter.json").read_text())
-    assert ad["pose"] == "lying" and ad["grasp_mode"] == "guarded" and ad["fallback"] is None and not ad["hover_high"]
+    assert ad["pose"] == "upright" and ad["grasp_mode"] == "fixed" and ad["hover_high"]
+
+
+def test_an_empty_upright_grasp_closes_again_at_the_hover_without_going_lower(rt, monkeypatch, testbox, sandbox):
+    """本人 2026-12-08 定：立着夹空之后，同一次 pick 里回到正常悬停，就在悬停高度合爪，不再往下（也不往下探），夹住就搬。只来一次。
+    夹住后指令定住（项目二搬运途中不按读数判掉没掉），松手高度跟着悬停高度走。retry 写成往下探的，物体库算写错了，定位就拒绝。"""
+    import cv2
+    import yaml
+
+    from nexarm_rt import register
+
+    od = next(sandbox.rglob("objects/testbox/object.yaml"))
+    app = dict(np.load(od.with_name("appearance.npz")))
+    seen = register.locate(cv2.imread(os.environ["RT_P2_FAKE_FRONT"]), cv2.imread(str(sandbox / "lib/scenes/desk_v1/empty_start.png")), app)
+    app.update(poses=np.array(["upright", "upright", "lying"]), elong=np.array([0.7, 0.7, 0.7]), angles=np.array([seen["angle"], seen["angle"], 0.0]))
+    np.savez(od.with_name("appearance.npz"), **app)
+    y = yaml.safe_load(od.read_text())
+    upright = {"hover": "high", "grasp": {"k_up": 1.0, "res_counts": [20, 0, 0, 0], "wrist_photo": True},
+               "grip": {"mode": "width", "cap": 1840, "judge": "lead"}, "place": {"k_up": 0.9},
+               "retry": {"grasp": {"mode": "hover", "wrist_photo": True}, "grip": {"mode": "limited", "pin": True}, "place": {"at": "hover"}}}
+    y["poses"] = {"upright": upright, "lying": {"grasp": {"mode": "guarded", "start_k": 0.3}}}
+    od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+    # 物体在 2000 顶住夹爪：立着那次合到上限 1840 也碰不到它（夹空）；retry 限力合爪在 2000 顶住（夹住）
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "2000")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(4)]
+    assert [o["result"]["status"] for o in outs] == ["succeeded"] * 4, outs
+    rows, sent = p2_words(RunLog.current().dir)
+    i = sent.index("rtlocate")
+    assert sent[i + 1:] == ["hover", "wrist", "pick", "grip", "hover", "wrist", "rtgrip", "carry"], sent       # retry 里没有 descend
+    assert "rtguard" not in sent and "descend" not in sent
+    grip = next(r["result"] for r in rows if r["words"][0] == "rtgrip")
+    assert grip["holding"] and grip["command"] == 2030
+    hover2 = [r["result"]["joints"] for r in rows if r["words"][0] == "hover"][1]
+    j = next(k for k, r in enumerate(rows) if r["words"][0] == "rtgrip")
+    after = next(r["result"]["joints"] for r in rows[j:] if r["words"][0] == "rtstate")      # 合爪之后、搬运之前读的姿态
+    assert np.abs(np.array(after[:5]) - hover2[:5]).max() <= 3                                 # 就在悬停处合的爪
+    assert next(r["result"] for r in rows if r["words"][0] == "carry")["placed"]
+    hovers = [r["result"]["joints"] for r in rows if r["words"][0] == "hover"]
+    assert hovers[0][1] - hovers[1][1] > 100                                 # 第一次悬停抬高了，retry 回到正常悬停
+    ev = [json.loads(line) for line in (RunLog.current().dir / "events.jsonl").read_text().splitlines()]
+    pick = next(e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick")
+    assert [(t["retry"], t["mode"], t["close"], t["status"]) for t in pick["detail"]["tried"]] == [(False, "fixed", "p2", "empty"), (True, "hover", "limited", "held")]
+    ad = json.loads((RunLog.current().dir / "p2" / "adapter.json").read_text())
+    assert (ad["grasp_mode"], ad["grasp_k"], ad["place_k"], ad["place_at_hover"], ad["hover_high"], ad["grasp_res"], ad["retry"]) == ("hover", None, None, True, False, None, None)
+    assert ad["grip_cap"] == 2030                                            # 夹住后定住的指令
+
+    upright["retry"]["grasp"] = {"mode": "guarded", "start_k": 0.3}
+    od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(2)]
+    assert outs[1]["result"]["reason"] == "unsupported_object", outs[1]
+
+
+def test_upright_tall_pose_is_kept_even_when_split_from_a_bigger_blob(sandbox, monkeypatch):
+    """拆块出来的、姿态分不清的：一般直接换成往下探；但认成立着的瓶子（悬停抬高的姿态）不换。杯子立着不抬高，照旧换成躺着的往下探。"""
+    from nexarm_rt import library
+    from nexarm_rt.backends.p2 import P2Backend
+
+    tmp_path = sandbox
+    for f in ("objects/toner/appearance.npz", "objects/cup/appearance.npz", "scenes/desk_v1/empty_start.png"):
+        (tmp_path / "lib" / f).write_bytes(b"")                       # 只要文件在；定位结果是下面给定的，不真的读图
+    library.record_empty_photo(library.scene("desk_v1"), "start", None, by="test")
+
+    def adapter_after(oid, **got):
+        be = P2Backend(tmp_path / oid, library.scene("desk_v1"), fake=True)
+        be.out.mkdir(parents=True, exist_ok=True)                     # 平时第一条项目二命令会建它；这里命令是假的
+        canned = dict(ok=True, found=True, center_ref=[316.0, 170.5], angle_deg=86.8, reachable=True, pose="upright", pose_rivals=[], split=False)
+        monkeypatch.setattr(be, "_cmd", lambda *w, **k: dict(canned, **got))
+        assert be.observe("start", [oid]).ok
+        return json.loads((tmp_path / oid / "p2" / "adapter.json").read_text())
+
+    for got in (dict(pose_rivals=["lying"]), dict(split=True), dict(pose_rivals=["lying"], split=True)):
+        ad = adapter_after("toner", **got)
+        assert (ad["pose"], ad["grasp_mode"], ad["hover_high"]) == ("upright", "fixed", True), (got, ad)
+    ad = adapter_after("cup", split=True)
+    assert (ad["pose"], ad["grasp_mode"]) == ("lying", "guarded"), ad
 
 
 def test_axis_rule_tells_lying_from_upright_or_unsure():
@@ -500,3 +577,197 @@ def test_a_missing_serial_port_reads_as_unreadable_with_the_reason(tmp_path, mon
     assert st["detail"]["error"].startswith("命令没有返回 JSON：") and "could not open port /dev/serial/by-path/x-port0" in st["detail"]["error"]
     be.arm_state()
     assert len((tmp_path / "p2" / "commands.jsonl").read_text().splitlines()) == 2     # 读不到的不缓存：下一次照样去读
+
+
+# ---- 立着的瓶子：到了夹取高度按手腕相机平移对正（本人 2026-12-08 定），参考画面本人手摆瓶子拍 ----
+def test_shift_at_grasp_height_respects_its_limits_and_the_pinned_wrist(tmp_path):
+    """rtshift：只在抓取位、夹爪张开时挪；一次、累计超过上限就拒绝（不夹紧），硬上限是项目二对正用的 12 / 20。手腕固定成 底座 + wrist_rel。"""
+    pin = ("--wrist-rel", "-94", "--grasp-k", "1.0", "--hover-high")
+    assert launch(tmp_path, "rtaim", "300", "200", "45", flags=pin)[1]["ok"]
+    assert launch(tmp_path, "hover", "--quiet", flags=pin)[1]["ok"]
+    r = launch(tmp_path, "rtshift", "1", "1", flags=pin)[1]
+    assert not r["ok"] and "抓取位" in r["error"]
+    d = launch(tmp_path, "descend", "--quiet", flags=pin)[1]
+    assert d["ok"] and d["joints"][4] - d["joints"][0] == -94                # 手腕跟着底座，不按照片里的朝向转
+    r = launch(tmp_path, "rtshift", "13", "0", flags=(*pin, "--shift-step-max", "50"))[1]
+    assert not r["ok"] and r["refused"] == "step"                            # 物体库给得再大也不超过硬上限 12
+    r = launch(tmp_path, "rtshift", "6", "0", flags=(*pin, "--shift-step-max", "5"))[1]
+    assert not r["ok"] and r["refused"] == "step"
+    lim = (*pin, "--shift-step-max", "5", "--shift-total-max", "12")
+    a = launch(tmp_path, "rtshift", "5", "0", flags=lim)[1]
+    b = launch(tmp_path, "rtshift", "5", "0", flags=lim)[1]
+    assert a["ok"] and b["ok"] and b["offset"] == [10.0, 0.0] and b["joints"][4] - b["joints"][0] == -94
+    assert a["joints"] != d["joints"] and b["joints"] != a["joints"]
+    r = launch(tmp_path, "rtshift", "5", "0", flags=lim)[1]
+    assert not r["ok"] and r["refused"] == "total"
+    st = json.loads((tmp_path / "agent_runs/state.json").read_text())
+    assert st["offset"] == [10.0, 0.0] and st["phase"] == "grasp"            # 拒绝的那次没存
+    assert launch(tmp_path, "grip", "close", "--quiet", flags=pin)[1]["ok"]
+    r = launch(tmp_path, "rtshift", "1", "0", flags=pin)[1]
+    assert not r["ok"] and "张开" in r["error"]
+
+
+def _wrist_scenes(tmp_path):
+    """假的手腕画面：有纹理的桌面，和摆了一个带条纹椭圆（当瓶子）的同一张。"""
+    import cv2
+
+    rng = np.random.default_rng(0)
+    bg = cv2.GaussianBlur(rng.normal(110, 40, (480, 640)).astype(np.float32), (0, 0), 3)
+    bg = cv2.cvtColor(np.clip((bg - bg.mean()) * 3 + 110, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    bottle = bg.copy()
+    m = np.zeros((480, 640), np.uint8)
+    cv2.ellipse(m, (320, 260), (60, 90), 0, 0, 360, 255, -1)
+    stripes = np.repeat((np.sin(np.arange(640) / 6.0)[None, :] * 60 + 190).astype(np.uint8), 480, axis=0)
+    bottle[m > 0] = np.stack([stripes] * 3, -1)[m > 0]
+    paths = tmp_path / "wrist_empty.png", tmp_path / "wrist_bottle.png"
+    cv2.imwrite(str(paths[0]), bg)
+    cv2.imwrite(str(paths[1]), bottle)
+    return paths
+
+
+J_FAKE = "8,1,-1,9"            # 假世界：挪 1 个基准像素，手腕画面里的瓶子动多少像素
+
+
+def _upright_wrist_box(sandbox, testbox):
+    """测试盒当成"立着的瓶子"：悬停抬高、示范高度、合到示范指令，按手腕参考画面对正。示范位置就是这次假支架相机里它在的地方。"""
+    import cv2
+    import yaml
+
+    from nexarm_rt import register
+
+    od = next(sandbox.rglob("objects/testbox/object.yaml"))
+    app = dict(np.load(od.with_name("appearance.npz")))
+    seen = register.locate(cv2.imread(os.environ["RT_P2_FAKE_FRONT"]), cv2.imread(str(sandbox / "lib/scenes/desk_v1/empty_start.png")), app)
+    app.update(poses=np.array(["upright", "upright", "lying"]), elong=np.array([0.7, 0.7, 0.7]), angles=np.array([seen["angle"], seen["angle"], 0.0]))
+    np.savez(od.with_name("appearance.npz"), **app)
+    y = yaml.safe_load(od.read_text())
+    y["poses"] = {"upright": {"hover": "high", "grasp": {"k_up": 1.0}, "grip": {"mode": "width", "cap": 1840, "judge": "lead"},
+                              "align": {"mode": "wrist_ref", "wrist_rel": -94, "tol_ref_px": 2, "step_max_ref_px": 12, "total_max_ref_px": 20,
+                                        "calls_max": 4, "min_score": 0.7, "probe_ref_px": 4}},
+                  "lying": {"grasp": {"mode": "guarded", "start_k": 0.3}}}
+    od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+    c = testbox["box"]["center_ref"]
+    od.with_name("demo.json").write_text(json.dumps({"located_px": {"x": c[0], "y": c[1], "yaw": testbox["box"]["angle_ref"]}}))
+    return od
+
+
+def test_wrist_reference_is_captured_by_hand_placing_then_calibrated(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """rt capture wristref：示范位置的夹取高度拍空的 → 每张"摆瓶子、合爪推正、张开、回到准确抓取位、拍" → 前后左右试挪量出雅可比 → 抬回、停放。"""
+    from nexarm_rt import cli
+
+    _upright_wrist_box(sandbox, testbox)
+    empty, bottle = _wrist_scenes(tmp_path)
+    monkeypatch.setattr(cli, "_confirm", lambda _q: True)
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(empty))
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_AFTER_GRIP", str(bottle))          # 合过一次爪之后画面里有瓶子（本人摆进来的）
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_SHIFT", J_FAKE + ",0,0")
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1800")                     # 合到 1840 时瓶子在 1800 顶住：落后 40，算夹住
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright")
+    assert got["ok"] and got["shots_used"] == [1, 2, 3] and got["lifted"], got
+    assert np.allclose(got["jacobian"]["J"], [[8, 1], [-1, 9]], atol=0.05) and got["center_drift_px"] < 0.5
+    ref = json.loads((sandbox / "lib/objects/testbox/wrist_ref/upright/ref.json").read_text())
+    assert ref["wrist_rel"] == -94 and ref["grasp_k"] == 1.0 and [s["hold"]["lead"] for s in ref["shots"]] == [40, 40, 40]
+    assert all(len(s["sha256"]) == 64 and len(s["mask_sha256"]) == 64 for s in ref["shots"])
+    work = Path(ref["work"])
+    sent = [json.loads(line)["words"] for line in (work / "p2" / "commands.jsonl").read_text().splitlines()]
+    moves = [w[0] if w[0] != "grip" else f"grip {w[1]}" for w in sent if w[0] not in ("rtstate", "rtsay", "rtsnap")]
+    assert moves == ["rtaim", "hover", "descend", *["grip close", "grip open", "rtshift"] * 3, *["rtshift"] * 6, "hover", "park"], moves
+    assert [w[1:] for w in sent if w[0] == "rtshift"][:1] == [["0", "0"]]            # 合爪张开之后先回到准确的抓取位再拍
+    assert all("--wrist-rel" not in w for w in sent)                                  # 开关在 argv 里，不在命令词里
+    # 采集用自己的目录：同一天别的采集命令不带这个物体的开关
+    assert not (capture_session(sandbox) / "p2" / "adapter.json").exists()
+
+
+def capture_session(sandbox):
+    from nexarm_rt import capture
+
+    return capture.session()
+
+
+def test_upright_pick_aligns_by_the_wrist_reference_at_grasp_height_then_closes(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """立着：抬高悬停 → 降到示范高度（一次）→ 手腕相机拍、和参考比、平移，直到对正 → 合爪。全程手腕固定 底座 − 94。
+    没有参考画面：动之前拒绝。画面里认不出瓶子：不挪，抬回悬停再回 park。挪了反而更远：停。"""
+    from nexarm_rt import cli
+
+    od = _upright_wrist_box(sandbox, testbox)
+    empty, bottle = _wrist_scenes(tmp_path)
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1800")
+
+    # 没有参考画面：pick 在动之前拒绝
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(bottle))
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    assert outs[2]["result"]["status"] == "refused" and outs[2]["result"]["reason"] == "wrist_ref_missing", outs[2]
+    rows, sent = p2_words(RunLog.current().dir)
+    assert sent[-1] == "rtlocate"
+
+    monkeypatch.setattr(cli, "_confirm", lambda _q: True)
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(empty))
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_AFTER_GRIP", str(bottle))
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_SHIFT", J_FAKE + ",0,0")
+    assert rt("capture", "wristref", "--object", "testbox", "--pose", "upright")["ok"]
+    monkeypatch.delenv("RT_P2_FAKE_WRIST_AFTER_GRIP")
+
+    # 参考照片被换过（不进 git，看不出来）：和 ref.json 的哈希对不上，动之前拒绝
+    ref1 = sandbox / "lib/objects/testbox/wrist_ref/upright/ref_1.png"
+    keep = ref1.read_bytes()
+    ref1.write_bytes(keep + b"\0")
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(bottle))
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    assert outs[2]["result"]["reason"] == "wrist_ref_missing", outs[2]
+    ref1.write_bytes(keep)
+
+    # 瓶子在画面里偏了 (30, −25) 像素：挪一次就对正，再合爪、搬走
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(bottle))
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_SHIFT", J_FAKE + ",30,-25")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(4)]
+    assert [o["result"]["status"] for o in outs] == ["succeeded"] * 4, outs
+    rows, sent = p2_words(RunLog.current().dir)
+    i = sent.index("rtlocate")
+    assert sent[i + 1:] == ["hover", "descend", "rtsnap", "rtshift", "rtsnap", "grip", "carry"], sent
+    assert "pick" not in sent and "rtguard" not in sent
+    for w in ("hover", "descend", "rtshift"):
+        j = next(r["result"]["joints"] for r in rows if r["words"][0] == w)
+        assert j[4] - j[0] == -94, (w, j)
+    ev = [json.loads(line) for line in (RunLog.current().dir / "events.jsonl").read_text().splitlines()]
+    pick = next(e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick")
+    wa = pick["detail"]["wrist_align"]
+    assert len(wa) == 2 and wa[1]["aligned"] and np.allclose(wa[0]["step_ref"], [-4.04, 2.33], atol=0.05), wa
+    assert pick["detail"]["align"] == "wrist_ref" and pick["detail"]["align_calls"] == 1 and pick["claims"]["object_in_gripper"] is True
+    assert len([p for p in pick["evidence"]["images"] if "wrist_align" in p]) == 2
+
+    # 画面里认不出瓶子（分数低）：不挪，抬回悬停再回 park
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(empty))
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    assert outs[2]["result"]["reason"] == "align_low_confidence", outs[2]
+    rows, sent = p2_words(RunLog.current().dir)
+    i = sent.index("rtlocate")
+    assert sent[i + 1:i + 6] == ["hover", "descend", "rtsnap", "hover", "park"], sent
+
+    # 假世界里挪的方向和标定的相反：挪了一次更远了就停
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(bottle))
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_SHIFT", "-8,-1,1,-9,30,-25")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    assert outs[2].get("result", {}).get("reason") == "align_no_progress", outs
+    rows, sent = p2_words(RunLog.current().dir)
+    i = sent.index("rtlocate")
+    assert sent[i + 1:i + 8] == ["hover", "descend", "rtsnap", "rtshift", "rtsnap", "hover", "park"], sent
+    assert od.exists()
+
+
+def test_a_stale_empty_photo_stops_the_run_before_locating(rt, monkeypatch, testbox, sandbox):
+    """空桌面照片和它的记录对不上（被换过）：不做差、不找物体，定位报 empty_photo_stale，停下等人（配方不许改成自动处理）。"""
+    img = sandbox / "lib/scenes/desk_v1/empty_start.png"
+    img.write_bytes(img.read_bytes() + b"\0")
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(2)]
+    assert outs[1]["result"]["reason"] == "empty_photo_stale" and outs[1]["phase"] == "needs_operator", outs[1]
+    rows, sent = p2_words(RunLog.current().dir)
+    assert "rtlocate" not in sent
+    ev = [json.loads(line) for line in (RunLog.current().dir / "events.jsonl").read_text().splitlines()]
+    loc = next(e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "locate")
+    assert "不是同一张" in loc["detail"]["error"]

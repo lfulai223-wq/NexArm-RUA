@@ -84,16 +84,18 @@ def _region_name(scene: dict, region: str) -> str:
     return str(scene["regions"][region].get("summary") or region).split("（")[0]
 
 
-def ensure_view(be: P2Backend, scene: dict, region: str, confirm) -> dict | None:
+def ensure_view(be: P2Backend, scene: dict, region: str, confirm, seen: dict | None = None) -> dict | None:
     """拍某个区域之前：机械臂要在这个区域的拍照姿态。已经在就不动；不在就问一次再过去。返回 None 表示到位，否则是要报给人的结果。
 
-    confirm 是 None 表示这次调用不许动（真机上没带 --allow-motion）。
+    confirm 是 None 表示这次调用不许动（真机上没带 --allow-motion）。seen：给了就把到位时的关节读数放进 seen["joints"]（不为它多读一次）。
     """
     want = scene["regions"][region]["view_pose"]
     st = be.arm_state()
     if not st.get("ok"):
         return _stop("state", st.get("detail") or {})
     if st["pose"] == want:
+        if seen is not None:
+            seen["joints"] = (st.get("detail") or {}).get("joints")
         return None
     route = "park → start" if want == "start" else "park"
     if confirm is None:
@@ -104,6 +106,8 @@ def ensure_view(be: P2Backend, scene: dict, region: str, confirm) -> dict | None
     if out.status.value != "succeeded":
         return dict(ok=False, stopped_at="view", status=out.status.value, error=out.reason, detail=out.detail,
                     next="机械臂停在当前位置、保持力矩。先看一眼机械臂，再 rt capture state")
+    if seen is not None:
+        seen["joints"] = out.detail.get("joints")          # 项目二 park / start 走完报的读数
     return None
 
 
@@ -118,7 +122,8 @@ def capture_empty(scene: dict, region: str, replace: bool = False, confirm=None,
     if dest.exists() and not replace:
         return dict(ok=False, error=f"已经有 {dest.name}（{datetime.fromtimestamp(dest.stat().st_mtime):%m-%d %H:%M} 拍的）；要重拍加 --replace，旧的会留一份")
     be = backend(scene)
-    bad = ensure_view(be, scene, region, confirm)
+    seen: dict = {}
+    bad = ensure_view(be, scene, region, confirm, seen)          # 到位时的关节读数写进照片的记录（不为它多读一次串口）
     if bad:
         return bad
     where = _region_name(scene, region)
@@ -133,8 +138,10 @@ def capture_empty(scene: dict, region: str, replace: bool = False, confirm=None,
     if dest.exists():
         shutil.move(dest, dest.with_name(f"empty_{region}.{datetime.fromtimestamp(dest.stat().st_mtime):%Y%m%d_%H%M%S}.png"))
     shutil.copy2(path, dest)
+    meta = library.record_empty_photo(scene, region, seen.get("joints"), source_photo=str(path))
     _say(be, f"空的{where}拍好了")
-    return dict(ok=True, region=region, installed=str(dest), photo=str(path), camera_check=r.get("camera_check"), align_source=r.get("align_source"),
+    return dict(ok=True, region=region, installed=str(dest), record=dest.with_suffix(".json").name, view_pose=meta["view_pose"], arm_joints=meta["arm_joints"],
+                photo=str(path), camera_check=r.get("camera_check"), align_source=r.get("align_source"),
                 brightness=r.get("brightness"), check="打开这张图看一眼：这个区域里应该什么都没有，机械臂不挡着它")
 
 
@@ -170,8 +177,9 @@ def capture_photo(scene: dict, oid: str, region: str, pick: int | None = None, n
             return dict(ok=False, error="没有等着选的照片：先不带 --pick 拍一张")
         pend = json.loads(pend_p.read_text())
         return _process_photo(scene, oid, pend["region"], Path(pend["photo"]), pend["affine"], pick, names)
-    if not (config.lib_dir() / "scenes" / scene["id"] / f"empty_{region}.png").exists():
-        return dict(ok=False, error=f"先拍空桌面：rt capture empty --region {region}")
+    bad = library.empty_photo_problem(scene, region)
+    if bad:
+        return dict(ok=False, error=bad)
     be = backend(scene)
     bad = ensure_view(be, scene, region, confirm)
     if bad:
@@ -206,6 +214,9 @@ def _process_photo(scene: dict, oid: str, region: str, path: Path, affine, pick:
     """一张已经拍好的照片：和空桌面做差、（必要时按编号）选出物体那一块、收进库、重建外观、自查。"""
     odir = _objdir(oid)
     pend_p = session() / f"pending_{oid}.json"
+    bad = library.empty_photo_problem(scene, region)
+    if bad:
+        return dict(ok=False, error=bad)
     empty_p = config.lib_dir() / "scenes" / scene["id"] / f"empty_{region}.png"
     img, empty = cv2.imread(str(path)), cv2.imread(str(empty_p))
     roi = _roi(scene, region, affine)
@@ -295,7 +306,7 @@ def register_object(scene: dict, oid: str, names: list[str] | None, confirm, sho
     report = {}
     for region, want in shots.items():
         where = _region_name(scene, region)
-        have_empty = (config.lib_dir() / "scenes" / scene["id"] / f"empty_{region}.png").exists()
+        have_empty = library.empty_photo_problem(scene, region) is None          # 有、而且和记录对得上才算"已经有"
         if not (keep_empty and have_empty):
             r = capture_empty(scene, region, replace=True, confirm=yes, delay=delay)
             if not r.get("ok"):
@@ -564,6 +575,195 @@ def fit_demo(scene: dict, oid: str) -> dict:
                 note="单位是项目二的 UP（它的注释：1 个 UP 约 5 cm）。改了物体库，用到它的配方要重新空跑和批准")
 
 
+# ---- 手腕参考画面（按手腕相机对正用的"对正时应该是什么样"）----
+WRISTREF_SHOTS = 3          # 本人摆瓶子拍几张：每张之间原地转一下瓶子（标签朝向不同），运行时取最像的那张。Claude 定的
+WRISTREF_DRIFT_PX = 6.0     # 标定挪完回到原处，瓶子在画面里离参考位置超过这么多像素：瓶子被碰动了，标定作废。Claude 定的
+WRISTREF_COND_MAX = 4.0     # 标定出的雅可比两个方向差得太多（条件数）就不用：说明有一个方向画面几乎不动。Claude 定的
+WRISTREF_PX_MIN = 1.0       # 挪 1 个基准像素，画面里至少要动这么多像素，否则看不出挪没挪。Claude 定的
+
+
+def wrist_reference(scene: dict, oid: str, pose: str, confirm, shots: int = WRISTREF_SHOTS) -> dict:
+    """拍手腕参考画面（本人 2026-12-08 定："参考画面我手摆瓶子拍"）。机械臂到示范时物体的位置、降到示范的夹取高度、夹爪张开：
+
+    1. 拍一张两指之间空着的；
+    2. 每一张：本人把瓶子立着摆进两指中间、手拿开 → 合爪（读数顶住了才算瓶子在两指之间）→ 张开 → 回到准确的抓取位 → 拍。
+       合爪会把瓶子推到两指正中，所以参考画面里的位置就是"一合就夹得住"的位置。两张之间本人原地转一下瓶子；
+    3. 标定：前后左右各挪 probe_ref_px 个基准像素再回来，量"挪 1 个基准像素，画面里瓶子动多少像素"。回到原处瓶子要还在原处；
+    4. 抬回高处、回停放位，写进 libraries/objects/<物体>/wrist_ref/<姿态>/（旧的留一份）。
+
+    命令和抓的时候一样带物体库的开关（示范高度、抬高悬停、合爪上限、手腕固定朝向）。每段会动的之前问一次；本人摆瓶子靠这个问答等着。
+    """
+    import cv2
+
+    from . import wristref
+    from .backends import p2 as p2mod
+
+    od = library.obj(oid)
+    var = (od.get("poses") or {}).get(pose)
+    if var is None:
+        return dict(ok=False, error=f"物体库 {oid} 没有摆法 {pose}")
+    fields = P2Backend._variant_fields(od, var, pose)
+    cfg = dict(fields.get("align_cfg") or {}, probe_ref_px=((od.get("align") or {}) | (var.get("align") or {})).get("probe_ref_px"))
+    if fields["align"] != "wrist_ref":
+        return dict(ok=False, error=f"物体库 {oid} 的 {pose} 不是按手腕参考画面对正（align.mode 不是 wrist_ref）")
+    missing = [k for k in (*p2mod.WRIST_ALIGN_KEYS, "probe_ref_px") if cfg.get(k) is None]
+    if missing or fields.get("grasp_k") is None:
+        return dict(ok=False, error=f"物体库 {oid} 的 {pose} 少了 {missing or ['grasp.k_up']}，不替它补数")
+    odir = _objdir(oid)
+    loc = json.loads((odir / "demo.json").read_text()).get("located_px") if (odir / "demo.json").exists() else None
+    if not loc:
+        return dict(ok=False, error=f"{oid} 没有示范，或者示范没有记下物体在哪：参考画面在示范的位置拍")
+    probe = float(cfg["probe_ref_px"])
+    if not 0 < 2 * probe <= min(float(cfg["step_max_ref_px"]), _shift_step_hard()):
+        return dict(ok=False, error=f"probe_ref_px {probe:g} 的两倍要在每次挪动的上限以内")
+
+    name = config.backend_name()
+    backend(scene)                                       # 只做后端和硬件开关的检查
+    work = session() / f"wristref_{oid}_{pose}_{datetime.now():%H%M%S}"
+    be = P2Backend(work, scene, fake=name == "p2fake")  # 单独一个目录：开关写在它自己的 adapter.json 里，不影响同一天别的采集命令
+    be.out.mkdir(parents=True, exist_ok=True)
+    (be.out / "adapter.json").write_text(json.dumps({"look_seq": 0, **fields}))
+    imgs = work / "img"
+    imgs.mkdir(parents=True, exist_ok=True)
+    log: dict = dict(object=oid, pose=pose, work=str(work), shots=[], probes=[])
+
+    def snap(tag: str):
+        path = imgs / f"{tag}.png"
+        r = be._cmd("rtsnap", "wrist", path)
+        return r, (cv2.imread(str(path)) if r.get("ok") else None), path
+
+    def say(text: str) -> None:
+        _say(be, text)
+
+    def leave(out: dict) -> dict:
+        """在夹取高度出了问题：夹爪张着的话，问一次再竖直抬回高处、回停放位。"""
+        _log("wristref", **log, result={k: v for k, v in out.items() if k != "detail"})
+        if not confirm("竖直抬回高处，再回停放位（项目二命令 hover → park；夹爪张着）。可以动吗？"):
+            return dict(out, next="机械臂停在夹取高度、保持力矩。rt capture recover --allow-motion")
+        for word in ("hover", "park"):
+            r = be._cmd(word)
+            if not r.get("ok"):
+                return dict(out, lifted=False, lift_error=_stop(word, r))
+        return dict(out, lifted=True)
+
+    st = be.arm_state()
+    if not st.get("ok"):
+        return _stop("state", st.get("detail") or {})
+    if st["pose"] != "park" or st["gripper"] != "open":
+        return dict(ok=False, stopped_at="state", error=f"机械臂要在停放位、夹爪张开（现在 {st['pose']}、夹爪 {st['gripper']}）：先 rt capture recover --allow-motion")
+    x, y, yaw = float(loc["x"]), float(loc["y"]), float(loc.get("yaw", 0.0))
+    if not confirm(f"拍 {oid} {pose} 的手腕参考画面：起点区先清空。机械臂到示范时物体的位置 ({x:.1f}, {y:.1f}) 上方高处，"
+                   f"再下到示范的夹取高度（比药盒那一层高 {fields['grasp_k']} 个 UP），夹爪张开，手腕固定在 底座 {fields['wrist_rel']:+d}。可以动吗？"):
+        return dict(ok=False, stopped_at="confirm", error="没有同意，机械臂没动")
+    r = be._cmd("rtaim", x, y, yaw)
+    if not r.get("ok"):
+        return _stop("rtaim", r)
+    for word in ("hover", "descend"):
+        r = be._cmd(word)
+        if not r.get("ok"):
+            return _stop(word, r)
+    log["joints"] = r.get("joints")
+    r, empty, empty_p = snap("empty")
+    if empty is None:
+        return leave(dict(ok=False, stopped_at="snap_empty", error=r.get("error") or "手腕相机没拍到"))
+
+    good = []
+    for i in range(1, shots + 1):
+        say("请把瓶子立着摆到两指中间，摆成示教时夹的位置，摆好手拿开，回电脑确认" if i == 1 else
+            f"第 {i} 张。请把瓶子原地转大约三分之一圈，再摆回两指中间，手拿开，回电脑确认")
+        if not confirm(f"第 {i}/{shots} 张：瓶子立着摆在两指中间" + ("（原地转了大约三分之一圈）" if i > 1 else "") +
+                       "，手离开夹爪了吗？确认后合爪再张开（夹爪自己把瓶子推正），回到抓取位再拍"):
+            break
+        g = be._cmd("grip", "close")
+        if not g.get("ok") or g.get("gripper") is None or g.get("command") is None:
+            return dict(_stop("grip_close", g), **log)              # 合没合上不知道：不抬，等人看
+        lead = int(g["command"]) - int(g["gripper"])
+        held = lead > p2mod.HOLD_LEAD_MIN
+        snap(f"held_{i}")
+        o = be._cmd("grip", "open")
+        if not o.get("ok"):
+            return dict(_stop("grip_open", o), **log)
+        z = be._cmd("rtshift", 0, 0)            # 合爪、张开时项目二每开一次串口目标就设成当前读数，肩会沉几个计数：回到准确的抓取位再拍
+        if not z.get("ok"):
+            return leave(dict(ok=False, stopped_at="rtshift", error=z.get("error"), detail=z))
+        r, ref, ref_p = snap(f"ref_{i}")
+        t = wristref.make_template(empty, ref) if ref is not None else dict(ok=False, reason="no_photo")
+        row = dict(n=i, held=held, gripper=g["gripper"], command=g["command"], lead=lead, photo=str(ref_p),
+                   template={k: v for k, v in t.items() if k != "mask"})
+        log["shots"].append(row)
+        if held and t.get("ok"):
+            good.append((i, ref, ref_p, t))
+            say("这张可以")
+        else:
+            say("这张不行，" + ("合爪没顶住，瓶子不在两指之间" if not held else "画面里看不出摆了瓶子"))
+    if not good:
+        return leave(dict(ok=False, stopped_at="shots", error="没有一张能用：合爪要顶住（指令比读数多 20 以上），画面里要看得出瓶子", shots=log["shots"]))
+
+    # 标定：用最后一张（瓶子现在就在那个位置）。前后左右各挪 probe 再回来
+    n_last, ref_img, _, t_last = good[-1]
+    say("标定，机械臂会前后左右小幅挪动，瓶子别碰")
+    if not confirm(f"标定：在夹取高度沿 x、y 各挪 ±{probe:g} 个基准像素（约 {probe * 1.5:.0f} mm）再回来，一共 6 下，瓶子别碰。可以动吗？"):
+        return leave(dict(ok=False, stopped_at="probe_confirm", error="没有标定，参考没有存"))
+    rows = [([0.0, 0.0], [0.0, 0.0])]
+    flags = ("--shift-step-max", 2 * probe, "--shift-total-max", probe)
+    for k, (dx, dy) in enumerate(((probe, 0), (-2 * probe, 0), (probe, 0), (0, probe), (0, -2 * probe), (0, probe)), 1):
+        s_ = be._cmd("rtshift", dx, dy, flags=flags)
+        if not s_.get("ok"):
+            return leave(dict(ok=False, stopped_at="probe", error=s_.get("error"), detail=s_))
+        r, img, pth = snap(f"probe_{k}")
+        m = wristref.match(img, ref_img, t_last["bbox"], t_last["mask"]) if img is not None else dict(ok=False)
+        log["probes"].append(dict(k=k, offset=s_.get("offset"), e=m.get("e"), score=m.get("score"), photo=str(pth)))
+        if not m.get("ok"):
+            return leave(dict(ok=False, stopped_at="probe", error="标定时手腕照片没拍到", probes=log["probes"]))
+        rows.append((s_["offset"], m["e"]))
+    fit = wristref.fit_jacobian(rows)
+    centers = [p_ for p_ in log["probes"] if max(abs(v) for v in p_["offset"]) < 1e-6]
+    drift = max(float(np.hypot(*p_["e"])) for p_ in centers)
+    scores = [p_["score"] for p_ in log["probes"]]
+    why = None
+    if drift > WRISTREF_DRIFT_PX:
+        why = f"挪回原处时瓶子在画面里离参考位置 {drift:.1f} px（上限 {WRISTREF_DRIFT_PX:g}）：瓶子被碰动了"
+    elif min(scores) < float(cfg["min_score"]):
+        why = f"标定时有一张匹配分数 {min(scores):.2f}，低于 {cfg['min_score']}"
+    elif fit["cond"] > WRISTREF_COND_MAX or min(fit["px_per_ref"]) < WRISTREF_PX_MIN:
+        why = f"标定结果不可用：条件数 {fit['cond']}、每基准像素 {fit['px_per_ref']} 画面像素"
+    out = leave(dict(ok=why is None, error=why, shots=log["shots"], jacobian=fit, center_drift_px=round(drift, 2), probe_scores=scores))
+    if why is not None:
+        say("标定不对，参考没有存，请回电脑看原因")
+        return out
+
+    dest = wristref.ref_dir(config.lib_dir(), oid, pose)
+    if dest.exists():
+        shutil.move(dest, dest.with_name(f"{pose}.{datetime.fromtimestamp((dest / 'ref.json').stat().st_mtime if (dest / 'ref.json').exists() else time.time()):%Y%m%d_%H%M%S}"))
+    dest.mkdir(parents=True)
+    shutil.copy2(empty_p, dest / "empty.png")
+    shots_meta = []
+    for n, _, pth, t in good:
+        shutil.copy2(pth, dest / f"ref_{n}.png")
+        cv2.imwrite(str(dest / f"mask_{n}.png"), t["mask"])
+        row = next(r_ for r_ in log["shots"] if r_["n"] == n)
+        shots_meta.append(dict(n=n, image=f"ref_{n}.png", mask=f"mask_{n}.png", bbox=t["bbox"], area_frac=t["area_frac"], center=t["center"],
+                               hold=dict(gripper=row["gripper"], command=row["command"], lead=row["lead"]),
+                               # 照片不进 git：记下哈希，换了能查出来（和空桌面照片的记录一个道理）
+                               sha256=library._sha256(dest / f"ref_{n}.png"), mask_sha256=library._sha256(dest / f"mask_{n}.png")))
+    meta = dict(object=oid, pose=pose, scene=scene["id"], captured=datetime.now().isoformat(timespec="seconds"), by="rt capture wristref",
+                target_ref=[x, y], wrist_rel=fields["wrist_rel"], grasp_k=fields["grasp_k"], grip_cap=fields.get("grip_cap"),
+                joints=log.get("joints"), image_size=[int(empty.shape[1]), int(empty.shape[0])], shots=shots_meta,
+                rejected=[r_ for r_ in log["shots"] if r_["n"] not in {g_[0] for g_ in good}],
+                jacobian=dict(fit, probe_ref_px=probe, from_shot=n_last, probes=log["probes"], center_drift_px=round(drift, 2)),
+                work=str(work), note="本人手摆瓶子、合爪再张开后拍的；e = 画面里瓶子相对参考的位置（像素），J：挪 1 个基准像素 e 变多少")
+    (dest / "ref.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    say("参考画面存好了，请把瓶子拿走")
+    return dict(out, saved=str(dest), shots_used=[g_[0] for g_ in good],
+                check="打开 ref_*.png 和 probe_*.png 看一眼：瓶子在两指之间、画面里能看清；J 的两列大小应该差不多")
+
+
+def _shift_step_hard() -> float:
+    from .backends import p2_launch
+
+    return float(p2_launch.SHIFT_STEP_HARD)
+
+
 # ---- 现在库里有什么 ----
 def set_material(oid: str, material: str) -> str:
     """把材质写进物体库（在 names 那一行后面插一行，不重排文件，手写的注释留着）。只改库文件。"""
@@ -615,5 +815,6 @@ def status(scene: dict) -> dict:
                             detect=(yaml.safe_load(od.read_text()).get("detect") or {}).get("method"))
     return dict(scene=scene["id"], backend=config.backend_name(),
                 empty={r: (sdir / f"empty_{r}.png").exists() for r in scene["regions"]},
+                empty_check={r: library.empty_photo_problem(scene, r) or "ok" for r in scene["regions"]},
                 table_touch=touch_summary([json.loads(x) for x in touch.read_text().splitlines()] if touch.exists() else []),
                 objects=objs, session=str(session()), t=time.strftime("%Y-%m-%d %H:%M"))
