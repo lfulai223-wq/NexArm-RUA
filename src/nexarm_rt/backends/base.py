@@ -43,13 +43,15 @@ class Backend(ABC):
     def view(self, region: str) -> Outcome: ...
 
     @abstractmethod
-    def observe(self, region: str, objects: list[str]) -> Observation: ...
+    def observe(self, region: str, objects: list[str], whole_only: bool = False) -> Observation:
+        """whole_only：只认整块轮廓，不把连在一起的大块拆开找（放完复查"还在不在原处"用，见 verify.check_left_source）。"""
 
     @abstractmethod
     def pick(self, obs_row: dict) -> Outcome: ...
 
     @abstractmethod
-    def place(self, slot: str, picked_from: str | None) -> Outcome: ...
+    def place(self, slot: str, picked_from: str | None, rest_at: str | None = None) -> Outcome:
+        """rest_at：放完停在不挡这个区域的拍照姿态（场景库 regions.<区域>.view_pose）；None = 槽位的 leaves_arm_at。"""
 
     @abstractmethod
     def park(self) -> Outcome: ...

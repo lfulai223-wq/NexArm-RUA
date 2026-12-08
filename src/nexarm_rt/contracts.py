@@ -75,8 +75,8 @@ def load_specs(path: Path = CONTRACTS) -> dict[str, dict]:
 def validate_inputs(spec: dict, args: dict) -> list[str]:
     """只查形状：缺没缺、多没多、是不是句柄或名字。名字在库里存不存在由 gate 查。"""
     errs = []
-    for k in spec["inputs"]:
-        if k not in args:
+    for k, v in spec["inputs"].items():
+        if k not in args and v.get("required", True):
             errs.append(f"缺少输入 {k}")
     for k, v in args.items():
         if k not in spec["inputs"]:

@@ -1,0 +1,5 @@
+# 模拟剧本：杯子贴着药盒，做差后连成一块，药盒还在起点区时找不到杯子（真机 2026-12-07 01:46 / 03:32 的样子：躺着的瓶子贴着杯子）。
+# 和 RT_MOCK_SHARED=1 一起用：队列里几次运行共用这张桌子，药盒搬走以后杯子才找得到。
+objects:
+  medbox_a: {region: start, x: 300.0, y: 210.0, yaw: -35.0}
+  cup: {region: start, x: 330.0, y: 230.0, yaw: 0.0, hidden_while: medbox_a}

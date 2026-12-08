@@ -11,6 +11,7 @@ dependencies = ["numpy", "opencv-python-headless", "pyyaml"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
+llm = ["anthropic"]        # 任务层的 claude 规划器（rt ask --planner claude、scripts/eval_task_layer.py）；不装也能跑其余全部
 
 [project.scripts]
 rt = "nexarm_rt.cli:main"

@@ -115,12 +115,25 @@ def install_write_guard(root: Path) -> None:
     cv2.imwrite = guarded_imwrite
 
 
+FAKE_RELEASED = "fake_released"        # 假模式：carry 放下过的标记（在 --out 里）
+# 假桌面写成 FLOOR@BASE 时，只在底座读数离 BASE 不超过这么多计数（约 13°）的地方顶住肩关节。
+# 肩关节读数不是高度：伸到放置垫那边肩关节本来就低（停靠姿态换到放置垫上方后，肩 1516，比起点区物体的抓取位还低），
+# 全局的下限会把那边的停靠姿态也顶住，报"没走到终点"。150 是 Claude 定的，只用于假模式。
+FAKE_FLOOR_BASE_TOL = 150
+
+
 def install_fakes(robot, out: Path, front: str | None, wrist: str | None, grip_stop: int | None = None,
-                  shoulder_floor: int | None = None) -> None:
-    """假串口（读数 = 最后写下的指令，跨命令存在 --out 里）和假相机（读指定的图片文件）。真设备一碰就抛异常。"""
+                  shoulder_floor: str | int | None = None, front_after: str | None = None) -> None:
+    """假串口（读数 = 最后写下的指令，跨命令存在 --out 里）和假相机（读指定的图片文件）。真设备一碰就抛异常。
+    front_after：这次运行里 carry 放下过之后，支架相机换成这张（物体已经搬走的起点区）；不给就一直是 front（假世界里物体不会动）。
+    shoulder_floor：FLOOR（到处都顶住）或 FLOOR@BASE（只在底座 BASE 附近顶住，见 FAKE_FLOOR_BASE_TOL）。"""
     import cv2
 
     pose_file = out / "fake_pose.json"
+    floor = floor_base = None
+    if shoulder_floor not in (None, ""):
+        f, _, b = str(shoulder_floor).partition("@")
+        floor, floor_base = int(f), (int(b) if b else None)
 
     class FakePort:
         def __init__(self, *_a) -> None: ...
@@ -141,12 +154,14 @@ def install_fakes(robot, out: Path, front: str | None, wrist: str | None, grip_s
                 pose = [*[int(v) for v in robot.PARK[:5]], int(robot.GRIP_OPEN)]
             if grip_stop is not None:          # 两指之间有个硬东西：夹爪读数合不过这个数
                 pose = [*pose[:5], min(pose[5], grip_stop)]
-            if shoulder_floor is not None:     # 桌面：肩关节读数降不到这个数以下（指令照收，读数被顶住）
-                pose = [pose[0], max(pose[1], shoulder_floor), *pose[2:]]
+            if floor is not None and (floor_base is None or abs(pose[0] - floor_base) <= FAKE_FLOOR_BASE_TOL):
+                pose = [pose[0], max(pose[1], floor), *pose[2:]]       # 桌面：肩关节读数降不到这个数以下（指令照收，读数被顶住）
             return types.SimpleNamespace(positions=pose)
 
     def fake_snap(cam_name: str, size=None):
         path = front if cam_name == "front" else wrist
+        if cam_name == "front" and front_after and (out / FAKE_RELEASED).exists():
+            path = front_after
         img = cv2.imread(path) if path else None
         if img is not None and size and (img.shape[1], img.shape[0]) != tuple(size):
             img = cv2.resize(img, tuple(size))
@@ -189,7 +204,7 @@ def rtstate(robot) -> None:
                           at_start=bool(at_start), gripper_open=bool(p[5] < robot.GRIP_OPEN + 40)), ensure_ascii=False))
 
 
-def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: str = "", rivals_json: str = "[]") -> None:
+def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: str = "", rivals_json: str = "[]", split: str = "1") -> None:
     """支架相机找一个登记过的新物体（不是药盒）：和空桌面做差，按登记的外观挑出它，设成项目二 hover / pick 的目标。
 
     相机对齐、相机有没有被碰、可达范围都用项目二自己的函数，和它的 look 一致；只有"哪一块是物体"换成 nexarm_rt.register。
@@ -214,7 +229,8 @@ def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: 
     roi = np.array([vision.apply(inv, np.array(p, float)) for p in json.loads(roi_json)])
     # region：只用这个区域的登记照片定尺寸范围；rivals：库里别的物体的外观，更像它们的块不算这个物体的（2026-12-07 认错物体之后加的）
     rivals = [dict(np.load(p)) for p in json.loads(rivals_json)]
-    got = register.locate(small, cv2.imread(empty), app, roi, rivals=rivals, region=region or None)
+    # split="0"：只认整块（放完复查用，见 register.locate）
+    got = register.locate(small, cv2.imread(empty), app, roi, rivals=rivals, region=region or None, split=split != "0")
     raw = robot.save_img(small, "locate_raw")          # 没画线的原图：以后离线查认错的问题要用
     over = small.copy()
     cv2.polylines(over, [roi.astype(np.int32)], True, (255, 0, 255), 1)
@@ -809,10 +825,11 @@ def main() -> None:
     ap.add_argument("--fake", action="store_true")
     ap.add_argument("--fake-front")
     ap.add_argument("--fake-wrist")
+    ap.add_argument("--fake-front-after", help="假模式：carry 放下过之后支架相机读这张图")
     ap.add_argument("--shoulder-flipped", choices=["true", "false", "null"], default="null")
     ap.add_argument("--grip-cap", help="none = 合到顶住为止再多压一点（固定力道）；整数 = 合到这个指令就停（软的物体）；不给 = 用项目二现在的设置")
     ap.add_argument("--fake-grip-stop", type=int)
-    ap.add_argument("--fake-shoulder-floor", type=int)
+    ap.add_argument("--fake-shoulder-floor", help="假桌面：FLOOR 或 FLOOR@BASE（只在底座 BASE 附近顶住肩关节）")
     ap.add_argument("--grip-lead", type=int, help="只用于 teleop：从臂夹爪指令最多比读数多这么多计数（硬物体录示范时限力）")
     ap.add_argument("--grasp-k", type=float, help="抓取位比项目二手教的那一层高几个 UP（来自这个物体的示范）")
     ap.add_argument("--place-k", type=float, help="放到垫子上时，松手高度比药盒夹取位高几个 UP（来自示范）")
@@ -825,6 +842,8 @@ def main() -> None:
     ap.add_argument("--guard-stay", action="store_true", help="rtguard：碰到后停在刚碰到的地方（接着合爪），不回抓取位")
     ap.add_argument("--guard-speed", type=float, default=0.0, help="rtguard：连续往下的速度（计数/秒，按动得最多的关节）；0 = 一步一停")
     ap.add_argument("--guard-lift", type=float, default=0.04, help="rtguard --guard-stay：碰到后再抬起多少个 UP 才停（免得指尖贴着桌面合爪）")
+    ap.add_argument("--park", help="覆盖项目二的停靠姿态 PARK：底座,肩,肘,腕俯仰,腕旋转（计数；machine.yaml 的 p2.park.joints，本人给的数）")
+    ap.add_argument("--base-min", type=int, help="把底座软限位的下限放宽到这个数（machine.yaml 的 p2.park.base_min，本人定的）；只许放宽，不许收紧")
     ap.add_argument("words", nargs=argparse.REMAINDER)
     a = ap.parse_args()
     words = a.words[1:] if a.words[:1] == ["--"] else a.words
@@ -873,6 +892,24 @@ def main() -> None:
     import robot
     import vision
 
+    # 停靠姿态覆盖：原地改项目二模块里的 PARK 和 LIMITS（只在这个进程里；项目二的文件不动）。
+    # 所有经过 park 的路线（carry 松手后、start、park、recover）和"是不是在 park"的判断都跟着变。超出限位是拒绝，不是悄悄夹到限位。
+    if a.base_min is not None:
+        if a.base_min > int(robot.LIMITS[0, 0]):
+            refuse(f"--base-min {a.base_min} 比项目二现在的底座下限 {int(robot.LIMITS[0, 0])} 还高：这里只放宽，不收紧")
+        robot.LIMITS[0, 0] = a.base_min
+    if a.park:
+        try:
+            park = [int(v) for v in a.park.split(",")]
+        except ValueError:
+            park = []
+        if len(park) != 5:
+            refuse("--park 要 5 个整数（底座、肩、肘、腕俯仰、腕旋转）")
+        bad = [i + 1 for i, v in enumerate(park) if not robot.LIMITS[i, 0] <= v <= robot.LIMITS[i, 1]]
+        if bad:
+            refuse(f"--park {park} 的关节 {bad} 超出软限位 {robot.LIMITS[:5].tolist()}；要用这个姿态得本人先定放宽的限位（--base-min）")
+        robot.PARK[:5] = park
+
     if camera_only and not a.fake:
         def no_serial(*_a, **_k):
             raise RuntimeError("rt：只拍照的命令不允许打开串口")
@@ -901,7 +938,7 @@ def main() -> None:
     if a.grip_cap is not None:
         robot.GRIP_CAP = None if a.grip_cap == "none" else int(a.grip_cap)
     if a.fake:
-        install_fakes(robot, out, a.fake_front, a.fake_wrist, a.fake_grip_stop, a.fake_shoulder_floor)
+        install_fakes(robot, out, a.fake_front, a.fake_wrist, a.fake_grip_stop, a.fake_shoulder_floor, a.fake_front_after)
     if a.grip_lead is not None:
         install_grip_lead(robot, a.grip_lead)
     install_height_offsets(robot, a.grasp_k, a.place_k, res, a.hover_high)
@@ -929,8 +966,10 @@ def main() -> None:
     if words[0] == "rtleadprobe":
         return lead_probe(robot, out / "fake_pose.json")
     if words[0] == "rtlocate":
-        return rtlocate(robot, vision, *words[1:6])
+        return rtlocate(robot, vision, *words[1:7])
     robot.main()
+    if a.fake and words[0] == "carry" and robot.load_state().get("phase") in ("park", "start", "lookpose"):
+        (out / FAKE_RELEASED).write_text("1")
 
 
 if __name__ == "__main__":

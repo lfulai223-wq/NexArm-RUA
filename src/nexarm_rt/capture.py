@@ -323,8 +323,12 @@ def register_object(scene: dict, oid: str, names: list[str] | None, confirm, sho
 
 # ---- 抓取位到桌面的差量 ----
 def _stop(step: str, r: dict, **kw) -> dict:
-    return dict(ok=False, stopped_at=step, error=r.get("error") or r.get("reason") or "这一步没成", detail=r,
-                next="机械臂停在这一步的位置、保持力矩。先看一眼机械臂，再 rt capture state；没问题再 rt capture recover --allow-motion", **kw)
+    err = r.get("error") or r.get("reason") or "这一步没成"
+    if "could not open port" in str(err):      # 串口都没打开：机械臂没连上、没动，不是"停在这一步、保持力矩"（真机 12-07 23:5x）
+        nxt = "串口没打开，机械臂没连上、也没动。检查从臂的电源和 USB 线（串口按 USB 物理口区分，要插回原来那个口），再 rt capture state"
+    else:
+        nxt = "机械臂停在这一步的位置、保持力矩。先看一眼机械臂，再 rt capture state；没问题再 rt capture recover --allow-motion"
+    return dict(ok=False, stopped_at=step, error=err, detail=r, next=nxt, **kw)
 
 
 def touch_point(scene: dict, confirm, keys: str | None = None, flags: tuple = ()) -> dict:

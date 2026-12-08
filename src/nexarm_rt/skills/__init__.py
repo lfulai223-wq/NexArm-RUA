@@ -45,7 +45,7 @@ def _pick(ctx: Ctx, args: dict) -> Outcome:
 
 
 def _place(ctx: Ctx, args: dict) -> Outcome:
-    return ctx.backend.place(args["slot"], ctx.log.state().get("picked_from"))
+    return ctx.backend.place(args["slot"], ctx.log.state().get("picked_from"), rest_at=args.get("rest_at"))
 
 
 def _park(ctx: Ctx, args: dict) -> Outcome:

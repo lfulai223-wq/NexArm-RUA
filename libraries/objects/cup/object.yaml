@@ -2,6 +2,7 @@ schema_version: 1
 id: cup
 names:
 - 杯子
+- 金属杯        # 本人平时这么叫（2026-12-07 加）
 - cup
 material: metal        # 金属
 material_source: user        # 谁说的：user 本人填的 / llm 大模型从名字猜的 / measured 量出来的

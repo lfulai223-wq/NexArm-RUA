@@ -19,8 +19,10 @@ DECISIONS = ("descent", "close", "hover", "orient")
 EXECUTED = ("descent", "close", "hover")     # 现在真正决定执行的三项；orient 只记录（手腕一律按轮廓长轴转）
 ELONG_MIN = 1.5            # 轮廓长宽比到这个数算细长；和 register.AXIS_MIN_ELONG（log 1.5）是同一个门槛，测试里核对
 NORMAL_K_MAX = 0.8         # 示范抓取高度超过它就得抬高悬停；和启动器 p2_launch.K_RANGE 的上限是同一个数，测试里核对
-RECORD_SCHEMA = 1
-FINAL = ("succeeded", "aborted", "failed")
+# 2（2026-12-07）：加 source_check（不验证的运行放完复查起点区）和结果 not_moved（"放下"了，但复查时它还在起点区：其实没夹住）。
+# 1 的记录没有这一项：那时没复查，夹空却判成夹住的也记成了 not_verified（12-07 03:27、03:33、20:42 的毛绒挂件就是）
+RECORD_SCHEMA = 2
+FINAL = ("succeeded", "aborted", "failed", "done_unverified")
 
 
 # ---- 规则 ----
@@ -122,6 +124,9 @@ def _epoch(iso: str) -> float:
     return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
 
 
+SENT_AS = {"table": "fixed"}     # 按桌面高度算出来的也是一个固定高度：发给项目二的命令和 fixed 一样，用的是哪个高度记在 pick.depth
+
+
 def observed_method(od: dict, cmds: list[dict]) -> dict:
     """从这次 pick 期间实际发给项目二的命令读出用的是哪种抓法（不看技能自己怎么说）。"""
     words = [c["words"][0] for c in cmds]
@@ -166,7 +171,7 @@ def collect(run_dir: Path) -> list[dict]:
             st = det.get("strategy")
             if st:
                 f, src, used, method, source, assumed = st["facts"], st["sources"], st["rules"], st["method"], "run", []
-                agrees = bool(st.get("agrees")) and all(method.get(k) == seen[k] for k in seen)
+                agrees = bool(st.get("agrees")) and all(SENT_AS.get(method.get(k), method.get(k)) == seen[k] for k in seen)
             else:
                 f, src = facts(od, det.get("pose"), loc)
                 assumed = []
@@ -174,18 +179,20 @@ def collect(run_dir: Path) -> list[dict]:
                     f["has_demo"], assumed = seen["descent"] == "fixed", ["has_demo"]
                 res = resolve(f)
                 used, method, source = res["rules"], res["method"], "backfill"
-                agrees = all(method.get(k) == seen[k] for k in seen)
+                agrees = all(SENT_AS.get(method.get(k), method.get(k)) == seen[k] for k in seen)
             cur = dict(schema=RECORD_SCHEMA, run=run_dir.name, call=p["call_id"], t=p["t_start"], backend=meta["backend"], code=meta.get("code"),
                        libraries_hash=meta.get("libraries_hash"), recipe=recipe, object=oid, material=od.get("material"), facts=f, sources=src,
                        assumed=assumed, located={k: loc.get(k) for k in ("center_ref", "angle_deg", "length", "width", "hist_score") if k in loc},
                        rules=used if agrees else [], rules_source=source, method=method if agrees else None, observed=seen,
                        note=None if agrees else "实际发出的抓法和规则给的不一样（旧版本的抓法，或物体库里手写的覆盖了规则）：不算任何规则的证据",
                        pick=dict(status=p["status"], reason=p["reason"], gripper=det.get("gripper"), command=det.get("command"),
-                                 guard=det.get("guard"), tried=det.get("tried")),
-                       place=None, verify=None)
+                                 guard=det.get("guard"), depth=det.get("depth"), tried=det.get("tried")),
+                       place=None, source_check=None, verify=None)
             out.append(cur)
         elif cur and e["kind"] == "skill_result" and p["skill"] == "place":
             cur["place"] = dict(status=p["status"], reason=p["reason"])
+        elif cur and e["kind"] == "source_check":
+            cur["source_check"] = dict(verdict=p["verdict"], reason=p["reason"], moved_px=p.get("moved_px"))
         elif cur and e["kind"] == "verify":
             m = p.get("measured") or {}
             cur["verify"] = dict(verdict=p["verdict"], reason=p["reason"], along_mm=m.get("along_mm"), across_mm=m.get("across_mm"))
@@ -193,6 +200,7 @@ def collect(run_dir: Path) -> list[dict]:
     for r in out:
         r["outcome"] = ("pick_" + r["pick"]["status"] if r["pick"]["status"] != "succeeded" else
                         "not_placed" if not r["place"] or r["place"]["status"] != "succeeded" else
+                        "not_moved" if (r.get("source_check") or {}).get("verdict") == "still_there" else
                         "not_verified" if not r["verify"] else "verified" if r["verify"]["verdict"] == "pass" else "verify_failed")
     return out
 
@@ -233,5 +241,6 @@ def stats() -> list[dict]:
                         n=len(mine), picked=sum(x["pick"]["status"] == "succeeded" for x in mine),
                         placed=sum(bool(x["place"]) and x["place"]["status"] == "succeeded" for x in mine),
                         verified=sum(x["outcome"] == "verified" for x in mine),
+                        not_moved=sum(x["outcome"] == "not_moved" for x in mine),
                         objects=sorted({x["object"] for x in mine}), backfilled=sum(x["rules_source"] == "backfill" for x in mine)))
     return out

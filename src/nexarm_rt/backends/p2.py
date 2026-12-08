@@ -15,7 +15,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from .. import config, library, strategy
+from .. import config, library, strategy, tablemap
 from ..contracts import Outcome
 from .base import Backend, Detection, Observation
 
@@ -25,7 +25,18 @@ ALIGN_MAX = 4        # 项目二的规程：每个药盒最多对正 4 次
 # 2026-12-06 真机量桌面 5 个点：空走时落后 0–5 计数，碰到桌面后每步涨约 3 计数，12 这个门槛 4 个点都在 4–6 步内触发。
 # 抓取时连续慢速往下（40 计数/秒，约 2 cm/s），不一步一停：一步一停 24 步用了 21 秒（真机 21:11）。
 GUARD_FLAGS = ("--guard-stay", "--guard-lift", 0.12, "--guard-speed", 40, "--touch-max", 0.95, "--touch-push-stop", 8)
+GRASP_K_MIN = -0.3          # 抓取高度差量的下限（UP）：和启动器的 K_RANGE[0] 是同一个数，测试里核对
 HOLD_LEAD_MAX = 80          # 落后超过这个数算"早早就顶死了"；项目二 agent/robot.py 的 GRIP_CONTACT
+# 已经在 park 时不再发 park 的门槛：五个关节离 park 最多差多少计数（项目二 classify_pose 的距离）。项目二自己算"在 park"的范围是 100（PARK_TOL）。
+# 真机 12-07 20:41 队列：park 命令走完离 park 21–35，几秒后漂到 40–46（肩、肘慢慢往下），原地再发一次 park 只拉回 5–10 计数。
+# 60 = 这些实测都在里面，又明显小于 100；离得更远说明被碰过或掉了，照旧发 park。Claude 按这几次实测定的数，本人可以改
+PARK_SKIP_TOL = 60
+# 读一次姿态之后，没发过会动的命令、又不超过 STATE_REUSE_S 秒，就用这次的读数，不再开串口读（真机 12-07 22:16）：
+# 项目二每开一次机械臂都把目标设成当前读数再上力矩，肩、肘每读一次往下沉 4–5 计数；一件开头原来连读 3 次（安全门、view、安全门），连着两件没找到时读了 8 次，
+# 肩沉到 −36、肘沉到 −61。READ_ONLY 里的命令不动机械臂，发了也不作废；别的命令一发就作废（不管成没成）。10 秒是 Claude 定的：
+# 一件里从读姿态到 pick 的门检查约 2.5–4 秒（中间是 rtlocate 1.75 秒或 look 3.4 秒），10 秒够用，再久就重读
+READ_ONLY = ("rtstate", "rtlocate", "look", "rtsnap", "rtsay")
+STATE_REUSE_S = 10.0
 HOLD_LEAD_MIN = 20          # 指令 − 读数超过这个数算顶住了。真机 2026-12-06：夹住时 30、40（示范），夹空时 14、10；项目二自己的门槛是 10（HOLD_MARGIN），分不开
 
 
@@ -38,7 +49,9 @@ class P2Backend(Backend):
         self.python = Path(m["python"]).expanduser()
         self.timeout = float(m.get("command_timeout_s", 120))
         self.flipped = {True: "true", False: "false", None: "null"}[m.get("follower_shoulder_flipped")]
+        self.park = m.get("park")                      # 停靠姿态覆盖（machine.yaml，本人给的数）；None = 用项目二的
         self.out = Path(run_dir) / "p2"
+        self._state: tuple[float, dict] | None = None      # (读的时刻, arm_state 的结果)
         if not self.root.exists() or not self.python.exists():
             raise SystemExit(f"找不到项目二或它的解释器（machine.yaml 的 p2 一节）：{self.root}、{self.python}")
 
@@ -49,9 +62,14 @@ class P2Backend(Backend):
         self.out.mkdir(parents=True, exist_ok=True)
         argv = [str(self.python), str(LAUNCHER), "--p2-root", str(self.root), "--out", str(self.out),
                 "--shoulder-flipped", self.flipped, *[str(f) for f in flags]]
+        if self.park:
+            argv += ["--park", ",".join(str(int(v)) for v in self.park["joints"])]
+            if self.park.get("base_min") is not None:
+                argv += ["--base-min", str(int(self.park["base_min"]))]
         if self.fake:
             argv.append("--fake")
             for flag, var in (("--fake-front", "RT_P2_FAKE_FRONT"), ("--fake-wrist", "RT_P2_FAKE_WRIST"),
+                              ("--fake-front-after", "RT_P2_FAKE_FRONT_AFTER"),
                               ("--fake-grip-stop", "RT_P2_FAKE_GRIP_STOP"),
                               ("--fake-shoulder-floor", "RT_P2_FAKE_SHOULDER_FLOOR")):
                 if os.environ.get(var):
@@ -67,6 +85,8 @@ class P2Backend(Backend):
             if self._adapter().get(key) is not None and flag not in argv:
                 argv += [flag, str(self._adapter()[key])]
         w = [str(x) for x in words]
+        if w[0] not in READ_ONLY:
+            self._state = None               # 可能动了：之前读的姿态作废（发之前就作废，命令半路出错也不会用旧读数）
         if self.fake and not w[0].startswith("rt"):
             w.append("--quiet")              # 真机上保留项目二的语音播报（动之前出声），假模式不出声
         argv += ["--", *w]
@@ -80,7 +100,9 @@ class P2Backend(Backend):
             code, so, se = done.returncode, done.stdout, done.stderr or ""
             res = self._last_json(so) or self._last_json(se)
             if res is None:
-                res = {"ok": False, "_no_result": True, "error": "命令没有返回 JSON"}
+                # 错误输出的最后一行带上：串口不在时它是 "could not open port /dev/serial/by-path/…"，一眼能看出是线的问题
+                tail = next((ln.strip() for ln in reversed(se.splitlines()) if ln.strip()), "")
+                res = {"ok": False, "_no_result": True, "error": "命令没有返回 JSON" + (f"：{tail[-300:]}" if tail else "")}
             elif code and res.get("ok", True):
                 res = dict(res, ok=False, error=res.get("error", f"命令退出码 {code}"))
         except subprocess.TimeoutExpired:
@@ -144,15 +166,40 @@ class P2Backend(Backend):
         # limited：高度照示范（固定），合爪用自己的限力合爪（rtgrip），不合到示范的指令。给夹到哪儿厚度都不一样的软物体用
         #（2026-12-06 毛绒挂件：示范合到 2073 / 2100，自动抓那次在 2003 就顶住，按固定指令合会一直顶着）
         # full：软物体，一路合到合爪上限、一直顶着（本人 2026-12-07 定，"夹到不能夹为止"）。高度同样照示范
-        full = not guarded and grip.get("mode") == "full"
+        full = grip.get("mode") == "full"            # 可以和往下探一起用（软物体：探到底再合到底，本人 2026-12-07）
         limited = guarded or grip.get("mode") in ("limited", "full")
         if limited:
             cap = "none"          # 限力合爪后读数分得出夹没夹住：让项目二搬运途中照常看夹爪读数（有固定上限时它不看），掉了能发现
-        return dict(pose=pose, grip_cap=cap, align=(od.get("align") or {}).get("mode", "p2_native"), grasp_mode="guarded" if guarded else "fixed",
+        # table：按这个位置的桌面高度定下降深度（软物体要夹得深，本人 2026-12-07）。位置要等定位之后才知道，所以这里先填示范的高度，
+        # observe 里再用 _table_depth 换成"桌面 + 余量"；换不了（没有桌面数据、离量过的点太远）就留在示范高度，并把抓法记成 fixed
+        table = not guarded and gr.get("mode") == "table"
+        return dict(pose=pose, grip_cap=cap, align=(od.get("align") or {}).get("mode", "p2_native"),
+                    grasp_mode="guarded" if guarded else "table" if table else "fixed", table_clearance=gr.get("clearance_k") if table else None,
                     grasp_k=gr.get("start_k") if guarded else gr.get("k_up"), place_k=pl.get("k_up"), hold_reading=gr.get("hold_reading"),
                     grip_judge=grip.get("judge"), hover_high=od.get("hover") == "high", grasp_res=None if guarded else gr.get("res_counts"),
                     grip_close="full" if full else "limited" if limited else "p2",
                     wrist_photo=bool(gr.get("wrist_photo")))
+
+    def _table_depth(self, fields: dict, center) -> dict:
+        """grasp_mode 是 table 的抓法：定位之后，把抓取高度换成"这个位置的桌面 + 余量"。只会比示范的高度更深，不会更浅。
+
+        桌面高度来自量过的桌面点（tablemap）；余量是物体库里写的（本人定的数）。用不了的情况都退回示范高度并说明原因，不自己猜。
+        """
+        demo_k, clr = fields.get("grasp_k"), fields.get("table_clearance")
+        tm = tablemap.table_k(self.scene["id"], float(center[0]), float(center[1])) if clr is not None else None
+        why = None
+        if clr is None:
+            why = "物体库里没有写离桌面的余量（grasp.clearance_k）"
+        elif tm is None:
+            why = "这个位置没有桌面高度：没量过桌面点，或者离量过的点太远"
+        elif tm["k"] + clr < GRASP_K_MIN:
+            why = f"算出来的高度 {tm['k'] + clr:.3f} 低于允许的下限 {GRASP_K_MIN}"
+        elif demo_k is not None and tm["k"] + clr >= demo_k:
+            why = "示范的高度已经不比\"桌面 + 余量\"高"
+        if why:
+            return dict(fields, grasp_mode="fixed", depth=dict(source="demo", k=demo_k, table=tm, clearance=clr, why=why))
+        k = round(tm["k"] + clr, 3)
+        return dict(fields, grasp_k=k, depth=dict(source="table", k=k, table=tm, clearance=clr, demo_k=demo_k))
 
     def _adapter(self) -> dict:
         p = self.out / "adapter.json"
@@ -160,17 +207,27 @@ class P2Backend(Backend):
 
     # ---- 接口 ----
     def arm_state(self) -> dict:
+        if self._state and time.monotonic() - self._state[0] <= STATE_REUSE_S:
+            t, st = self._state
+            return dict(st, detail=dict(st["detail"], reused_s=round(time.monotonic() - t, 1)))     # 没动过：用刚才的读数，不再开串口
         r = self._cmd("rtstate")
         if not r.get("ok"):
             return dict(ok=False, pose="unknown", gripper="unknown", detail=r)
         kind = r.get("pose_kind")
         pose = "start" if r.get("at_start") else {"park": "park", "table": "table", "high": "table", "bin": "carry"}.get(kind, "unknown")
-        return dict(ok=True, pose=pose, gripper="open" if r.get("gripper_open") else "closed",
-                    detail={k: r.get(k) for k in ("joints", "pose_kind", "nearest", "distance")})
+        st = dict(ok=True, pose=pose, gripper="open" if r.get("gripper_open") else "closed",
+                  detail={k: r.get(k) for k in ("joints", "pose_kind", "nearest", "distance")})
+        self._state = (time.monotonic(), st)
+        return st
 
     def view(self, region: str) -> Outcome:
         want = self.scene["regions"][region]["view_pose"]
         if want == "park":
+            # 已经停在 park（上一件放完就停在这里）：不再发一条原地的 park（真机 12-07 20:41 每条 4.1–4.4 秒，关节几乎不动）。
+            # 只读一次关节（约 0.5 秒）；离 park 稍远一点（PARK_SKIP_TOL 以外）照旧发，让它回到拍空桌面照片时的位置
+            st = self.arm_state()
+            if st.get("pose") == "park" and (st["detail"].get("distance") is not None and st["detail"]["distance"] <= PARK_SKIP_TOL):
+                return Outcome.ok(claims={"region_visible": region}, detail={"moved": False, "park_distance": st["detail"]["distance"]})
             r, bad = self._step("park")
             return bad or Outcome.ok(claims={"region_visible": region}, detail={"at": r.get("at")})
         if self.arm_state().get("pose") == "start":
@@ -181,7 +238,7 @@ class P2Backend(Backend):
         r, bad = self._step("start")
         return bad or Outcome.ok(claims={"region_visible": region}, detail={"at": r.get("at")})
 
-    def observe(self, region: str, objects: list[str]) -> Observation:
+    def observe(self, region: str, objects: list[str], whole_only: bool = False) -> Observation:
         known = self.scene.get("p2", {}).get("detects", [])
         oid = objects[0]
         if len(objects) != 1:
@@ -199,7 +256,7 @@ class P2Backend(Backend):
 
             roi = padded_box(self.scene["regions"][region]["bounds_px"])
             others = [str(p) for p in sorted((config.lib_dir() / "objects").glob("*/appearance.npz")) if p.parent.name != oid]
-            r = self._cmd("rtlocate", odir / "appearance.npz", empty, json.dumps(roi), region, json.dumps(others))
+            r = self._cmd("rtlocate", odir / "appearance.npz", empty, json.dumps(roi), region, json.dumps(others), *(("0",) if whole_only else ()))
         cam, img = r.get("camera_check") or {}, r.get("image")
         if not r.get("ok"):
             err = str(r.get("error", ""))
@@ -223,6 +280,9 @@ class P2Backend(Backend):
         var = (variants or {}).get(pose) if variants else {}
         ad = self._adapter()
         fields = self._variant_fields(od, var, pose)
+        if fields["grasp_mode"] == "table" and r.get("found"):
+            fields = self._table_depth(fields, r["center_ref"])
+        ad["depth"] = fields.get("depth")              # 上一次定位留下的不带到这一次
         ad.update(look_seq=ad["look_seq"] + 1, look_region=region, pose_supported=bool(not variants or var is not None) if r.get("found") else None,
                   **fields,
                   fallback=self._variant_fields(od, variants[fallback], fallback) if fallback else None,
@@ -286,6 +346,12 @@ class P2Backend(Backend):
                                   "hold_vs_demo": None if self._adapter().get("hold_reading") is None or p.get("gripper") is None
                                   else int(p["gripper"] - self._adapter()["hold_reading"])})
 
+    def _pin_grip(self, p: dict) -> None:
+        """合到底时读数可以越过项目二的"夹住"上限，它搬运途中的夹爪检查会误报掉了：之后的命令带上这个固定指令，它就不查。"""
+        ad = self._adapter()
+        ad["grip_cap"] = int(p["command"])
+        (self.out / "adapter.json").write_text(json.dumps(ad))
+
     def _grasp_once(self, obs_row: dict, images: list, soft):
         """按 adapter.json 里现在的抓法走一遍：悬停 →（对正）→ 下降 / 往下探 → 合爪 → 判断。
         返回 Outcome（要直接上报的失败或拒绝），或者 ("held" | "empty", 合爪结果, 细节)。夹空时夹爪已经张开，手臂还在抓取处。"""
@@ -333,7 +399,10 @@ class P2Backend(Backend):
                 return bad
             if not guard.get("contact"):
                 return soft("no_contact", k_trigger=guard.get("k_trigger"), guard_reason=guard.get("reason"))
-            p, bad = self._step("rtgrip")          # 合到刚好顶住为止，自己判断夹没夹住
+            full = self._adapter().get("grip_close") == "full"
+            p, bad = self._step("rtgrip", flags=("--grip-full",) if full else ())     # 默认合到刚好顶住为止；软物体合到底
+            if not bad and full and p.get("holding"):
+                self._pin_grip(p)
         elif self._adapter().get("grip_close") in ("limited", "full"):
             # 高度照示范：降到示范的抓取高度（项目二的 descend，带 --grasp-k）。合爪：limited 合到刚好顶住为止；full（软物体）一路合到底、一直顶着
             _, bad = self._step("descend")
@@ -342,10 +411,7 @@ class P2Backend(Backend):
             full = self._adapter().get("grip_close") == "full"
             p, bad = self._step("rtgrip", flags=("--grip-full",) if full else ())
             if not bad and full and p.get("holding"):
-                # 合到底时读数可以越过项目二的"夹住"上限，它搬运途中的夹爪检查会误报掉了：之后的命令带上这个固定指令，它就不查
-                ad = self._adapter()
-                ad["grip_cap"] = int(p["command"])
-                (self.out / "adapter.json").write_text(json.dumps(ad))
+                self._pin_grip(p)
         else:
             p, bad = self._step("pick")
         if bad:
@@ -357,7 +423,8 @@ class P2Backend(Backend):
             if lead > HOLD_LEAD_MAX:          # 比示范时早得多就顶住了：夹的不是示范的那个部位。不带着这么大的力搬，张开、回去
                 _, bad = self._step("grip", "open")
                 return bad or soft("grip_stalled_early", gripper=p["gripper"], command=p["command"])
-        info = {"align": mode, "align_calls": calls, "guard": guard and {k: guard.get(k) for k in ("k", "k_trigger", "k_hold", "push")}}
+        info = {"align": mode, "align_calls": calls, "guard": guard and {k: guard.get(k) for k in ("k", "k_trigger", "k_hold", "push")},
+                "depth": self._adapter().get("depth")}
         if p.get("holding") is False:
             if p.get("at") != "hover":        # 项目二自己的 pick 夹空时已经张开、回到上方；别的情况这里张开
                 _, bad = self._step("grip", "open")
@@ -366,7 +433,7 @@ class P2Backend(Backend):
             return "empty", p, info
         return "held", p, info
 
-    def place(self, slot: str, picked_from: str | None) -> Outcome:
+    def place(self, slot: str, picked_from: str | None, rest_at: str | None = None) -> Outcome:
         s = self.scene["slots"][slot]
         how = s.get("p2") or {}
         if "carry" in how:
@@ -377,6 +444,12 @@ class P2Backend(Backend):
             words = ["carry", "--to-pose", s["pose_px"]["x"], s["pose_px"]["y"], s["pose_px"]["yaw"]]     # 数来自场景库，不来自任务层
         else:
             return Outcome.refuse("backend_refused", detail={"error": f"槽位 {slot} 没有项目二的放置方式"})
+        if rest_at:
+            # 项目二 carry 松手后总是先回 park；带 --to-start 再走到起始姿势。所以能停的只有这两处
+            want = self.scene["regions"][rest_at]["view_pose"]
+            if want not in ("park", "start"):
+                return Outcome.refuse("backend_refused", detail={"error": f"项目二放完只能停在 park 或起始姿势，{rest_at} 的拍照姿态是 {want}"})
+            words = [w for w in words if w != "--to-start"] + (["--to-start"] if want == "start" else [])
         r, bad = self._step(*words)
         if bad:
             return bad

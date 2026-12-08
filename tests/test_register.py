@@ -109,3 +109,22 @@ def test_registered_photos_are_not_taken_for_another_object():
     res = mod.evaluate(fps)
     assert res["new"]["taken_for_another"] == 0
     assert res["new"]["found"] >= res["new"]["photos"] - 1          # 垫子上立着的瓶子只有 1 张登记照片，留出来就没有覆盖
+
+
+def test_area_must_fit_the_pose_it_was_read_as():
+    """整体尺寸范围是几种姿态合起来的，太宽；面积还要对得上认出的姿态（真机 12-07 22:17：药盒的一端 478 px 被当成立着的杯子）。"""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("eval_confusion", Path(__file__).resolve().parents[1] / "scripts/eval_confusion.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    fps = mod.load(Path(__file__).resolve().parents[1] / "libraries")["cup"]
+    app = register.build_appearance(fps)
+    up = next(f for f in fps if f.get("region") == "start" and f.get("pose") == "upright")
+    assert register.match(up, app, region="start")["match"]
+    small = dict(up, area=up["area"] * 0.58)                            # 细长度不变（还认成立着），面积只有登记的 58%
+    m = register.match(small, app, region="start")
+    assert m["pose"] == "upright" and not m["pose_rivals"] and m["size_ok"] and not m["pose_size_ok"] and not m["match"]
+    lo, hi = register.pose_area_range(app, "upright", "start")
+    assert lo < up["area"] < hi and register.pose_area_range(app, "upright", "nowhere") is None      # 没有这个区域的照片：不查

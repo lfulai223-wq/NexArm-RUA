@@ -12,10 +12,10 @@
 | 技能 | 作用 | 会动 | 输入 | 前置条件 | 失败码 |
 |---|---|---|---|---|---|
 | `state` | 读机械臂现在的姿态类别和夹爪状态（按实测读数判断，不看记录） | 否 | 无 | 无 | read_error |
-| `view` | 把机械臂移到不挡住某个区域的拍照姿态 | 是 | `region`: RegionId | no_pending_unknown、not_stopped、within_budget、gripper_not_holding | pose_unrecognised、gripper_not_open、backend_refused、motion_fault、timeout、no_result |
+| `view` | 把机械臂移到不挡住某个区域的拍照姿态（已经在那里就只读一次姿态、不发运动命令；项目二适配器上 park 的门槛见 `p2.PARK_SKIP_TOL`） | 是 | `region`: RegionId | no_pending_unknown、not_stopped、within_budget、gripper_not_holding | pose_unrecognised、gripper_not_open、backend_refused、motion_fault、timeout、no_result |
 | `locate` | 在一个区域里找一个已登记的物体，返回观测句柄 | 否 | `object`: ObjectId、`region`: RegionId | no_pending_unknown、region_visible | not_found、camera_moved、camera_error、unsupported_object |
 | `pick` | 抓起 locate 找到的物体（悬停、手腕相机对正、下降、合爪） | 是 | `target`: ObsRef | no_pending_unknown、not_stopped、within_budget、gripper_open、target_fresh、target_is_latest、target_reachable | align_low_confidence、align_refused、align_no_progress、align_limit、empty_grasp、out_of_coverage、stale_observation、pose_unrecognised、backend_refused、motion_fault、timeout、no_result |
-| `place` | 把夹着的物体放到一个命名槽位 | 是 | `slot`: SlotId | no_pending_unknown、not_stopped、within_budget、gripper_holding | dropped、not_holding、out_of_coverage、backend_refused、motion_fault、timeout、no_result |
+| `place` | 把夹着的物体放到一个命名槽位 | 是 | `slot`: SlotId；可选 `rest_at`: RegionId（放完停在不挡这个区域的拍照姿态；不给 = 槽位的 `leaves_arm_at`。不验证的运行由执行器填取物区域） | no_pending_unknown、not_stopped、within_budget、gripper_holding | dropped、not_holding、out_of_coverage、backend_refused、motion_fault、timeout、no_result |
 | `park` | 回到停放位 | 是 | 无 | no_pending_unknown、not_stopped、within_budget | pose_unrecognised、gripper_not_open、backend_refused、motion_fault、timeout、no_result |
 | `recover` | 按实测姿态判断机械臂在哪，先抬高再回停放位；认不出就不动 | 是 | 无 | not_stopped | pose_unrecognised、gripper_not_open、backend_refused、motion_fault、timeout、no_result |
 
@@ -60,6 +60,7 @@
 | `gripper_open` / `gripper_not_holding` | `gripper_not_open` | 实测夹爪读数 |
 | `gripper_holding` | `not_holding` | 实测夹爪是合着的（读不到负载，真夹住没有要靠验证器） |
 | `region_visible` | `view_blocked` | 实测机械臂姿态是不是那个区域的拍照姿态 |
+| 上面三条读不到机械臂时 | `arm_unreadable` | 读姿态的命令失败（串口不在、没返回读数）。不当成"夹爪没张开""姿态不对"；和故障一样只能交给人（`library.FORCED_OPERATOR`）。验证器和放完复查读不到时也报这个原因，结论是 `uncertain` |
 | `target_fresh` | `stale_observation` | 观测不超过 120 秒（占位值） |
 | `target_is_latest` | `stale_observation` | 句柄必须是最近一次观测 |
 | `target_reachable` | `out_of_coverage` | 观测时后端判断的可达性 |
@@ -93,6 +94,12 @@
 
 没有登记外观（`appearance.npz`）又不是项目二认识的物体，`locate` 报 `unsupported_object`。
 
+登记过的物体怎么认（`register.match` / `claim`）：一块变化轮廓要同时满足
+① 长、宽、面积在这个区域登记照片的范围里（放宽 `margin`，默认 40%）；
+② 面积还要对得上认出的摆放姿态在这个区域的登记照片（同样放宽；姿态分不清时几种都算；没有这个姿态的照片就不查。2026-12-07 起）；
+③ 颜色直方图和最像的一张登记照片的交集 ≥ 0.5；
+④ 库里别的物体尺寸也对得上、颜色分更高时让给它。药盒是项目二原生的物体，没有登记外观，不参加 ④。
+
 ## 5. 验证器
 
 `verify.py`，不 import `skills`。输入只有配方的 `goal`、它自己触发的一次观测、场景库。
@@ -113,6 +120,23 @@
 - 偏差的定义和项目二 `vision.pad_error` 相同：沿槽位长边、垂直长边、角度按 180° 对称。mm 是近似换算。
 - 目前只有 `object_at_slot` 一种目标。
 
+### 5.1 放完复查取物区域（`check_left_source`，2026-12-07）
+
+不验证的运行（`rt queue` / `rt ask` 的默认）没有人看放置垫。执行器在配方的技能做完、结束之前做一次复查：机械臂已经停在取物区域的拍照姿态
+（`place` 的 `rest_at`），不动，读一次姿态、拍一张，看物体还在不在这个区域。只认整块轮廓（`observe(..., whole_only=True)`，不拆连成一块的大块）。
+
+```json
+{"check": "left_source", "object": "plush", "region": "start", "verdict": "still_there", "reason": "still_at_source",
+ "found_px": {"x": 339.0, "y": 186.0, "yaw": 12.0}, "before_px": {"x": 340.6, "y": 172.0}, "moved_px": 14.1,
+ "evidence": ["…locate.jpg"], "camera": {}, "method": "p2_observe", "version": 1}
+```
+
+- `verdict`：`still_there`（还在 = 没搬走，按失败处理，原因码 `still_at_source`）/ `left`（这个区域里找不到它了）/ `uncertain`（姿态不对、相机被碰、相机打不开；不猜，照常结束为 `done_unverified`）。
+- `left` 只说明它离开了取物区域，**不说明放好了**。`done_unverified` 的含义不变。
+- 判断只看这一张照片：整个区域里还认得出它就是 `still_there`，不按"离原来的位置多近"判（真机三次夹空，物体被碰开了 14、39、67 px）。
+  `before_px`、`moved_px` 是执行器从抓之前的定位补记的，只用来事后看被碰开了多远。
+- 记成事件 `source_check`，不是 `verify`：抓取记录要分得开"复查过"和"验证过"。
+
 ## 6. 日志
 
 每次运行一个目录 `runs/<run_id>/`：`events.jsonl`（唯一的事件流）、`run.yaml`（指令、后端、代码版本、库和 machine.yaml 的哈希）、
@@ -123,10 +147,25 @@
  "kind": "skill_result", "call_id": "c_0003", "parent": "attempt_1", "payload": {}}
 ```
 
-`kind`：`instruction`、`llm_call`（选配方、选恢复办法）、`gate`、`skill_call`、`skill_result`、`verify`、`executor`、
+`kind`：`instruction`、`llm_call`（选配方、选恢复办法）、`gate`、`skill_call`、`skill_result`、`verify`、`source_check`（5.1）、`executor`、
 `operator`（人的放行、停止）、`fault`。`rt log` 给出一次运行的统计。
 
-还没做的：`llm_call` 里的 token 数和费用（交互会话里 CLI 拿不到）；每次运动的关节轨迹文件（项目二适配器下暂时只有它自己的记录）。
+`llm_call` 的字段（2026-12-07 起，`rt ask` 走真的规划器时）：`purpose`（`choose_recipe` / `choose_recovery`）、`planner`、`model`（要的）、
+`served_model`（实际答的；服务端换过模型时不同）、`choice`；选恢复办法时还有 `call`：`latency_s`、`input_tokens`、`output_tokens`、`request_id`、
+`fallback`、`input`（给模型看的情况摘要）、`raw`（原始输出）。规划本身的完整记录在 `runs/ask_*.json`（指令、库的哈希、原始输出、检查结果），
+每件的 `llm_call` 用 `plan_file` 指过去。`rt run start --instruction` 和 `rt run decide` 仍是由调用方带进来的选择，没有 token 数。
+
+还没做的：每次运动的关节轨迹文件（项目二适配器下暂时只有它自己的记录）。
+
+## 6.1 任务层（`rt ask`，`src/nexarm_rt/tasklayer.py`）
+
+- 输入一句话，输出 `{recipes: [配方 id…], unsupported: [原话片段…], clarify: "要问的话"}`。配方 id 由结构化输出限定在库里的枚举中，代码再查一遍（`check_plan`）。
+- 模型看到的库（`catalog()`）只有名字：物体的 id、叫法、材质；配方的 id、物体、从哪个区域到哪个区域、例句。没有任何数字。
+- 只有"格式对、`unsupported` 为空、`clarify` 为空、至少一件"才执行；一部分做不了就整句不做。执行走 `rt queue` 的同一条路（确认一次、同样的停机规矩）。
+- 失败恢复（`--recovery model`）：只在配方的 `task_layer_options` 里选；输入是 `situation()` 的摘要（原因码和解释、第几次、之前的失败、验证器量的偏差），没有图像和坐标。
+  模型没给出有效答案时按队列的规矩选，并记成 `by: policy`。
+- 规划器：`keyword`（确定性基线，不联网）、`claude`（Anthropic API，`RT_TASK_MODEL` 默认 `claude-opus-5-5`，`RT_TASK_EFFORT` 默认 `medium`，
+  开了服务端的拒答换模型 `fallbacks: "default"`，换了会记下来）。评测：`scripts/eval_task_layer.py`，用例 `evals/task_layer_v1.yaml`，结果 `evals/results/`。
 
 ## 7. 登记采集（`rt capture`）
 
@@ -170,7 +209,9 @@
 | `rules` `rules_source` `method` | 用的规则（`编号@版本`）；`run` = 运行时记下的，`backfill` = 事后按规则重算且和实际命令一致 |
 | `observed` | 从实际发给项目二的命令读出的抓法（不看技能自己怎么说） |
 | `note` | 抓法和规则不一致时的说明；这种记录 `rules` 为空，不算任何规则的证据 |
-| `pick` `place` `verify` `outcome` | 夹爪读数和指令、放置结果、验证结论；`outcome` ∈ `verified` / `verify_failed` / `not_verified` / `not_placed` / `pick_failed` 等 |
+| `pick` `place` `source_check` `verify` `outcome` | 夹爪读数和指令、放置结果、放完复查（5.1）、验证结论；`outcome` ∈ `verified` / `verify_failed` / `not_verified` / `not_moved`（"放下"了，复查时它还在取物区域）/ `not_placed` / `pick_failed` 等 |
 
-`picked`（夹爪判为夹住）会高估成功：搬运途中滑掉的那次也算夹住。说成功率用 `verified`，并且要看 `verify.reason`——验证失败里有验证器自己量不准的情况。
+记录的 `schema` 2（2026-12-07）起有 `source_check` 和 `not_moved`；schema 1 的记录那时没复查，夹空却判成夹住的也记成了 `not_verified`。
+
+`picked`（夹爪判为夹住）会高估成功：搬运途中滑掉的那次、夹空却判成夹住的那次都算夹住。说成功率用 `verified`，并且要看 `verify.reason`——验证失败里有验证器自己量不准的情况。
 

@@ -38,8 +38,8 @@ def tree(root: Path) -> dict[str, tuple]:
     return out
 
 
-def launch(out: Path, *words, fake=True, flipped="null", env=None):
-    argv = [str(PY), str(LAUNCHER), "--p2-root", str(ROOT), "--out", str(out), "--shoulder-flipped", flipped]
+def launch(out: Path, *words, fake=True, flipped="null", env=None, flags=()):
+    argv = [str(PY), str(LAUNCHER), "--p2-root", str(ROOT), "--out", str(out), "--shoulder-flipped", flipped, *flags]
     argv += ["--fake"] if fake else []
     done = subprocess.run([*argv, "--", *words], capture_output=True, text=True, timeout=120,
                           env={k: v for k, v in {**os.environ, **(env or {})}.items() if k != "RT_ALLOW_HARDWARE"})
@@ -78,7 +78,7 @@ def test_recipe_through_p2_commands_leaves_p2_untouched(rt, monkeypatch, sandbox
     run_dir = RunLog.current().dir
     words = [json.loads(line)["words"] for line in (run_dir / "p2" / "commands.jsonl").read_text().splitlines()]
     sent = [" ".join(w).replace(" --quiet", "") for w in words if w[0] != "rtstate"]
-    assert sent[:3] == ["park", "look", "hover"] and sent[3] == "wrist" and sent[4].startswith("align --strict ")
+    assert sent[:2] == ["look", "hover"] and sent[2] == "wrist" and sent[3].startswith("align --strict ")   # 假臂一开始就停在 park：不再发 park
     assert sent[-3:] == ["pick", "carry --to pad --to-start", "look --pad"]
     # 验证器自己拍了一张（假相机还是那张起点区的照片，垫子上当然没有药盒）：判失败，按配方重来
     assert outs[5]["verify"]["verdict"] == "fail" and outs[5]["verify"]["reason"] == "object_missing"
@@ -145,7 +145,7 @@ def test_new_object_located_by_registered_appearance_and_gripped_by_force(rt, mo
     assert [o["result"]["status"] for o in outs] == ["succeeded"] * 5, outs
     run_dir = RunLog.current().dir
     rows, sent = p2_words(run_dir)
-    assert sent == ["park", "rtlocate", "hover", "pick", "carry"]                 # 没有 wrist / align：直接下降
+    assert sent == ["rtlocate", "hover", "pick", "carry"]                         # 没有 wrist / align：直接下降（已经在 park，不再发 park）
     loc = next(r["result"] for r in rows if r["words"][0] == "rtlocate")
     ref = testbox["box"]["center_ref"]
     assert loc["found"] and loc["reachable"] and abs(loc["center_ref"][0] - ref[0]) < 25 and abs(loc["center_ref"][1] - ref[1]) < 25
@@ -234,7 +234,7 @@ def test_pose_without_a_grasp_is_refused_before_moving(rt, monkeypatch, testbox,
     rt("run", "start", "--recipe", "testbox_to_pad")
     outs = [rt("run", "next") for _ in range(3)]
     assert outs[2]["result"]["status"] == "refused" and outs[2]["result"]["reason"] == "pose_unsupported", outs[2]
-    assert p2_words(RunLog.current().dir)[1] == ["park", "rtlocate"]
+    assert p2_words(RunLog.current().dir)[1] == ["rtlocate"]
 
 
 def test_pose_of_reports_rivals_it_cannot_tell_apart():
@@ -275,7 +275,7 @@ def test_guarded_grasp_descends_until_contact_then_closes(rt, monkeypatch, testb
     rows, sent = p2_words(RunLog.current().dir)
     assert out["result"]["reason"] == "no_contact" and sent[-4:] == ["hover", "descend", "rtguard", "park"]
     start = next(r["result"]["joints"] for r in rows if r["words"][0] == "descend")
-    monkeypatch.setenv("RT_P2_FAKE_SHOULDER_FLOOR", str(start[1] - 40))          # 桌面在开始高度下面约 0.4 个 UP
+    monkeypatch.setenv("RT_P2_FAKE_SHOULDER_FLOOR", f"{start[1] - 40}@{start[0]}")   # 桌面在开始高度下面约 0.4 个 UP，只在这个物体底下
     assert rt("run", "next")["phase"] == "needs_decision"              # 没碰到不是能自动重来的失败：交给任务层决定
     rt("run", "stop")
     rt("run", "start", "--recipe", "testbox_to_pad")
@@ -310,7 +310,7 @@ def test_limited_grip_closes_by_force_at_the_demonstrated_height(rt, monkeypatch
     outs = [rt("run", "next") for _ in range(5)]
     assert [o["result"]["status"] for o in outs] == ["succeeded"] * 5, outs
     rows, sent = p2_words(RunLog.current().dir)
-    assert sent == ["park", "rtlocate", "hover", "descend", "rtgrip", "carry"]
+    assert sent == ["rtlocate", "hover", "descend", "rtgrip", "carry"]
     grip = next(r["result"] for r in rows if r["words"][0] == "rtgrip")
     assert grip["holding"] and grip["gripper"] == 2000 and grip["command"] == 2030           # 顶住后只多压 30，不是合到 2100
     flags = next(r for r in rows if r["words"][0] == "descend")
@@ -409,3 +409,94 @@ def test_axis_rule_tells_lying_from_upright_or_unsure():
     assert got["pose"] == "upright" and got["pose_rivals"] == ["lying"]
     cup = dict(poses=["upright", "lying"], elong=[0.34, 0.10], angles=[80.0, 10.0])        # 立着也不细长的物体：不走长轴规则
     assert register.pose_of(dict(length=31, width=28, angle=80.0), cup) == dict(pose="lying", pose_photo=2, pose_rivals=[])
+
+
+def test_park_override_moves_the_park_pose_and_refuses_beyond_limits(tmp_path):
+    """停靠姿态覆盖（machine.yaml 的 p2.park）：超出软限位又没有放宽 → 拒绝，不悄悄夹到限位；放宽后 park 命令停在新姿态，并被认成 park。"""
+    new = [1192, 1680, 2485, 2824, 1525]
+    code, res = launch(tmp_path / "a", "rtstate", flags=("--park", ",".join(map(str, new))))
+    assert code == 3 and "超出软限位" in res["error"]
+    code, res = launch(tmp_path / "b", "rtstate", flags=("--park", "1192,1680"))
+    assert code == 3
+    code, res = launch(tmp_path / "c", "rtstate", flags=("--base-min", "1600"))
+    assert code == 3 and "只放宽" in res["error"]
+    flags = ("--park", ",".join(map(str, new)), "--base-min", "1142")
+    out = tmp_path / "d"
+    code, res = launch(out, "rtstate", flags=flags)                    # 假串口的初始位置就是（覆盖后的）park
+    assert res["ok"] and res["pose_kind"] == "park" and res["joints"][:5] == new, res
+    code, res = launch(out, "start", "--quiet", flags=flags)
+    assert res["ok"], res
+    code, res = launch(out, "park", "--quiet", flags=flags)
+    assert res["ok"], res
+    code, res = launch(out, "rtstate", flags=flags)
+    assert res["pose_kind"] == "park" and res["joints"][:5] == new, res
+    code, res = launch(out, "rtstate")                                  # 不带覆盖：同一个位置不再是 park
+    assert res["pose_kind"] != "park"
+
+
+def test_view_skips_the_park_command_only_when_already_close_to_park(tmp_path, monkeypatch):
+    """起点区的拍照姿态是 park：已经停在 park（离它不超过 PARK_SKIP_TOL）就只读一次姿态，不再发原地的 park（真机每条 4 秒多）。"""
+    from nexarm_rt import library
+    from nexarm_rt.backends.p2 import PARK_SKIP_TOL, P2Backend
+
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", str(FRONT))
+
+    def backend():                                                      # 每一件是一次新的运行、一个新的后端
+        return P2Backend(tmp_path, library.scene("desk_v1"), fake=True)
+
+    def sent():
+        return [json.loads(line)["words"][0] for line in (tmp_path / "p2" / "commands.jsonl").read_text().splitlines()]
+
+    be = backend()
+    out = be.view("start")                                              # 假臂一开始就在 park
+    assert out.status.value == "succeeded" and out.detail["moved"] is False and sent() == ["rtstate"]
+    joints = be.arm_state()["detail"]["joints"]
+    off = [joints[0], joints[1] - PARK_SKIP_TOL - 20, *joints[2:]]      # 还算"在 park"（项目二的范围是 100），但比门槛远
+    (tmp_path / "p2" / "fake_pose.json").write_text(json.dumps(off))
+    be = backend()
+    assert be.arm_state()["pose"] == "park"
+    n = len(sent())
+    out = be.view("start")
+    assert out.status.value == "succeeded" and sent()[n:] == ["park"]   # 照旧发 park（用刚读的姿态，不再读一次），回到拍空桌面照片时的位置
+    n = len(sent())
+    assert be.view("start").detail["moved"] is False and sent()[n:] == ["rtstate"]      # park 发过了：重读一次，这回够近
+
+
+def test_pose_is_read_once_until_something_may_have_moved(tmp_path, monkeypatch):
+    """真机 12-07 22:16：项目二每读一次姿态，肩、肘就往下沉 4–5 计数。没发过会动的命令时，短时间内用同一个读数。"""
+    from nexarm_rt import library
+    from nexarm_rt.backends import p2 as p2mod
+
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", str(FRONT))
+    be = p2mod.P2Backend(tmp_path, library.scene("desk_v1"), fake=True)
+
+    def sent():
+        return [json.loads(line)["words"][0] for line in (tmp_path / "p2" / "commands.jsonl").read_text().splitlines()]
+
+    a, b = be.arm_state(), be.arm_state()
+    assert sent() == ["rtstate"] and b["pose"] == a["pose"] and "reused_s" in b["detail"] and "reused_s" not in a["detail"]
+    be.view("start")                                                    # 在 park：不动，也不再读
+    be._cmd("rtsay", "测试")                                            # 不动机械臂的命令不作废读数
+    be.arm_state()
+    assert sent() == ["rtstate", "rtsay"]
+    be._cmd("start")                                                    # 会动的命令：之前的读数作废
+    assert be.arm_state()["pose"] == "start" and sent() == ["rtstate", "rtsay", "start", "rtstate"]
+    monkeypatch.setattr(p2mod, "STATE_REUSE_S", 0.0)                    # 太久了也重读
+    be.arm_state()
+    assert sent()[-1] == "rtstate" and sent().count("rtstate") == 3
+
+
+def test_a_missing_serial_port_reads_as_unreadable_with_the_reason(tmp_path, monkeypatch):
+    """真机 12-07 22:51、22:55：从臂的 USB 串口不在，rtstate 退出码 1、没有 JSON。读数要说"读不到"，错误里带上串口那一行。"""
+    from nexarm_rt import library
+    from nexarm_rt.backends import p2 as p2mod
+
+    err = ("Traceback (most recent call last):\n  ...\nserial.serialutil.SerialException: [Errno 2] could not open port "
+           "/dev/serial/by-path/x-port0: [Errno 2] No such file or directory\n")
+    monkeypatch.setattr(p2mod.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1, stdout="", stderr=err))
+    be = p2mod.P2Backend(tmp_path, library.scene("desk_v1"), fake=True)
+    st = be.arm_state()
+    assert not st["ok"] and st["pose"] == st["gripper"] == "unknown"
+    assert st["detail"]["error"].startswith("命令没有返回 JSON：") and "could not open port /dev/serial/by-path/x-port0" in st["detail"]["error"]
+    be.arm_state()
+    assert len((tmp_path / "p2" / "commands.jsonl").read_text().splitlines()) == 2     # 读不到的不缓存：下一次照样去读

@@ -61,9 +61,14 @@ def within_budget(ctx, spec, args, lazy):
     return "budget_exceeded" if s.get("motions", 0) >= s.get("max_motions", DEFAULT_MAX_MOTIONS) else None
 
 
+def _unreadable(lazy) -> str | None:
+    """读不到机械臂（串口不在、命令没返回读数）就是读不到，不能当成"夹爪没张开""姿态不对"：
+    真机 12-07 22:51、22:55 从臂的 USB 串口不在，四件都报 gripper_not_open 被跳过，看不出是线的问题。"""
+    return None if lazy.arm.get("ok") else "arm_unreadable"
+
+
 def gripper_open(ctx, spec, args, lazy):
-    a = lazy.arm
-    return None if a.get("ok") and a.get("gripper") == "open" else "gripper_not_open"
+    return _unreadable(lazy) or (None if lazy.arm.get("gripper") == "open" else "gripper_not_open")
 
 
 def gripper_not_holding(ctx, spec, args, lazy):
@@ -72,14 +77,12 @@ def gripper_not_holding(ctx, spec, args, lazy):
 
 def gripper_holding(ctx, spec, args, lazy):
     # 读不到负载，量得到的只有"夹爪是合着的"；真夹住没有，要等放下以后验证器看。
-    a = lazy.arm
-    return None if a.get("ok") and a.get("gripper") == "closed" else "not_holding"
+    return _unreadable(lazy) or (None if lazy.arm.get("gripper") == "closed" else "not_holding")
 
 
 def region_visible(ctx, spec, args, lazy):
     want = ctx.scene["regions"][args["region"]]["view_pose"]
-    a = lazy.arm
-    return None if a.get("ok") and a.get("pose") == want else "view_blocked"
+    return _unreadable(lazy) or (None if lazy.arm.get("pose") == want else "view_blocked")
 
 
 def target_fresh(ctx, spec, args, lazy):

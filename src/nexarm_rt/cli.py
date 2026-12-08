@@ -5,6 +5,8 @@
     rt recipe check|status|dry-run|approve ID
     rt run start --recipe ID --instruction "…"    开始一次运行
     rt run next | all | status | decide OPTION | stop | resume ACTION
+    rt queue 名字 名字 …               按顺序抓放几个物体（确认一次）
+    rt ask "一句话" [--plan-only]      任务层（大模型）把一句话排成配方顺序，再按 rt queue 执行
     rt skill NAME [--key value …]     在当前运行里单独调一个技能
     rt verify                         对当前运行的配方目标单独验证一次
     rt log [RUN_ID]                   一次运行的统计
@@ -191,6 +193,75 @@ def cmd_run(a) -> None:
     emit(out)
 
 
+def _queue_guard(a) -> tuple[str, bool]:
+    """rt queue / rt ask 共用：真机上要 --allow-motion，不接受 --yes；--speed 交给项目二。"""
+    name = config.backend_name()
+    real = config.is_real(name)
+    if real and not a.allow_motion:
+        raise SystemExit("真机上跑队列要带 --allow-motion")
+    if real and a.yes:
+        raise SystemExit("真机上的队列必须由本人在终端里确认，不接受 --yes")
+
+    if a.speed is not None:
+        # 运送动作的速度倍率，交给项目二自己的开关（它只收 0.3–1.0：只许放慢，不许比原速快）。不给 = 项目二的默认（本人 2026-12-04 定的 0.7）
+        if not 0.3 <= a.speed <= 1.0:
+            raise SystemExit(f"--speed {a.speed} 不在 0.3–1.0 之间（1.0 是项目二的原速，不能更快）")
+        os.environ["AGENT_SPEED_K"] = str(a.speed)
+    speed = os.environ.get("AGENT_SPEED_K")
+    print("速度倍率：" + (f"{speed}（1.0 = 原速）" if speed else "没指定，用项目二的默认（0.7）；要原速加 --speed 1.0"), file=sys.stderr)
+    return name, real
+
+
+def _queue_hooks(a, name: str, real: bool) -> dict:
+    def preflight(scene_id: str) -> str | None:
+        """开始之前读一次机械臂（只读，不动）。读不到就不开始，不让每一件都在安全门被拒。运行目录外单独记在 runs/preflight/。"""
+        d = config.runs_dir() / "preflight"
+        d.mkdir(parents=True, exist_ok=True)
+        st = get_backend(name, d, library.scene(scene_id)).arm_state()
+        return None if st.get("ok") else str((st.get("detail") or {}).get("error") or "读不到机械臂")
+
+    def sync() -> None:
+        if real:
+            try:
+                strategy.sync()
+            except Exception as e:      # noqa: BLE001  记录出错不能影响队列
+                print(f"抓取记录没写成：{e}", file=sys.stderr)
+
+    return dict(make_ctx=lambda log: _ctx(log, allow_motion=a.allow_motion or not real), verify=a.verify,
+                confirm=(lambda q: True) if a.yes else _confirm, on_final=sync, defer=not a.keep_order, preflight=preflight)
+
+
+def cmd_queue(a) -> None:
+    from . import queue
+
+    name, real = _queue_guard(a)
+    emit(queue.run(a.names, name, **_queue_hooks(a, name, real)))
+
+
+def cmd_ask(a) -> None:
+    """一句话 → 任务层排出配方顺序 → 给人看 → 和 rt queue 一样确认一次后执行。模型只选配方 id；做不了的部分有一处就整句不做。"""
+    from . import queue, tasklayer
+
+    planner = tasklayer.get_planner(a.planner)
+    if not a.plan_only:
+        name, real = _queue_guard(a)
+    rec = tasklayer.plan(a.instruction, planner)
+    c = rec["call"]
+    cost = "".join(f"，{k} {c[k]}" for k in ("served_model", "latency_s", "input_tokens", "output_tokens") if c.get(k) is not None)
+    print(f"任务层：{rec['planner']}（{c.get('model')}{cost}）", file=sys.stderr)
+    if rec["out"] is not None:
+        print(f"  排出来的：{rec['out'].get('recipes')}", file=sys.stderr)
+    print(f"  {'可以执行' if rec['executable'] else '不执行：' + rec['why']}；记录 {rec.get('file')}", file=sys.stderr)
+    if a.plan_only or not rec["executable"]:
+        return emit(dict(ok=rec["executable"], started=False, plan=rec))
+    decider = None
+    if a.recovery == "model":
+        def decider(ex, out, events, options):
+            sit = tasklayer.situation(ex, out, events, with_verify=True)
+            return dict(tasklayer.recover(planner, sit, options), input=sit)
+    emit(queue.run(None, name, items=queue.items_for_recipes(rec["out"]["recipes"]), plan=rec, decider=decider, **_queue_hooks(a, name, real)))
+
+
 def cmd_skill(a) -> None:
     log = RunLog.current()
     ctx = _ctx(log, allow_motion=a.allow_motion)
@@ -336,6 +407,26 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--why")
     p.add_argument("--allow-motion", action="store_true")
     p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("queue", help="按顺序抓放几个物体：rt queue 挂件 瓶子 药盒 杯子")
+    p.add_argument("names", nargs="+", help="物体的叫法（物体库里的 id 或 names），按抓的顺序")
+    p.add_argument("--verify", action="store_true", help="每件放下后拍照验证（默认不验证，结果写成\"做完了，没验证\"）")
+    p.add_argument("--yes", action="store_true", help="不问（只给模拟 / 假硬件后端用；真机不接受）")
+    p.add_argument("--speed", type=float, help="运送动作的速度倍率 0.3–1.0（1.0 = 项目二的原速；不给 = 它的默认 0.7）")
+    p.add_argument("--keep-order", action="store_true", help="没找到的、放完复查还在原处的不挪到队尾，当场重来一次（原来的规矩）")
+    p.add_argument("--allow-motion", action="store_true")
+    p.set_defaults(fn=cmd_queue)
+    p = sub.add_parser("ask", help="一句话 → 任务层排配方顺序 → 确认一次后按队列执行：rt ask \"先放挂件，再放药盒\"")
+    p.add_argument("instruction")
+    p.add_argument("--planner", default=os.environ.get("RT_TASK_PLANNER", "claude"), help="claude（默认，要 anthropic 包和凭据）| keyword（不联网的基线）")
+    p.add_argument("--plan-only", action="store_true", help="只规划、打印，不执行（不碰硬件）")
+    p.add_argument("--recovery", choices=["policy", "model"], default="policy",
+                   help="一件失败、配方说交给任务层时谁来选：policy = 队列的规矩（默认）；model = 规划器（带验证器量的数）")
+    p.add_argument("--verify", action="store_true")
+    p.add_argument("--yes", action="store_true", help="不问（只给模拟 / 假硬件后端用；真机不接受）")
+    p.add_argument("--speed", type=float)
+    p.add_argument("--keep-order", action="store_true", help="没找到的、放完复查还在原处的不挪到队尾，当场重来一次")
+    p.add_argument("--allow-motion", action="store_true")
+    p.set_defaults(fn=cmd_ask)
     p = sub.add_parser("skill")
     p.add_argument("name")
     p.add_argument("--allow-motion", action="store_true")
