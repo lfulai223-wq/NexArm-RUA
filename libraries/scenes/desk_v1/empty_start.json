@@ -1,0 +1,28 @@
+{
+ "image": "empty_start.png",
+ "sha256": "45fd38c2d9b426a08104dd58e3533bae8a8c9585e4eedabee7a5350bdd1ec929",
+ "recorded": "2026-12-08T02:47:55",
+ "region": "start",
+ "view_pose": "park",
+ "arm_joints": [
+  1193,
+  1671,
+  2474,
+  2824,
+  1525,
+  1204
+ ],
+ "park": {
+  "joints": [
+   1192,
+   1680,
+   2485,
+   2824,
+   1525
+  ],
+  "base_min": 1142
+ },
+ "by": "2026-12-08 补记：照片和 runs/capture/20261207/img/015955_empty_start.png 哈希相同；关节是那次拍照前 01:59:44 的 rtstate 读数",
+ "captured": "2026-12-07T01:59:57",
+ "source_photo": "runs/capture/20261207/img/015955_empty_start.png"
+}

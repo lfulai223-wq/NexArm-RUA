@@ -14,9 +14,9 @@ from . import config
 GOAL_TYPES = ("object_at_slot",)
 ACTIONS = ("restart", "ask_task_layer", "ask_operator", "abort")
 VERIFY_REASONS = ("object_missing", "placement_off", "view_blocked", "arm_unreadable", "camera_moved", "camera_error",
-                  "unsupported_object")
+                  "unsupported_object", "empty_photo_stale")
 FORCED_OPERATOR = ("motion_fault", "timeout", "no_result", "stop_requested", "backend_refused", "camera_error",
-                   "arm_unreadable")   # 这些原因配方不许改成自动处理
+                   "arm_unreadable", "empty_photo_stale")   # 这些原因配方不许改成自动处理
 
 
 class Missing(Exception):
@@ -166,3 +166,56 @@ def approve(recipe_id: str, by: str) -> dict:
         raise SystemExit("这份配方还没有通过空跑（rt recipe dry-run），不能批准")
     _write_status(recipe_id, "approved", dict(hash=st["hash"], by=by, at=datetime.now().isoformat(timespec="seconds")))
     return recipe_status(recipe_id)
+
+
+# ---- 空桌面照片的记录 ----
+# 空桌面照片（scenes/<场景>/empty_<区域>.png）不进 git（会拍到房间），被换掉了 git 看不出来。所以拍的时候在旁边写一份记录 empty_<区域>.json（进 git）：
+# 照片的哈希、拍的时候机械臂在哪个拍照姿态、读到的关节、停靠姿态的设置。用之前核对，对不上就不用（本人 2026-12-08 提的）。
+# 起因：12-08 00:38–00:39 两次没找到瓶子。停靠姿态换回去了，空桌面照片还是在另一个停靠姿态拍的，照片里机械臂和它的影子在别处，做差多出一大块。
+
+
+def _sha256(p: Path) -> str:
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def _park_setting() -> dict | None:
+    park = (config.machine().get("p2") or {}).get("park")
+    return None if not park else {"joints": [int(v) for v in park["joints"]], "base_min": park.get("base_min")}
+
+
+def empty_photo_paths(scene_id: str, region: str) -> tuple[Path, Path]:
+    d = config.lib_dir() / "scenes" / scene_id
+    return d / f"empty_{region}.png", d / f"empty_{region}.json"
+
+
+def record_empty_photo(sc: dict, region: str, arm_joints: list[int] | None, by: str = "rt capture empty", **extra) -> dict:
+    """照片已经装进库之后调用：写它的记录。arm_joints 是拍之前读到的关节（拍照本身不开串口）。"""
+    img, meta_p = empty_photo_paths(sc["id"], region)
+    view = sc["regions"][region]["view_pose"]
+    meta = dict(image=img.name, sha256=_sha256(img), recorded=datetime.now().isoformat(timespec="seconds"), region=region, view_pose=view,
+                arm_joints=None if arm_joints is None else [int(v) for v in arm_joints], park=_park_setting() if view == "park" else None, by=by, **extra)
+    meta_p.write_text(json.dumps(meta, ensure_ascii=False, indent=1) + "\n")
+    return meta
+
+
+def empty_photo_problem(sc: dict, region: str) -> str | None:
+    """这个区域的空桌面照片现在能不能用来做差：None = 能用，否则是给人看的原因（要重拍）。只读文件，不碰硬件。"""
+    img, meta_p = empty_photo_paths(sc["id"], region)
+    redo = f"重拍：rt capture empty --region {region} --replace"
+    if not img.exists():
+        return f"没有 {img.name}：先拍空桌面（rt capture empty --region {region}）"
+    if not meta_p.exists():
+        return f"{img.name} 没有记录（{meta_p.name}）：不知道它是在哪个姿态拍的。{redo}"
+    meta = json.loads(meta_p.read_text())
+    if meta.get("sha256") != _sha256(img):
+        return (f"{img.name} 和记录里的不是同一张（记录是 {meta.get('recorded')} 写的）：照片被换过，但不是用 rt capture empty 换的。"
+                f"确认现在这张是在当前拍照姿态拍的，就{redo}；要换回记录里那张，按记录找回原图")
+    view = sc["regions"][region]["view_pose"]
+    if meta.get("view_pose") != view:
+        return f"{img.name} 是机械臂在 {meta.get('view_pose')} 时拍的，场景库现在拍这个区域用 {view}。{redo}"
+    if view == "park":
+        now, then = _park_setting(), meta.get("park")
+        if (now or {}).get("joints") != (then or {}).get("joints"):
+            return (f"{img.name} 拍的时候停靠姿态是 {(then or {}).get('joints')}，machine.yaml 现在是 {(now or {}).get('joints')}："
+                    f"照片里机械臂和它的影子不在现在的位置，做差会多出一块。{redo}")
+    return None

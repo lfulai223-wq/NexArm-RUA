@@ -61,6 +61,9 @@ def test_photos_register_an_object_that_the_recipe_then_finds(rt, fake, monkeypa
         monkeypatch.setenv("RT_P2_FAKE_FRONT", str(empty))
         got = rt("capture", "empty", "--region", region)
         assert got["ok"] and got["camera_check"]["status"] == "ok", got
+        rec = json.loads((sandbox / f"lib/scenes/desk_v1/empty_{region}.json").read_text())       # 照片不进 git，旁边的记录进 git
+        assert rec["view_pose"] == got["view_pose"] and len(rec["arm_joints"]) == 6 and library.empty_photo_problem(fake, region) is None
+        assert (rec["park"] is not None) == (rec["view_pose"] == "park")
     assert "已经有" in rt("capture", "empty", "--region", "start")["error"]            # 不带 --replace 不覆盖
 
     for n, k in enumerate((0, 2, 13), 1):
@@ -101,6 +104,7 @@ def test_photo_goes_to_the_view_pose_first_and_never_moves_without_consent(fake,
 
     pts, files, empty = teach
     shutil.copy2(empty, sandbox / "lib/scenes/desk_v1/empty_start.png")
+    library.record_empty_photo(fake, "start", None, by="test")
     monkeypatch.setenv("RT_P2_FAKE_FRONT", str(files[0]))
     be = capture.backend(fake)
     assert be.view("pad").status.value == "succeeded" and be.arm_state()["pose"] == "start"     # 像今天真机那样：停在起始姿势，夹爪在起点区上方
@@ -124,6 +128,7 @@ def test_register_runs_both_regions_in_one_go_and_reports_what_it_could_not_get(
     pts, files, empty = teach
     for region in ("start", "pad"):
         shutil.copy2(empty, sandbox / f"lib/scenes/desk_v1/empty_{region}.png")
+        library.record_empty_photo(fake, region, None, by="test")
     monkeypatch.setenv("RT_P2_FAKE_FRONT", str(files[0]))        # 假相机永远是这一张：药盒在起点区，垫子上什么都没有
     assert "没有开始" in capture.register_object(fake, "probecase", ["测试盒"], lambda q: False)["error"]
     asked = []
@@ -371,3 +376,27 @@ def test_a_missing_serial_port_is_not_reported_as_the_arm_holding_still():
     out = capture._stop("state", gone)
     assert out["stopped_at"] == "state" and "没连上、也没动" in out["next"] and "保持力矩" not in out["next"]
     assert "保持力矩" in capture._stop("park", {"ok": False, "error": "关节 2 没走到终点"})["next"]
+
+
+def test_empty_photo_record_catches_a_swapped_photo_and_a_changed_park_pose(sandbox, monkeypatch):
+    """空桌面照片不进 git，换了看不出来（12-08 00:38：停靠姿态换回去了，照片还是在另一个姿态拍的，两次没找到瓶子）。
+    用之前和旁边的记录核对：没有记录、照片被换过、拍照姿态或停靠姿态的设置变了，都报出来，不拿来做差。只读文件，不碰硬件。"""
+    sc = library.scene("desk_v1")
+    img = sandbox / "lib/scenes/desk_v1/empty_start.png"
+    assert "先拍空桌面" in library.empty_photo_problem(sc, "start")
+    img.write_bytes(b"photo taken at park")
+    assert "没有记录" in library.empty_photo_problem(sc, "start")
+    rec = library.record_empty_photo(sc, "start", [1, 2, 3, 4, 5, 6])
+    assert library.empty_photo_problem(sc, "start") is None and rec["view_pose"] == "park" and rec["park"]["joints"] == config.machine()["p2"]["park"]["joints"]
+    img.write_bytes(b"photo copied in by hand")                    # 手动换了照片、没改记录
+    assert "不是同一张" in library.empty_photo_problem(sc, "start")
+    library.record_empty_photo(sc, "start", None)
+    real = config.machine()
+    moved = {**real, "p2": {**real["p2"], "park": {**real["p2"]["park"], "joints": [1510, 1516, 2620, 2964, 1502]}}}
+    monkeypatch.setattr(config, "machine", lambda: moved)          # 停靠姿态改了、照片没重拍
+    why = library.empty_photo_problem(sc, "start")
+    assert "停靠姿态" in why and "1510" in why and "--replace" in why
+    monkeypatch.setattr(config, "machine", lambda: real)
+    assert library.empty_photo_problem(sc, "start") is None
+    sc2 = {**sc, "regions": {**sc["regions"], "start": {**sc["regions"]["start"], "view_pose": "start"}}}
+    assert "拍照姿态" in library.empty_photo_problem(sc2, "start") or "用 start" in library.empty_photo_problem(sc2, "start")

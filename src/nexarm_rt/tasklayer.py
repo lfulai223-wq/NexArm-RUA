@@ -44,6 +44,7 @@ REASON_TEXT = {
     "align_no_progress": "手腕相机对正几次都没变好",
     "align_limit": "对正要求的位置超出可达范围",
     "align_refused": "对正被安全检查拒绝",
+    "wrist_ref_missing": "这个物体要按手腕参考画面对正，但还没拍参考画面，或者参考和物体库对不上（机械臂没动）",
     "stale_observation": "物体的观测太旧了",
     "camera_error": "相机读不到画面",
 }

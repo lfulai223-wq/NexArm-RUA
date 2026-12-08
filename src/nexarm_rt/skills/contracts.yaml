@@ -31,7 +31,7 @@ skills:
       region: {type: RegionId}
     preconditions: [no_pending_unknown, region_visible]
     effects: [observation]
-    failure_codes: [not_found, camera_moved, camera_error, unsupported_object, view_blocked, arm_unreadable]
+    failure_codes: [not_found, camera_moved, camera_error, unsupported_object, view_blocked, arm_unreadable, empty_photo_stale]
 
   pick:
     version: 1
@@ -42,8 +42,11 @@ skills:
     preconditions: [no_pending_unknown, not_stopped, within_budget, gripper_open, target_fresh, target_is_latest, target_reachable]
     effects: [object_in_gripper]
     failure_codes: [align_low_confidence, align_refused, align_no_progress, align_limit, empty_grasp, out_of_coverage,
-                    stale_observation, pose_unrecognised, gripper_not_open, arm_unreadable, backend_refused, motion_fault, timeout, no_result]
-    local_retries: 对正最多 4 次，在技能内部做，不回到任务层
+                    stale_observation, pose_unrecognised, gripper_not_open, arm_unreadable, backend_refused, motion_fault, timeout, no_result,
+                    wrist_ref_missing]
+    # 对正：悬停时按标尺读药盒边缘（项目二），或者到了夹取高度按手腕参考画面平移（立着的瓶子，本人 2026-12-08 定）；都是最多 4 次。
+    # 姿态写了 retry 的，夹空后按 retry 再抓一次、不往下探（现在没有物体在用）。都在技能内部做，不回到任务层
+    local_retries: 对正最多 4 次；姿态写了 retry 的，夹空后按 retry 再抓一次、不往下探。都在技能内部做，不回到任务层
     on_cancel: 停在当前读数，保持力矩
     params: {target_fresh_s: 120}     # 占位：交互会话里每条命令要人确认，太短会总被拒；12-12 按实际节奏定
 
