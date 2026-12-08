@@ -75,6 +75,13 @@ def cmd_lib(a) -> None:
         return emit(strategy.for_object(a.object, a.pose))
     if a.kind == "records":         # 把还没记过的真机运行追加进抓取记录（只读运行日志，写 records/grasps.jsonl）
         return emit(strategy.sync())
+    if a.kind == "wrong-object":    # 本人事后标"这次抓取夹错了物体"：往那次运行的日志追加一条 operator 事件，重算它的抓取记录；不碰硬件
+        if not (a.run and a.actual and a.why):
+            raise SystemExit("要给 --run（运行编号）、--actual（实际夹到的物体）、--why（凭什么这么说，例如哪张照片）；有几次抓取时再给 --call")
+        try:
+            return emit(strategy.mark_wrong_object(a.run, a.actual, a.why, a.call))
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
     if a.kind == "objects":
         return emit([dict(id=i, names=o.get("names", []), material=o.get("material"), material_zh=library.MATERIALS.get(o.get("material")),
                           poses=sorted(o.get("poses") or {})) for i in library.list_ids("objects") for o in [library.obj(i)]])
@@ -388,9 +395,13 @@ def main(argv: list[str] | None = None) -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("skills").set_defaults(fn=cmd_skills)
     p = sub.add_parser("lib")
-    p.add_argument("kind", choices=["recipes", "objects", "scenes", "rules", "strategy", "records"])
+    p.add_argument("kind", choices=["recipes", "objects", "scenes", "rules", "strategy", "records", "wrong-object"])
     p.add_argument("--object")
     p.add_argument("--pose")
+    p.add_argument("--run", help="wrong-object：运行编号 r_…")
+    p.add_argument("--call", help="wrong-object：这次运行里有几次抓取时，指定是哪一次（c_…）")
+    p.add_argument("--actual", help="wrong-object：实际夹到的物体（物体库的 id 或叫法）")
+    p.add_argument("--why", help="wrong-object：依据，例如哪张照片里看到的")
     p.set_defaults(fn=cmd_lib)
     p = sub.add_parser("recipe")
     p.add_argument("action", choices=["check", "status", "dry-run", "approve", "clone"])

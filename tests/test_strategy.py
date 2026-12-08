@@ -197,3 +197,48 @@ def test_probing_down_can_be_followed_by_a_full_close(rt, monkeypatch, testbox, 
     assert out["result"]["status"] == "succeeded"
     (rec,) = strategy.collect(RunLog.current().dir)
     assert rec["observed"] == dict(descent="guarded", close="full") and rec["pick"]["command"] == 2100
+
+
+@has_p2
+def test_a_grasp_of_the_wrong_object_can_be_marked_and_stops_counting_as_evidence(rt, monkeypatch, testbox, sandbox):  # noqa: F811
+    """真机 12-08 00:12："金属杯"那一件夹走的是挂件，记录却算成杯子的成功抓取。本人事后标：只往运行日志追加一条 operator 事件，
+    记录从日志重算、原位替换，不手写；标了之后这条不算任何规则的证据。"""
+    _soft_testbox(sandbox)
+    _table_at(monkeypatch, -0.15)
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1900")
+    monkeypatch.setattr(config, "is_real", lambda name: name in ("p2", "p2fake"))
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(5)]
+    assert [o.get("result", {}).get("status") for o in outs] == ["succeeded"] * 5
+    run = RunLog.current().run_id
+    rt("run", "stop")
+    rt("run", "start", "--recipe", "testbox_to_pad")                 # 让上一次不是最新的，sync 才收
+    assert strategy.sync()["added"] == 1
+    path = strategy.records_path()
+    path.write_text(path.read_text() + json.dumps({"run": "r_other", "call": "c_0001", "rules": []}) + "\n")   # 后面还有别的记录
+    (rec,) = [r for r in strategy.read_records() if r["run"] == run]
+    assert rec["rules"] and rec["outcome"] == "not_verified" and rec["wrong_object"] is None
+    used = rec["rules"][0]
+    assert next(r for r in strategy.stats() if r["rule"] == used)["n"] == 1
+    n_events = len((sandbox / "runs" / run / "events.jsonl").read_text().splitlines())
+
+    with pytest.raises(SystemExit, match="不是夹错"):
+        rt("lib", "wrong-object", "--run", run, "--actual", "testbox", "--why", "测试")
+    with pytest.raises(SystemExit, match="物体库里没有"):
+        rt("lib", "wrong-object", "--run", run, "--actual", "剪刀", "--why", "测试")
+    with pytest.raises(SystemExit, match="要给 --run"):
+        rt("lib", "wrong-object", "--run", run, "--actual", "挂件")
+    out = rt("lib", "wrong-object", "--run", run, "--actual", "挂件", "--why", "手腕相机照片里夹爪里是挂件")
+    assert out["actual"] == "plush" and out["recorded_as"] == "testbox" and out["no_longer_evidence_for"] == rec["rules"] and out["record_replaced"]
+
+    evs = (sandbox / "runs" / run / "events.jsonl").read_text().splitlines()
+    assert len(evs) == n_events + 1                                       # 原来的事件一条没动，只追加了一条
+    ev = json.loads(evs[-1])
+    assert ev["kind"] == "operator" and ev["payload"]["action"] == "wrong_object" and ev["payload"]["actual"] == "plush"
+    rows = strategy.read_records()
+    assert [r["run"] for r in rows] == [run, "r_other"]                   # 原位替换，没有多出一行
+    new = rows[0]
+    assert new["schema"] == 3 and new["outcome"] == "wrong_object" and new["rules"] == [] and new["wrong_object"]["actual"] == "plush"
+    assert new["pick"] == rec["pick"] and "挂件" not in new["note"] and "plush" in new["note"]
+    assert next(r for r in strategy.stats() if r["rule"] == used)["n"] == 0
+    assert strategy.sync()["added"] == 0                                  # 已经在文件里：不会再收一次

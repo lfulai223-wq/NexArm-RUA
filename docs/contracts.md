@@ -148,7 +148,7 @@
 ```
 
 `kind`：`instruction`、`llm_call`（选配方、选恢复办法）、`gate`、`skill_call`、`skill_result`、`verify`、`source_check`（5.1）、`executor`、
-`operator`（人的放行、停止）、`fault`。`rt log` 给出一次运行的统计。
+`operator`（人的放行、停止；事后标"夹错了物体"：`action: wrong_object`，带 `call`、`recorded_as`、`actual`、`why`，由 `rt lib wrong-object` 追加，原来的事件不改）、`fault`。`rt log` 给出一次运行的统计。
 
 `llm_call` 的字段（2026-12-07 起，`rt ask` 走真的规划器时）：`purpose`（`choose_recipe` / `choose_recovery`）、`planner`、`model`（要的）、
 `served_model`（实际答的；服务端换过模型时不同）、`choice`；选恢复办法时还有 `call`：`latency_s`、`input_tokens`、`output_tokens`、`request_id`、
@@ -208,10 +208,12 @@
 | `located` | 这次定位：中心、角度、轮廓长宽（px）、颜色相似度 |
 | `rules` `rules_source` `method` | 用的规则（`编号@版本`）；`run` = 运行时记下的，`backfill` = 事后按规则重算且和实际命令一致 |
 | `observed` | 从实际发给项目二的命令读出的抓法（不看技能自己怎么说） |
-| `note` | 抓法和规则不一致时的说明；这种记录 `rules` 为空，不算任何规则的证据 |
-| `pick` `place` `source_check` `verify` `outcome` | 夹爪读数和指令、放置结果、放完复查（5.1）、验证结论；`outcome` ∈ `verified` / `verify_failed` / `not_verified` / `not_moved`（"放下"了，复查时它还在取物区域）/ `not_placed` / `pick_failed` 等 |
+| `note` | 抓法和规则不一致、或者夹错了物体时的说明；这种记录 `rules` 为空，不算任何规则的证据 |
+| `wrong_object` | 本人事后标的"夹错了物体"：`actual`（实际夹到的）、`why`（依据）、`marked`（标的时间）；没标是 `null` |
+| `pick` `place` `source_check` `verify` `outcome` | 夹爪读数和指令、放置结果、放完复查（5.1）、验证结论；`outcome` ∈ `verified` / `verify_failed` / `not_verified` / `not_moved`（"放下"了，复查时它还在取物区域）/ `not_placed` / `pick_failed` / `wrong_object`（夹到的不是记录里的物体）等 |
 
 记录的 `schema` 2（2026-12-07）起有 `source_check` 和 `not_moved`；schema 1 的记录那时没复查，夹空却判成夹住的也记成了 `not_verified`。
+`schema` 3（2026-12-08）起有 `wrong_object`。标了之后用 `strategy.refresh` 从日志重算这次运行的记录，原位替换文件里原来的行（记录仍然不手写）。
 
 `picked`（夹爪判为夹住）会高估成功：搬运途中滑掉的那次、夹空却判成夹住的那次都算夹住。说成功率用 `verified`，并且要看 `verify.reason`——验证失败里有验证器自己量不准的情况。
 

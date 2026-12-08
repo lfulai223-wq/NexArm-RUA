@@ -1,7 +1,8 @@
 """抓法规则库：物体属性 + 当前情况 → 用哪种抓法；以及每条规则的真机证据。
 
 规则是数据（libraries/strategies/rules.yaml，随库版本走）；证据是每次抓取一条记录（records/grasps.jsonl，由运行日志生成）。
-这里只查表、只读运行日志：不碰硬件，不 import 上层和 backends（backends 可以用它）。本人 2026-12-07 定：骨架按十几个物体、
+这里只查表、只读运行日志（唯一的例外是 mark_wrong_object：本人事后标"夹错了物体"，往那次运行的日志里追加一条 operator 事件）：
+不碰硬件，不 import 上层和 backends（backends 可以用它）。本人 2026-12-07 定：骨架按十几个物体、
 每条规则几十次记录的规模搭；按相似物体检索、大模型起草规则这些等数据到了再加，它们都只读这里的记录。
 """
 
@@ -14,6 +15,7 @@ from pathlib import Path
 import yaml
 
 from . import config, library
+from .runlog import RunLog
 
 DECISIONS = ("descent", "close", "hover", "orient")
 EXECUTED = ("descent", "close", "hover")     # 现在真正决定执行的三项；orient 只记录（手腕一律按轮廓长轴转）
@@ -21,7 +23,10 @@ ELONG_MIN = 1.5            # 轮廓长宽比到这个数算细长；和 register
 NORMAL_K_MAX = 0.8         # 示范抓取高度超过它就得抬高悬停；和启动器 p2_launch.K_RANGE 的上限是同一个数，测试里核对
 # 2（2026-12-07）：加 source_check（不验证的运行放完复查起点区）和结果 not_moved（"放下"了，但复查时它还在起点区：其实没夹住）。
 # 1 的记录没有这一项：那时没复查，夹空却判成夹住的也记成了 not_verified（12-07 03:27、03:33、20:42 的毛绒挂件就是）
-RECORD_SCHEMA = 2
+# 3（2026-12-08）：加 wrong_object（本人事后标的"夹错了物体"）和结果 wrong_object。这种记录 rules 为空，不算任何规则的证据。
+# 起因：12-08 00:12 的"金属杯"那一件定位到挂件身上，夹走的是挂件（docs/roadmap.md 同日 00:11–00:13 一节），记录却算成了杯子的成功抓取
+RECORD_SCHEMA = 3
+WRONG_OBJECT = "wrong_object"        # 运行日志里 operator 事件的 action
 FINAL = ("succeeded", "aborted", "failed", "done_unverified")
 
 
@@ -154,6 +159,8 @@ def collect(run_dir: Path) -> list[dict]:
     cp = run_dir / "p2" / "commands.jsonl"
     cmds = [json.loads(line) for line in cp.read_text().splitlines() if line.strip()] if cp.exists() else []
     recipe = next((e["payload"].get("recipe") for e in evs if e["kind"] == "executor" and e["payload"].get("event") == "start"), None)
+    wrong = {e["payload"]["call"]: dict(e["payload"], t=e["t_wall"]) for e in evs           # 同一次抓取标了几次，以最后一次为准
+             if e["kind"] == "operator" and e["payload"].get("action") == WRONG_OBJECT}
     out, cur, located = [], None, None
     for e in evs:
         p = e["payload"]
@@ -187,7 +194,11 @@ def collect(run_dir: Path) -> list[dict]:
                        note=None if agrees else "实际发出的抓法和规则给的不一样（旧版本的抓法，或物体库里手写的覆盖了规则）：不算任何规则的证据",
                        pick=dict(status=p["status"], reason=p["reason"], gripper=det.get("gripper"), command=det.get("command"),
                                  guard=det.get("guard"), depth=det.get("depth"), tried=det.get("tried")),
-                       place=None, source_check=None, verify=None)
+                       place=None, source_check=None, verify=None, wrong_object=None)
+            w = wrong.get(p["call_id"])
+            if w:
+                cur.update(rules=[], method=None, wrong_object=dict(actual=w["actual"], why=w.get("why"), marked=w["t"]),
+                           note=f"夹错了物体（本人事后标）：记成 {oid}，实际夹的是 {w['actual']}。不算任何规则的证据")
             out.append(cur)
         elif cur and e["kind"] == "skill_result" and p["skill"] == "place":
             cur["place"] = dict(status=p["status"], reason=p["reason"])
@@ -198,11 +209,56 @@ def collect(run_dir: Path) -> list[dict]:
             cur["verify"] = dict(verdict=p["verdict"], reason=p["reason"], along_mm=m.get("along_mm"), across_mm=m.get("across_mm"))
             cur = None
     for r in out:
-        r["outcome"] = ("pick_" + r["pick"]["status"] if r["pick"]["status"] != "succeeded" else
+        r["outcome"] = ("wrong_object" if r["wrong_object"] else
+                        "pick_" + r["pick"]["status"] if r["pick"]["status"] != "succeeded" else
                         "not_placed" if not r["place"] or r["place"]["status"] != "succeeded" else
                         "not_moved" if (r.get("source_check") or {}).get("verdict") == "still_there" else
                         "not_verified" if not r["verify"] else "verified" if r["verify"]["verdict"] == "pass" else "verify_failed")
     return out
+
+
+def refresh(run_dir: Path) -> list[dict]:
+    """从运行日志重算这次运行的记录，原位替换 records/grasps.jsonl 里它原来的那几行（记录不手写，只由日志生成）。
+    文件里还没有这次运行就不动文件：以后 sync 收进来时自然带上日志里的标注。"""
+    new = collect(run_dir)
+    p = records_path()
+    lines = p.read_text().splitlines() if p.exists() else []
+    out, done = [], False
+    for line in lines:
+        if line.strip() and json.loads(line)["run"] == run_dir.name:
+            if not done:
+                out += [json.dumps(r, ensure_ascii=False) for r in new]
+                done = True
+            continue
+        out.append(line)
+    if done:
+        p.write_text("\n".join(out) + "\n")
+    return new if done else []
+
+
+def mark_wrong_object(run_id: str, actual: str, why: str, call: str | None = None) -> dict:
+    """本人事后发现某次抓取夹错了物体（定位认错了）：往那次运行的日志里追加一条 operator 事件（原来的事件一条不改），
+    再从日志重算这次运行的抓取记录。actual 是实际夹到的物体（物体库的 id 或叫法）。不碰硬件。"""
+    run_dir = config.runs_dir() / run_id
+    if not (run_dir / "events.jsonl").exists():
+        raise ValueError(f"没有这次运行：{run_id}")
+    objs = {oid: library.obj(oid) for oid in library.list_ids("objects")}
+    hit = [oid for oid, od in objs.items() if actual == oid or actual in (od.get("names") or [])]
+    if len(hit) != 1:
+        raise ValueError(f"物体库里没有“{actual}”（要用 id 或登记过的叫法：{'、'.join(sorted(objs))}）")
+    picks = [r for r in collect(run_dir) if call in (None, r["call"])]
+    if not picks:
+        raise ValueError(f"{run_id} 里没有{f'编号 {call} 的' if call else ''}抓取（只算真的下去抓过的 pick）")
+    if len(picks) > 1:
+        raise ValueError(f"{run_id} 里有 {len(picks)} 次抓取，用 --call 指定是哪一次：{'、'.join(r['call'] for r in picks)}")
+    rec = picks[0]
+    if rec["object"] == hit[0]:
+        raise ValueError(f"这次抓取本来就记成 {hit[0]}，不是夹错")
+    before = rec["rules"]
+    RunLog(run_dir).event("operator", {"action": WRONG_OBJECT, "call": rec["call"], "recorded_as": rec["object"], "actual": hit[0], "why": why})
+    new = refresh(run_dir)
+    return dict(run=run_id, call=rec["call"], recorded_as=rec["object"], actual=hit[0], no_longer_evidence_for=before,
+                record_replaced=bool(new), record=next((r for r in new or collect(run_dir) if r["call"] == rec["call"]), None))
 
 
 def sync() -> dict:
