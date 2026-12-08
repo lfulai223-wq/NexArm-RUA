@@ -79,8 +79,8 @@ def test_photos_register_an_object_that_the_recipe_then_finds(rt, fake, monkeypa
     assert sent.count("rtsnap") == 5 and sent.count("rtsay") == 10 and set(sent) == {"rtstate", "rtsay", "rtsnap", "park", "start"}
     # 每一张都是：读姿态 →（不在拍照姿态就先过去）→ 语音提示 → 拍 → 语音报结果
     assert sent[:4] == ["rtstate", "rtsay", "rtsnap", "rtsay"]                          # 空的起点区：已经在停放位，没动
-    assert sent[4:11] == ["rtstate", "rtstate", "park", "start", "rtsay", "rtsnap", "rtsay"]   # 空的垫子：停放位 → 起始姿势
-    assert sent[11:16] == ["rtstate", "park", "rtsay", "rtsnap", "rtsay"]               # 物体照片在起点区：先回停放位
+    assert sent[4:10] == ["rtstate", "park", "start", "rtsay", "rtsnap", "rtsay"]   # 空的垫子：停放位 → 起始姿势（姿态只读一次，view 用同一个读数）
+    assert sent[10:15] == ["rtstate", "park", "rtsay", "rtsnap", "rtsay"]               # 物体照片在起点区：先回停放位
 
     # 接上自动流程：照配方草稿，在一张没参加登记的照片上找到它并按力道夹
     got = rt("recipe", "clone", "medbox_to_pad", "--object", "probecase")
@@ -92,7 +92,7 @@ def test_photos_register_an_object_that_the_recipe_then_finds(rt, fake, monkeypa
     outs = [rt("run", "next") for _ in range(3)]
     assert [o["result"]["status"] for o in outs] == ["succeeded"] * 3, outs
     sent = [json.loads(line)["words"][0] for line in (RunLog.current().dir / "p2" / "commands.jsonl").read_text().splitlines()]
-    assert [w for w in sent if w != "rtstate"] == ["park", "rtlocate", "hover", "pick"]
+    assert [w for w in sent if w != "rtstate"] == ["rtlocate", "hover", "pick"]          # 拍完物体照片就停在 park：不再发 park
 
 
 @has_p2
@@ -363,3 +363,11 @@ def test_material_is_written_into_the_object_library(sandbox):
     assert y["material"] == "metal" and y["names"] == ["测试盒", "box"] and text.startswith("# 手写的注释") and text.count("material:") == 1
     with pytest.raises(SystemExit):
         capture.set_material("probecase", "wood")
+
+
+def test_a_missing_serial_port_is_not_reported_as_the_arm_holding_still():
+    """真机 12-07 23:5x：从臂串口不在时 capture empty 停在读姿态，提示却说"机械臂停在这一步的位置、保持力矩"。串口没打开就说没连上、没动。"""
+    gone = {"ok": False, "_no_result": True, "error": "命令没有返回 JSON：serial.serialutil.SerialException: [Errno 2] could not open port /dev/serial/by-path/x"}
+    out = capture._stop("state", gone)
+    assert out["stopped_at"] == "state" and "没连上、也没动" in out["next"] and "保持力矩" not in out["next"]
+    assert "保持力矩" in capture._stop("park", {"ok": False, "error": "关节 2 没走到终点"})["next"]

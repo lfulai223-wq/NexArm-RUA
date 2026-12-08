@@ -25,7 +25,9 @@ stats:
   successes: 0
   last_failure: null
 grasp:
-  k_up: 0.01
+  mode: table            # 本人 2026-12-07：软的要夹得深，按这个位置的桌面高度下降（规则 soft_table_depth@1）。没有桌面数据的位置用下面的示范高度
+  clearance_k: 0.06      # 指尖离桌面的余量，UP（约 3 mm）。本人 2026-12-07 选的
+  k_up: 0.01             # 示范的高度。2026-12-07 试过往下探（guarded, start_k 0.35）：在挂件身上就触发，反而更浅，1 次就退掉了
   hold_reading: 2073
   source: demo
   residual_counts:

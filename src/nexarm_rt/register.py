@@ -73,12 +73,13 @@ def candidates(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None
 
 
 def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None = None, rivals: list[dict] | None = None,
-           region: str | None = None) -> dict | None:
+           region: str | None = None, split: bool = True) -> dict | None:
     """在一张新照片里找登记过的物体：所有变化块里，尺寸对得上、颜色最像的那一块。没有就是 None。
 
     rivals 是库里别的物体的外观：一块轮廓如果更像别的物体（那个物体的尺寸也对得上、颜色分更高），就不算这个物体的。
     region 给了，尺寸范围只用在这个区域拍的登记照片（同一个物体在起点区和垫子上因为透视能差一倍多，合在一起范围太宽）。
     2026-12-07 真机：四个物体同时在起点区，瓶子、"杯子 + 瓶子"连成的一块都被当成过挂件。
+    split=False：只认整块，不拆连在一起的大块（放完复查"还在不在原处"用：拆出来的块可能是邻居的一部分，认错了会让队列去抓别的东西）。
     """
     def mine(c, part=False):
         return claim(c, app, rivals, region, part)
@@ -88,12 +89,15 @@ def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None
         m = mine(c)
         if m and (best is None or m["hist_score"] > best["hist_score"]):
             best = dict(c, **m)
-    if best is None:
+    if best is None and split:
         # 没有哪一块对得上：可能是它挨着别的东西，做差后连成了一大块。把比它大的块按形状拆开，再挑一次。
         small_img = small(img)
         hsv = cv2.cvtColor(small_img, cv2.COLOR_BGR2HSV)
         for c in candidates(img, empty, roi):
             if c["area"] <= size_range(app, "area", region)[1]:
+                continue
+            # 这一整块本身就对得上库里别的物体：它是那个物体，不拆开找（2026-12-07 01:48 真机：躺着的瓶子被拆开，瓶口那一块被当成杯子抓走了）
+            if any(match(c, r, region=region)["match"] for r in rivals or []):
                 continue
             for part in split_blob(small_img, hsv, c["contour"]):
                 m = mine(part, part=True)
@@ -261,7 +265,29 @@ def match(fp: dict, app: dict, min_hist: float = 0.5, region: str | None = None)
     size_ok = all(lo <= fp[k] <= hi for k in ("length", "width", "area") for lo, hi in [size_range(app, k, region)])
     hists = np.atleast_2d(app["hists"]) if "hists" in app else np.atleast_2d(app["hist"])
     score = float(max(np.minimum(fp["hist"], h).sum() for h in hists))
-    return dict(match=bool(size_ok and score >= min_hist), size_ok=bool(size_ok), hist_score=round(score, 3), **pose_of(fp, app))
+    pose = pose_of(fp, app)
+    # 面积要对得上认出的姿态；姿态分不清（pose_rivals）时，对得上其中任何一种就行
+    ranges = [pose_area_range(app, p, region) for p in [pose["pose"], *pose.get("pose_rivals", [])]]
+    pose_size_ok = any(r is None or r[0] <= fp["area"] <= r[1] for r in ranges)
+    return dict(match=bool(size_ok and pose_size_ok and score >= min_hist), size_ok=bool(size_ok), pose_size_ok=bool(pose_size_ok),
+                hist_score=round(score, 3), **pose)
+
+
+def pose_area_range(app: dict, pose: str | None, region: str | None) -> list[float] | None:
+    """认出的摆放姿态在这个区域的登记照片的面积范围（同样放宽 margin）。没有这个姿态、这个区域的照片就是 None（不查）。
+
+    整体的尺寸范围是几种姿态合在一起的，太宽：2026-12-07 22:17 真机，药盒的一端（478 px）在杯子的整体范围里（285–1207），
+    被当成立着的杯子抓过去；立着的杯子在起点区登记的是 820 px，放宽后下限 492，按姿态查就不算。
+    同一批 12-06/07 有原图的定位里（杯子、瓶子），除了已知认错或连块的 3 次，其余 15 次面积是同姿态登记照片的 0.81–1.05 倍。
+    姿态分不清时几种都算，所以 03:19 瓶子连着杯子的那块（2382 px，读成立着、也可能是躺着）照样拦不住：躺着的瓶子登记到 1726 px。
+    """
+    if not pose or region is None or "regions" not in app:
+        return None
+    vals = [float(a) for a, r, p in zip(app.get("areas", []), app["regions"], app.get("poses", [])) if str(r) == region and str(p) == pose]
+    if not vals:
+        return None
+    m = float(app.get("margin", 0.4))
+    return [min(vals) * (1 - m), max(vals) * (1 + m)]
 
 
 def save_appearance(path, app: dict) -> None:

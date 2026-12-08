@@ -19,7 +19,7 @@ skills:
       region: {type: RegionId}
     preconditions: [no_pending_unknown, not_stopped, within_budget, gripper_not_holding]
     effects: [region_visible]
-    failure_codes: [pose_unrecognised, gripper_not_open, backend_refused, motion_fault, timeout, no_result]
+    failure_codes: [pose_unrecognised, gripper_not_open, arm_unreadable, backend_refused, motion_fault, timeout, no_result]
     on_cancel: 停在当前读数，保持力矩
 
   locate:
@@ -31,7 +31,7 @@ skills:
       region: {type: RegionId}
     preconditions: [no_pending_unknown, region_visible]
     effects: [observation]
-    failure_codes: [not_found, camera_moved, camera_error, unsupported_object]
+    failure_codes: [not_found, camera_moved, camera_error, unsupported_object, view_blocked, arm_unreadable]
 
   pick:
     version: 1
@@ -42,7 +42,7 @@ skills:
     preconditions: [no_pending_unknown, not_stopped, within_budget, gripper_open, target_fresh, target_is_latest, target_reachable]
     effects: [object_in_gripper]
     failure_codes: [align_low_confidence, align_refused, align_no_progress, align_limit, empty_grasp, out_of_coverage,
-                    stale_observation, pose_unrecognised, backend_refused, motion_fault, timeout, no_result]
+                    stale_observation, pose_unrecognised, gripper_not_open, arm_unreadable, backend_refused, motion_fault, timeout, no_result]
     local_retries: 对正最多 4 次，在技能内部做，不回到任务层
     on_cancel: 停在当前读数，保持力矩
     params: {target_fresh_s: 120}     # 占位：交互会话里每条命令要人确认，太短会总被拒；12-12 按实际节奏定
@@ -53,9 +53,12 @@ skills:
     motion: true
     inputs:
       slot: {type: SlotId}
+      # 放完以后停在哪：不给 = 槽位写的 leaves_arm_at（pad_1 是起始姿势，好让验证器看放置垫）；给一个区域 = 停在不挡这个区域的拍照姿态。
+      # 执行器在"这次运行不验证"时填配方的取物区域（rt queue 默认）：放完直接停在拍起点区的姿态，下一件不用再绕回起始姿势（本人 2026-12-07 提的）
+      rest_at: {type: RegionId, required: false}
     preconditions: [no_pending_unknown, not_stopped, within_budget, gripper_holding]
     effects: [object_at_slot]
-    failure_codes: [dropped, not_holding, out_of_coverage, backend_refused, motion_fault, timeout, no_result]
+    failure_codes: [dropped, not_holding, arm_unreadable, out_of_coverage, backend_refused, motion_fault, timeout, no_result]
     on_cancel: 停在当前读数，保持力矩
 
   park:

@@ -16,7 +16,8 @@ import yaml
 from . import config
 
 SCHEMA_V = 1
-KINDS = ("instruction", "llm_call", "gate", "skill_call", "skill_result", "verify", "operator", "fault", "executor")
+# source_check：不验证的运行放完之后复查取物区域（verify.check_left_source）。和 verify 分开：它不说明放好了
+KINDS = ("instruction", "llm_call", "gate", "skill_call", "skill_result", "verify", "source_check", "operator", "fault", "executor")
 
 
 def _now() -> str:

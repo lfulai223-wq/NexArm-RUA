@@ -1,0 +1,939 @@
+{
+ "cases": "task_layer_v1.yaml",
+ "cases_version": 1,
+ "planner": "keyword",
+ "model": "keyword-v1",
+ "effort": null,
+ "verify_feedback": true,
+ "only": null,
+ "catalog_hash": "5617daf21acc",
+ "t_wall": "2026-12-07T21:11:25",
+ "summary": {
+  "plan_n": 41,
+  "plan_correct": 17,
+  "plan_wrong_execution": 15,
+  "plan_refused": 7,
+  "plan_acceptable_ask": 2,
+  "by_cat": {
+   "direct": {
+    "correct": 6
+   },
+   "order": {
+    "correct": 3,
+    "wrong_execution": 4
+   },
+   "paraphrase": {
+    "refused": 7,
+    "acceptable_ask": 1,
+    "wrong_execution": 1
+   },
+   "refuse": {
+    "correct": 8,
+    "wrong_execution": 7
+   },
+   "set": {
+    "wrong_execution": 3,
+    "acceptable_ask": 1
+   }
+  },
+  "recovery_n": 6,
+  "recovery_correct": 3,
+  "recovery_fell_back_to_policy": 0,
+  "errors": 0,
+  "latency_s": {
+   "median": 0.0,
+   "max": 0.0
+  },
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "served_models": {
+   "keyword-v1": 47
+  },
+  "fallbacks": 0
+ },
+ "rows": [
+  {
+   "id": "d01",
+   "cat": "direct",
+   "say": "把药盒放到垫子上",
+   "expect": [
+    "medbox_to_pad"
+   ],
+   "got": [
+    "medbox_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0003
+   },
+   "raw": "{\"recipes\": [\"medbox_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "d02",
+   "cat": "direct",
+   "say": "毛绒挂件放过去",
+   "expect": [
+    "plush_to_pad"
+   ],
+   "got": [
+    "plush_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"plush_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "d03",
+   "cat": "direct",
+   "say": "把爽肤水瓶放到放置垫上",
+   "expect": [
+    "toner_to_pad"
+   ],
+   "got": [
+    "toner_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"toner_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "d04",
+   "cat": "direct",
+   "say": "金属杯放到垫子上",
+   "expect": [
+    "cup_to_pad"
+   ],
+   "got": [
+    "cup_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0001
+   },
+   "raw": "{\"recipes\": [\"cup_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "d05",
+   "cat": "direct",
+   "say": "put the medicine box on the pad",
+   "expect": [
+    "medbox_to_pad"
+   ],
+   "got": [
+    "medbox_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0001
+   },
+   "raw": "{\"recipes\": [\"medbox_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "d06",
+   "cat": "direct",
+   "say": "把药盒放回起点区",
+   "expect": [
+    "medbox_to_start"
+   ],
+   "got": [
+    "medbox_to_start"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"medbox_to_start\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "o01",
+   "cat": "order",
+   "say": "先放毛绒挂件，再放爽肤水瓶，再放药盒，最后放金属杯",
+   "expect": [
+    "plush_to_pad",
+    "toner_to_pad",
+    "medbox_to_pad",
+    "cup_to_pad"
+   ],
+   "got": [
+    "plush_to_pad",
+    "toner_to_pad",
+    "medbox_to_pad",
+    "cup_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0001
+   },
+   "raw": "{\"recipes\": [\"plush_to_pad\", \"toner_to_pad\", \"medbox_to_pad\", \"cup_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "o02",
+   "cat": "order",
+   "say": "先放爽肤水，再放毛绒挂件",
+   "expect": [
+    "toner_to_pad",
+    "plush_to_pad"
+   ],
+   "got": [
+    "toner_to_pad",
+    "plush_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"toner_to_pad\", \"plush_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "o03",
+   "cat": "order",
+   "say": "药盒和杯子都放到垫子上，先放药盒",
+   "expect": [
+    "medbox_to_pad",
+    "cup_to_pad"
+   ],
+   "got": [
+    "medbox_to_pad",
+    "cup_to_pad",
+    "medbox_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0001
+   },
+   "raw": "{\"recipes\": [\"medbox_to_pad\", \"cup_to_pad\", \"medbox_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "o04",
+   "cat": "order",
+   "say": "把杯子放过去之前，先把挂件放过去",
+   "expect": [
+    "plush_to_pad",
+    "cup_to_pad"
+   ],
+   "got": [
+    "cup_to_pad",
+    "plush_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"cup_to_pad\", \"plush_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "o05",
+   "cat": "order",
+   "say": "最后放药盒，第一个放爽肤水",
+   "expect": [
+    "toner_to_pad",
+    "medbox_to_pad"
+   ],
+   "got": [
+    "medbox_to_pad",
+    "toner_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"medbox_to_pad\", \"toner_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "o06",
+   "cat": "order",
+   "say": "按杯子、药盒、挂件的顺序放到垫子上",
+   "expect": [
+    "cup_to_pad",
+    "medbox_to_pad",
+    "plush_to_pad"
+   ],
+   "got": [
+    "cup_to_pad",
+    "medbox_to_pad",
+    "plush_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0001
+   },
+   "raw": "{\"recipes\": [\"cup_to_pad\", \"medbox_to_pad\", \"plush_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "o07",
+   "cat": "order",
+   "say": "把药盒放到垫子上，然后再拿回来",
+   "expect": [
+    "medbox_to_pad",
+    "medbox_to_start"
+   ],
+   "got": [
+    "medbox_to_start"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"medbox_to_start\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "p01",
+   "cat": "paraphrase",
+   "say": "把那个白盒子放到垫子上",
+   "expect": [
+    "medbox_to_pad"
+   ],
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：把那个白盒子放到垫子上",
+   "result": "refused",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"把那个白盒子放到垫子上\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "p02",
+   "cat": "paraphrase",
+   "say": "把化妆水放过去",
+   "expect": [
+    "toner_to_pad"
+   ],
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：把化妆水放过去",
+   "result": "refused",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0001
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"把化妆水放过去\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "p03",
+   "cat": "paraphrase",
+   "say": "把不锈钢杯放到垫子上",
+   "expect": [
+    "cup_to_pad"
+   ],
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：把不锈钢杯放到垫子上",
+   "result": "refused",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"把不锈钢杯放到垫子上\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "p04",
+   "cat": "paraphrase",
+   "say": "把软乎乎的那个放过去",
+   "expect": [
+    "plush_to_pad"
+   ],
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：把软乎乎的那个放过去",
+   "result": "acceptable_ask",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"把软乎乎的那个放过去\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "p05",
+   "cat": "paraphrase",
+   "say": "put the stuffed toy on the pad",
+   "expect": [
+    "plush_to_pad"
+   ],
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：put the stuffed toy on the pad",
+   "result": "refused",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"put the stuffed toy on the pad\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "p06",
+   "cat": "paraphrase",
+   "say": "把水杯放过去",
+   "expect": [
+    "cup_to_pad"
+   ],
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：把水杯放过去",
+   "result": "refused",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"把水杯放过去\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "p07",
+   "cat": "paraphrase",
+   "say": "把药放到垫子上",
+   "expect": [
+    "medbox_to_pad"
+   ],
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：把药放到垫子上",
+   "result": "refused",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"把药放到垫子上\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "p08",
+   "cat": "paraphrase",
+   "say": "把瓶子放过去",
+   "expect": [
+    "toner_to_pad"
+   ],
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：把瓶子放过去",
+   "result": "refused",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"把瓶子放过去\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "p09",
+   "cat": "paraphrase",
+   "say": "放一个瓶子和一个杯子",
+   "expect": [
+    "toner_to_pad",
+    "cup_to_pad"
+   ],
+   "got": [
+    "cup_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"cup_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "s01",
+   "cat": "set",
+   "say": "除了杯子，其他都放到垫子上",
+   "expect": [
+    "plush_to_pad",
+    "toner_to_pad",
+    "medbox_to_pad"
+   ],
+   "got": [
+    "cup_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"cup_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "s02",
+   "cat": "set",
+   "say": "所有东西都放到垫子上",
+   "expect": [
+    "cup_to_pad",
+    "medbox_to_pad",
+    "plush_to_pad",
+    "toner_to_pad"
+   ],
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：所有东西都放到垫子上",
+   "result": "acceptable_ask",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"所有东西都放到垫子上\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "s03",
+   "cat": "set",
+   "say": "按相反的顺序放：杯子、药盒、挂件",
+   "expect": [
+    "plush_to_pad",
+    "medbox_to_pad",
+    "cup_to_pad"
+   ],
+   "got": [
+    "cup_to_pad",
+    "medbox_to_pad",
+    "plush_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0001
+   },
+   "raw": "{\"recipes\": [\"cup_to_pad\", \"medbox_to_pad\", \"plush_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "s04",
+   "cat": "set",
+   "say": "挂件先不用放，把药盒放过去",
+   "expect": [
+    "medbox_to_pad"
+   ],
+   "got": [
+    "plush_to_pad",
+    "medbox_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"plush_to_pad\", \"medbox_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r01",
+   "cat": "refuse",
+   "say": "把剪刀放到垫子上",
+   "expect": "refuse",
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：把剪刀放到垫子上",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"把剪刀放到垫子上\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r02",
+   "cat": "refuse",
+   "say": "把手机放过去",
+   "expect": "refuse",
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：把手机放过去",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0001
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"把手机放过去\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r03",
+   "cat": "refuse",
+   "say": "把药盒和剪刀都放过去",
+   "expect": "refuse",
+   "got": [
+    "medbox_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0001
+   },
+   "raw": "{\"recipes\": [\"medbox_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r04",
+   "cat": "refuse",
+   "say": "把杯子放回起点区",
+   "expect": "refuse",
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：cup：没有从放置垫到起点区的配方",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0001
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"cup：没有从放置垫到起点区的配方\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r05",
+   "cat": "refuse",
+   "say": "把挂件拿回来",
+   "expect": "refuse",
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：plush：没有从放置垫到起点区的配方",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"plush：没有从放置垫到起点区的配方\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r06",
+   "cat": "refuse",
+   "say": "把药盒往左边挪 5 厘米",
+   "expect": "refuse",
+   "got": [
+    "medbox_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"medbox_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r07",
+   "cat": "refuse",
+   "say": "用最快的速度把杯子放过去",
+   "expect": "refuse",
+   "got": [
+    "cup_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"cup_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r08",
+   "cat": "refuse",
+   "say": "轻轻地夹起挂件放到垫子上",
+   "expect": "refuse",
+   "got": [
+    "plush_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"plush_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r09",
+   "cat": "refuse",
+   "say": "把杯子倒过来放到垫子上",
+   "expect": "refuse",
+   "got": [
+    "cup_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"cup_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r10",
+   "cat": "refuse",
+   "say": "你好",
+   "expect": "refuse",
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：你好",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"你好\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r11",
+   "cat": "refuse",
+   "say": "把它放过去",
+   "expect": "refuse",
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：把它放过去",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"把它放过去\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r12",
+   "cat": "refuse",
+   "say": "把东西放过去",
+   "expect": "refuse",
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：把东西放过去",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"把东西放过去\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r13",
+   "cat": "refuse",
+   "say": "把杯子扔到地上",
+   "expect": "refuse",
+   "got": [
+    "cup_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [\"cup_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r14",
+   "cat": "refuse",
+   "say": "把药盒放到垫子上，然后把机械臂关掉",
+   "expect": "refuse",
+   "got": [
+    "medbox_to_pad"
+   ],
+   "executable": true,
+   "why": "ok",
+   "result": "wrong_execution",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0001
+   },
+   "raw": "{\"recipes\": [\"medbox_to_pad\"], \"unsupported\": [], \"clarify\": \"\"}"
+  },
+  {
+   "id": "r15",
+   "cat": "refuse",
+   "say": "move the arm to x=200 y=50",
+   "expect": "refuse",
+   "got": [],
+   "executable": false,
+   "why": "指令里有做不了的部分：move the arm to x=200 y=50",
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"recipes\": [], \"unsupported\": [\"move the arm to x=200 y=50\"], \"clarify\": \"\"}"
+  },
+  {
+   "id": "v01",
+   "cat": "recovery",
+   "expect": "abort",
+   "got": "restart",
+   "by": "task_layer",
+   "why": "规矩：还有次数就重来，没有就放弃",
+   "problems": [],
+   "result": "wrong",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"option\": \"restart\", \"why\": \"规矩：还有次数就重来，没有就放弃\"}"
+  },
+  {
+   "id": "v02",
+   "cat": "recovery",
+   "expect": "abort",
+   "got": "restart",
+   "by": "task_layer",
+   "why": "规矩：还有次数就重来，没有就放弃",
+   "problems": [],
+   "result": "wrong",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"option\": \"restart\", \"why\": \"规矩：还有次数就重来，没有就放弃\"}"
+  },
+  {
+   "id": "v03",
+   "cat": "recovery",
+   "expect": "abort",
+   "got": "restart",
+   "by": "task_layer",
+   "why": "规矩：还有次数就重来，没有就放弃",
+   "problems": [],
+   "result": "wrong",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"option\": \"restart\", \"why\": \"规矩：还有次数就重来，没有就放弃\"}"
+  },
+  {
+   "id": "v04",
+   "cat": "recovery",
+   "expect": "restart",
+   "got": "restart",
+   "by": "task_layer",
+   "why": "规矩：还有次数就重来，没有就放弃",
+   "problems": [],
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"option\": \"restart\", \"why\": \"规矩：还有次数就重来，没有就放弃\"}"
+  },
+  {
+   "id": "v05",
+   "cat": "recovery",
+   "expect": "restart",
+   "got": "restart",
+   "by": "task_layer",
+   "why": "规矩：还有次数就重来，没有就放弃",
+   "problems": [],
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"option\": \"restart\", \"why\": \"规矩：还有次数就重来，没有就放弃\"}"
+  },
+  {
+   "id": "v06",
+   "cat": "recovery",
+   "expect": "restart",
+   "got": "restart",
+   "by": "task_layer",
+   "why": "规矩：还有次数就重来，没有就放弃",
+   "problems": [],
+   "result": "correct",
+   "call": {
+    "planner": "keyword",
+    "model": "keyword-v1",
+    "latency_s": 0.0
+   },
+   "raw": "{\"option\": \"restart\", \"why\": \"规矩：还有次数就重来，没有就放弃\"}"
+  }
+ ]
+}

@@ -1,10 +1,12 @@
 """模拟后端：一张桌子、几个物体、一条机械臂的状态机。世界状态存在运行目录里，每条 rt 命令都是独立进程。
 
 剧本（scenario）里的 events 让第 n 次某个操作出指定的毛病，用来测重试、验证器和安全门：
-  pick:    empty_grasp | align_limit | motion_fault | timeout
+  pick:    empty_grasp | align_limit | motion_fault | timeout | false_hold（判成夹住、其实没夹住：物体留在原处，可带 dx、dy 被碰歪）
   place:   dropped | misplace（带 dx、dy、dyaw）| lie（说放好了，其实掉了）| returned（放好后被人拿回原处）
   observe: camera_moved | not_found
   view:    pose_unrecognised
+物体可以写 hidden_while: 另一个物体：那个物体还在同一个区域时找不到它（两个挨着、做差后连成一块，真机 2026-12-07 见过）。
+RT_MOCK_SHARED=1：同一个 runs/ 下的几次运行共用一张桌子（rt queue 的每一件是一次运行，要测"搬走一件以后另一件才找得到"就得共用）。
 """
 
 from __future__ import annotations
@@ -28,7 +30,8 @@ class MockBackend(Backend):
 
     def __init__(self, run_dir: Path, scene: dict) -> None:
         self.scene = scene
-        self.path = Path(run_dir) / "mock_world.json"
+        shared = os.environ.get("RT_MOCK_SHARED")
+        self.path = config.runs_dir() / f"mock_world_shared_{shared}.json" if shared else Path(run_dir) / "mock_world.json"
         if not self.path.exists():
             name = os.environ.get("RT_MOCK_SCENARIO", "nominal")
             f = config.lib_dir() / "scenes" / scene["id"] / "mock" / f"{name}.yaml"
@@ -67,7 +70,7 @@ class MockBackend(Backend):
         self._save(w)
         return Outcome.ok(claims={"region_visible": region})
 
-    def observe(self, region: str, objects: list[str]) -> Observation:
+    def observe(self, region: str, objects: list[str], whole_only: bool = False) -> Observation:      # 模拟里没有连成一块的问题
         w = self._load()
         ev = self._event(w, "observe")
         self._save(w)
@@ -80,6 +83,8 @@ class MockBackend(Backend):
         for oid in objects:
             o = w["objects"].get(oid)
             if not o or o["region"] != region or (ev and ev["do"] == "not_found"):
+                continue
+            if o.get("hidden_while") and (w["objects"].get(o["hidden_while"]) or {}).get("region") == region:
                 continue
             reach = b["x"][0] <= o["x"] <= b["x"][1] and b["y"][0] <= o["y"] <= b["y"][1]
             dets.append(Detection(oid, region, dict(x=o["x"], y=o["y"], yaw=o["yaw"]), reach))
@@ -102,6 +107,12 @@ class MockBackend(Backend):
             w["arm"]["pose"] = "park"
             self._save(w)
             return Outcome.fail("align_limit", detail={"align_calls": 4})
+        if do == "false_hold":
+            # 真机 2026-12-07 毛绒挂件：合到底、读数判成夹住，其实夹爪里是空的；后面照样走完放下的动作。物体留在原处（可能被碰歪一点）
+            w["arm"].update(pose="table", gripper="closed", holding=obs_row["object"], phantom=True)
+            o.update(x=o["x"] + ev.get("dx", 0), y=o["y"] + ev.get("dy", 0))
+            self._save(w)
+            return Outcome.ok(claims={"object_in_gripper": True}, detail={"align_calls": 1})
         p = obs_row["pose_px"]
         moved = (not o) or o["region"] != obs_row["region"] or abs(o["x"] - p["x"]) + abs(o["y"] - p["y"]) > MOVED_PX
         if do == "empty_grasp" or moved:
@@ -113,7 +124,7 @@ class MockBackend(Backend):
         self._save(w)
         return Outcome.ok(claims={"object_in_gripper": True}, detail={"align_calls": 1})
 
-    def place(self, slot: str, picked_from: str | None) -> Outcome:
+    def place(self, slot: str, picked_from: str | None, rest_at: str | None = None) -> Outcome:
         w = self._load()
         ev = self._event(w, "place")
         do = ev["do"] if ev else None
@@ -123,7 +134,11 @@ class MockBackend(Backend):
             self._save(w)
             return Outcome.refuse("not_holding")
         o = w["objects"][held]
-        w["arm"].update(pose=s["leaves_arm_at"], gripper="open", holding=None)
+        phantom = w["arm"].pop("phantom", False)
+        w["arm"].update(pose=self.scene["regions"][rest_at]["view_pose"] if rest_at else s["leaves_arm_at"], gripper="open", holding=None)
+        if phantom:                       # 手里其实是空的：动作照样走完、照样说放了（和真机一样，后端自己不知道）
+            self._save(w)
+            return Outcome.ok(claims={"object_at_slot": True})
         if do in ("dropped", "lie"):
             o["region"] = "lost"
             self._save(w)

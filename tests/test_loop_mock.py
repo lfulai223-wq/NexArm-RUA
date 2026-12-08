@@ -208,6 +208,9 @@ def test_locate_splits_an_object_that_touches_a_bigger_one():
     got = register.locate(both, empty, app)
     assert got is not None and got.get("split") and abs(got["center"][0] - 350) < 6 and abs(got["center"][1] - 186) < 6, got
     assert register.locate(alone, empty, app).get("split") is None           # 单独放着时不走拆分
+    # 那一整块如果本身就是库里另一个登记过的物体，就不拆开找（2026-12-07 真机：躺着的瓶子被拆开，瓶口那块被当成杯子抓走）
+    whole = register.build_appearance([c for c in register.candidates(both, empty) if c["area"] > 3000])
+    assert register.locate(both, empty, app, rivals=[whole]) is None
 
 
 def test_detection_centre_must_lie_in_the_region_itself():

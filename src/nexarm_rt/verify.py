@@ -1,5 +1,7 @@
 """验证器：只吃配方里的 goal、自己拍的一次观测、场景库。不 import skills，不读技能返回值，不读任务层的文字。
 
+verify_goal 看放好没有（要去看放置垫）；check_left_source 是不验证的运行放完之后的复查：物体还在不在原来拿它的区域（不动机械臂）。
+
 判断是确定性的几何比较；看不清（挡住、相机动过）就说 uncertain，不猜。
 """
 
@@ -36,7 +38,7 @@ def verify_goal(goal: dict, backend: Backend, scene: dict) -> dict:
     base = dict(goal=goal, tolerance=tol, method=f"{backend.name}_observe", version=VERSION)
     arm = backend.arm_state()        # 机械臂挡着画面时不看：按实测姿态判断，不信任何记录
     if not arm.get("ok") or arm.get("pose") != region["view_pose"]:
-        return dict(base, verdict="uncertain", reason="view_blocked", measured=None, evidence=[], camera={}, arm_pose=arm.get("pose"))
+        return dict(base, verdict="uncertain", reason="view_blocked" if arm.get("ok") else "arm_unreadable", measured=None, evidence=[], camera={}, arm_pose=arm.get("pose"))
     ob = backend.observe(slot["region"], [goal["object"]])
     evidence = [ob.image] if ob.image else []
     if not ob.ok:
@@ -52,3 +54,30 @@ def verify_goal(goal: dict, backend: Backend, scene: dict) -> dict:
           and (yaw_free or abs(m["angle_deg"]) <= tol["angle_deg"]))
     return dict(base, verdict="pass" if ok else "fail", reason=None if ok else "placement_off", measured=m,
                 evidence=evidence, camera=ob.camera)
+
+
+SOURCE_CHECK_VERSION = 1
+
+
+def check_left_source(goal: dict, region: str, backend: Backend, scene: dict) -> dict:
+    """不验证的运行放完之后：物体还在不在原来拿它的区域。机械臂停在这个区域的拍照姿态，不动，只拍一张。
+
+    verdict：still_there（还在 = 没搬走，多半是没夹住却判成了夹住）/ left（这个区域里找不到它了）/ uncertain（看不清，不猜）。
+    left 只说明它离开了这个区域，不说明放好了：放置垫没有看。
+    2026-12-07 真机三次毛绒挂件"做完"（03:27、03:33、20:42），松手时夹爪里是空的，下一张起点区照片里它都还在，离抓之前的位置 14、39、67 px：
+    所以按"整个区域里还看得到它"判，不按"离原来的位置多近"判。
+    只认整块轮廓（不拆连在一起的大块）：拆出来的块可能是邻居的一部分，认错了会让队列去抓别的东西。
+    """
+    obj = goal["object"]
+    base = dict(check="left_source", object=obj, region=region, method=f"{backend.name}_observe", version=SOURCE_CHECK_VERSION)
+    arm = backend.arm_state()        # 和验证器一样按实测姿态判断画面挡没挡，不信任何记录
+    if not arm.get("ok") or arm.get("pose") != scene["regions"][region]["view_pose"]:
+        return dict(base, verdict="uncertain", reason="view_blocked" if arm.get("ok") else "arm_unreadable", found_px=None, evidence=[], camera={}, arm_pose=arm.get("pose"))
+    ob = backend.observe(region, [obj], whole_only=True)
+    evidence = [ob.image] if ob.image else []
+    if not ob.ok:
+        return dict(base, verdict="uncertain", reason=ob.error, found_px=None, evidence=evidence, camera=ob.camera)
+    det = next((d for d in ob.detections if d.object == obj), None)
+    if det is None:
+        return dict(base, verdict="left", reason=None, found_px=None, evidence=evidence, camera=ob.camera)
+    return dict(base, verdict="still_there", reason="still_at_source", found_px=dict(det.pose_px), evidence=evidence, camera=ob.camera)

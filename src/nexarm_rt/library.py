@@ -13,8 +13,10 @@ from . import config
 
 GOAL_TYPES = ("object_at_slot",)
 ACTIONS = ("restart", "ask_task_layer", "ask_operator", "abort")
-VERIFY_REASONS = ("object_missing", "placement_off", "view_blocked", "camera_moved", "camera_error", "unsupported_object")
-FORCED_OPERATOR = ("motion_fault", "timeout", "no_result", "stop_requested", "backend_refused", "camera_error")   # 这些原因配方不许改成自动处理
+VERIFY_REASONS = ("object_missing", "placement_off", "view_blocked", "arm_unreadable", "camera_moved", "camera_error",
+                  "unsupported_object")
+FORCED_OPERATOR = ("motion_fault", "timeout", "no_result", "stop_requested", "backend_refused", "camera_error",
+                   "arm_unreadable")   # 这些原因配方不许改成自动处理
 
 
 class Missing(Exception):
