@@ -312,15 +312,21 @@ def cmd_trial(a) -> None:
     if a.action == "status":
         # 只看一个后端的记录（默认真机 p2，和汇总脚本一样）：在模拟后端上排练过的记录在同一个目录里，不能算成"跑过了"
         done, every = trial.done_trials(spec, a.backend), trial.done_trials(spec)
+        bad = trial.unreadable_records(spec)
         keys = ("started", "strict", "void", "stopped", "placed", "expected_placed")
         rows = []
         for t in spec["trials"]:
-            sums = [json.loads((trial.record_dir(spec["id"]) / n).read_text())["summary"] for n in done[t["id"]]]
+            recs = [json.loads((trial.record_dir(spec["id"]) / n).read_text()) for n in done[t["id"]]]
+            # 和汇总脚本同一条规矩：种子、试验卡和这份规格不一样的记录不算（原来这里照算，"跑过了几次"会比汇总里算数的多）
+            sums = [r["summary"] for r in recs if trial.record_mismatch(spec, r) is None]
             counted = next((s for s in sums if s.get("started") and not s.get("void")), None)     # 算数的那一条：第一条开始了、没作废的
             rows.append(dict(trial=t["id"], disturbance=t["disturbance"]["type"], records=len(sums),
-                             other_backends=len(every[t["id"]]) - len(sums),
+                             other_backends=len([n for n in every[t["id"]] if n not in bad]) - len(recs), other_spec=len(recs) - len(sums),
+                             unreadable=[n for n in bad if n.startswith(t["id"] + "_")],
                              counted=counted and {k: counted.get(k) for k in keys}, last=sums[-1] and {k: sums[-1].get(k) for k in keys} if sums else None))
-        return emit(dict(spec=spec["id"], backend=a.backend, done=sum(bool(r["counted"]) for r in rows), of=len(rows), trials=rows))
+        if bad:
+            print(f"这些记录文件读不出来（不完整？），没有算进去，要人看一下：{' '.join(bad)}", file=sys.stderr)
+        return emit(dict(spec=spec["id"], backend=a.backend, done=sum(bool(r["counted"]) for r in rows), of=len(rows), unreadable=bad, trials=rows))
     if a.action == "look":
         # 只拍照、读姿态，不动机械臂。真机上照样要本人放行（硬规则 1），不要 --allow-motion
         name = config.backend_name()
@@ -397,11 +403,20 @@ def cmd_bridge(a) -> None:
     if a.action == "stop":
         bridge.bridge_dir().mkdir(parents=True, exist_ok=True)
         bridge.stop_file().write_text(datetime.now().isoformat(timespec="seconds"))
-        return emit(dict(ok=True, stop_file=str(bridge.stop_file()), note="桥接不再发会动的命令；正在走的一条会停在当前读数。撤掉：rt bridge clear"))
+        return emit(dict(ok=True, stop_file=str(bridge.stop_file()),
+                         note="桥接不再发会动的命令；正在走的一条（move、park、张爪、合爪）在下一个周期停在当前读数，最多几十毫秒。撤掉：rt bridge clear"))
     if a.action == "clear":
         bridge.stop_file().unlink(missing_ok=True)
-        return emit(dict(ok=True, stop_file=None))
-    emit(dict(ok=True, session=bridge.session_state(), stop_file=bridge.stop_file().exists(), limits=bridge.limits(real=True), repo=str(config.REPO),
+        # 试验运行器被杀以后留下的登记也在这里撤（登记的进程还在的不动：那次试验还在跑）
+        lease = bridge.lease_state()
+        return emit(dict(ok=True, stop_file=None, runner_lease="removed" if bridge.drop_lease(only_dead=True) else "kept" if lease["held"] else None,
+                         note="上一次试验的脚本要是还有进程留着，它们带的是那次试验的记号，发的命令仍然被拒绝（trial_over）；要清干净就把它们杀掉"))
+    try:
+        lim = dict(limits=bridge.limits(real=True))
+    except SystemExit as e:
+        # machine.yaml 写错了的时候也要看得到时段和停止文件：这是改文件时唯一能查状态的命令
+        lim = dict(limits=None, limits_error=str(e.code))
+    emit(dict(ok=True, session=bridge.session_state(), stop_file=bridge.stop_file().exists(), runner_lease=bridge.lease_state(), **lim, repo=str(config.REPO),
               log=str(bridge.bridge_dir() / "commands.jsonl")))
 
 

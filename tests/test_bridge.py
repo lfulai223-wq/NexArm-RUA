@@ -36,6 +36,15 @@ def b(monkeypatch, sandbox):
     return br
 
 
+def restore_signals():
+    """bridge.main / die_with_parent 在测试进程里装过转发信号的处理函数：还原，别带到后面的测试里。"""
+    import signal
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+
 def written(log) -> list[list[int]]:
     return [[int(v) for v in ln.split()[2:]] for ln in log.read_text().splitlines() if ln.split()[1] == "w"]
 
@@ -483,9 +492,121 @@ def test_every_command_is_logged_including_refusals_and_the_cli_prints_json(b, c
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["joints"][0] == PARK[0] + 30
     assert bridge.main(["move", str(PARK[0]), str(LIMITS[1][0] - 1), *map(str, PARK[2:])]) == 1          # 被拒绝：退出码 1，脚本里能分出来
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1])["refused"] == "target_out_of_limits"
-    rows = [json.loads(ln) for ln in (bridge.bridge_dir() / "commands.jsonl").read_text().splitlines()]
+    every = [json.loads(ln) for ln in (bridge.bridge_dir() / "commands.jsonl").read_text().splitlines()]
+    rows = [r for r in every if "cmd" in r]
+    issued = [r for r in every if r.get("event") == "issued"]                 # 发给启动器之前先记一行，结果行带同一个 id；被拒绝的没有这一行
+    assert [r["name"] for r in issued] == ["move", "move", "state", "move"] and [r["id"] for r in issued] == [r["id"] for r in rows]
     assert [(r["cmd"], r["result"]["ok"]) for r in rows] == [("move", True), ("move", False), ("state", True), ("move", False)]
     assert rows[1]["result"]["refused"] == "delta_too_large" and all(r["backend"] == "p2fake" and r["t"] > 0 for r in rows)
+
+
+def test_refusals_and_mistakes_that_never_reach_the_launcher_are_logged_and_answered_in_json_too(b, capsys, monkeypatch, tmp_path):
+    """预先登记里 A 组的命令数、被拒绝数是从这份日志里数的，说明里写的是"每条命令打一行 JSON"。第三轮审查：还没到启动器就拒绝的、
+    用法写错的、桥接自己起不来的，原来既不进日志、也不打 JSON（argparse 的用法文字、退出码 2）。"""
+    log = bridge.bridge_dir() / "commands.jsonl"
+
+    def rows():
+        return [r for r in (json.loads(ln) for ln in log.read_text().splitlines()) if "cmd" in r] if log.exists() else []
+
+    assert b.photo("stand", "../escape.jpg", base=tmp_path)["refused"] == "bad_path" and b.photo("side", "a.jpg", base=tmp_path)["refused"] == "bad_camera"
+    assert b.move([1, 2, 3])["refused"] == "bad_target" and b.grip("squeeze")["refused"] == "bad_action"
+    assert [(r["cmd"], r["result"]["refused"]) for r in rows()] == [("photo_stand", "bad_path"), ("photo", "bad_camera"), ("move", "bad_target"), ("grip", "bad_action")]
+    capsys.readouterr()
+    for argv, code in ((["move", "1", "2", "3"], "usage"), (["grip", "squeeze"], "usage"), (["photo", "side", "a.jpg"], "usage"), ([], "usage")):
+        assert bridge.main(argv) == 1                                            # 退出码 1（原来是 argparse 的 2）
+        out = capsys.readouterr().out.strip().splitlines()
+        assert len(out) == 1 and json.loads(out[0])["refused"] == code and rows()[-1]["cmd"] == code and rows()[-1]["words"] == argv
+    assert b.park(dry_run=True)["ok"] and b.park()["ok"] and b.move(PARK, dry_run=True)["ok"]
+    assert [(r["cmd"], r.get("dry_run", False)) for r in rows()[-3:]] == [("park", True), ("park", False), ("move", True)]       # 停放记成 park，只问路线的标出来
+    monkeypatch.setenv("RT_BACKEND", "mock")                                    # 桥接自己起不来：一样是一行 JSON、一行日志
+    assert bridge.main(["state"]) == 1
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out["refused"] == "setup" and "只接真机" in out["error"] and rows()[-1]["cmd"] == "setup"
+    monkeypatch.setenv("RT_BACKEND", "p2fake")
+    monkeypatch.setenv(bridge.CALLER_ENV, "1")                                  # ./nxb 带进来的进程号已经不是父进程：叫起它的进程没了
+    assert bridge.main(["state"]) == 1 and json.loads(capsys.readouterr().out.strip().splitlines()[-1])["refused"] == "parent_gone"
+    monkeypatch.setenv(bridge.CALLER_ENV, str(__import__("os").getppid()))
+    assert bridge.die_with_parent() is True
+    restore_signals()
+
+
+def test_the_bridge_passes_an_interrupt_on_to_the_launcher_and_waits_for_it(tmp_path):
+    """桥接收到 SIGINT（叫起它的进程没了）：转给正在跑的启动器、接着等它停好。原来 Python 等 0.25 秒就把启动器直接杀掉，
+    启动器从头到尾收不到 SIGINT，停不到当前读数上（第三轮审查在假硬件上复现过）。启动器那边：第一次 SIGINT 打断，之后的不理。"""
+    import os
+    import subprocess
+    import sys
+
+    child = ("import sys, time\nfrom nexarm_rt.backends.p2_launch import die_with_parent\ndie_with_parent()\nn = 0\n"
+             "print('ready', flush=True)\n"
+             "try:\n    time.sleep(30)\nexcept KeyboardInterrupt:\n    n += 1\n"
+             "t = time.time()\nwhile time.time() - t < 1.0:\n    time.sleep(0.05)\n"            # 停在当前读数那一下：第二次 SIGINT 不能打断它
+             "print('held', n, flush=True)\n")
+    parent = ("import os, signal, subprocess, sys, time\nfrom nexarm_rt import bridge\nassert bridge.die_with_parent()\n"
+              f"p = subprocess.Popen([sys.executable, '-c', {child!r}], stdout=subprocess.PIPE, text=True)\n"
+              "assert p.stdout.readline().strip() == 'ready'\n"
+              "os.kill(os.getpid(), signal.SIGINT)\ntime.sleep(0.2)\nos.kill(os.getpid(), signal.SIGINT)\n"       # 两次：桥接转两次，启动器只认第一次
+              "out, _ = p.communicate(timeout=20)\nprint(out.strip(), p.returncode, flush=True)\n"
+              "try:\n    os.kill(os.getpid(), signal.SIGINT)\n    time.sleep(1)\n    print('no interrupt')\n"
+              "except KeyboardInterrupt:\n    print('interrupted alone')\n")
+    done = subprocess.run([sys.executable, "-c", parent], env={**os.environ, "PYTHONPATH": str(config.REPO / "src")}, capture_output=True, text=True, timeout=60)
+    assert done.stdout.split("\n")[:2] == ["held 1 0", "interrupted alone"], (done.stdout, done.stderr[-600:])       # 没有启动器在跑时照常中断
+
+
+def test_stop_file_appearing_while_the_gripper_moves_stops_it_too(tmp_path):
+    """第三轮审查：停止文件在合爪、张爪途中放下去原来不起作用，夹爪接着合最多约 2.5 秒。不给 stop_file（B 组的合爪）一切照旧。"""
+    from nexarm_rt.backends import p2_launch
+
+    stop = tmp_path / "STOP"
+    rec = dict(out=[], writes=[], state={})
+
+    class Arm:
+        def __init__(self):
+            self.cmd, self.pos = [*PARK, OPEN], [*PARK, OPEN]
+            self.port = types.SimpleNamespace(write_positions=self.write)
+
+        def write(self, c):
+            rec["writes"].append(list(c))
+            self.pos = [int(v) for v in c]
+            if len(rec["writes"]) == 3 and rec.get("drop"):
+                stop.write_text("x")                                        # 本人这时放了停止文件
+
+        def read(self):
+            return list(self.pos)
+
+        def follow(self, rows, monitor=None, clip=True):
+            for i, row in enumerate(rows):
+                self.write([int(round(v)) for v in row])
+                if monitor is not None and monitor(i, self.pos):
+                    return self.read(), i
+            return self.read(), None
+
+        def close(self):
+            pass
+
+    robot = types.SimpleNamespace(Arm=Arm, MotionFault=RuntimeError, traj=types.SimpleNamespace(RATE=50.0), out=lambda **kw: rec["out"].append(kw),
+                                  GRIP_MAX=2100, HOLD_MAX=2050, GRIP_OPEN=1200, _quick_read=lambda arm: arm.read(),
+                                  load_state=lambda: dict(rec["state"]), save_state=lambda st: rec.update(state=st))
+    rec["drop"] = True
+    p2_launch.rtgrip(robot, stop)
+    r = rec["out"][-1]
+    assert not r["ok"] and r["stopped"] == "stop_file" and len(rec["writes"]) == 4 and rec["writes"][-1][5] == r["gripper"] < 1300      # 第 4 次写 = 停在读数
+    assert rec["writes"][-1][:5] == PARK and rec["state"]["grip_cmd"] == r["gripper"]
+    stop.unlink()
+    rec.update(writes=[], drop=False)
+    p2_launch.rtgrip(robot, None)                                           # 不带停止文件：合到底（夹空），和原来一样
+    assert rec["out"][-1]["ok"] and rec["out"][-1]["holding"] is False and rec["writes"][-1][5] >= 2050
+    rec.update(writes=[], drop=True)
+    start = Arm.__init__
+
+    def closed(self):
+        start(self)
+        self.cmd, self.pos = [*PARK, 2000], [*PARK, 2000]
+
+    Arm.__init__ = closed
+    p2_launch.rtjopen(robot, stop)
+    r = rec["out"][-1]
+    assert not r["ok"] and r["stopped"] == "stop_file" and r["row"] == 2 and 1200 < r["gripper"] < 2000 and r["joints"] == PARK
 
 
 def test_agent_workspace_has_the_brief_the_teach_table_and_an_entry_that_sets_no_hardware_switch(b, tmp_path, monkeypatch, capsys):
@@ -563,13 +684,120 @@ def test_agent_workspace_has_the_brief_the_teach_table_and_an_entry_that_sets_no
         (Path(cmd[-1]) / "bin").mkdir(parents=True)
         return subprocess.CompletedProcess(cmd, 0)
 
+    real_run = subprocess.run
     monkeypatch.setattr(setup2.subprocess, "run", offline)
-    with pytest.raises(SystemExit, match="没建成"):
+    with pytest.raises(setup2.VenvFailed, match="没建成"):
         setup2.make_venv(tmp_path / "half")
     assert not (tmp_path / "half" / ".venv").exists()
+    # 第三轮审查：.venv 整个没了（手删的、上面那种失败删的）以后重建，旧的 ./py 不能留着指向一个不存在的解释器
+    monkeypatch.setattr(subprocess, "run", real_run)
+    monkeypatch.setattr(setup, "python_has_libs", lambda exe: True)
+    (dest / ".venv/bin").mkdir(parents=True, exist_ok=True)
+    (dest / ".venv/bin/python").write_text("#!/bin/sh\n")
+    assert setup.main(["--dest", str(dest), "--force"]) == 0 and (dest / "py").exists()
+    __import__("shutil").rmtree(dest / ".venv")
+    assert setup.main(["--dest", str(dest), "--force"]) == 0 and not (dest / "py").exists()
+    # --force --venv 装不上：别的文件照样按"没有 ./py"重写一遍再报错，不留着上一次那份写着"有 ./py"的说明和权限配置
+    (dest / ".venv/bin").mkdir(parents=True)
+    (dest / ".venv/bin/python").write_text("#!/bin/sh\n")
+    assert setup.main(["--dest", str(dest), "--force"]) == 0 and "`./py`" in (dest / "CLAUDE.md").read_text()
+
+    def fails(d):
+        __import__("shutil").rmtree(d / ".venv")
+        raise setup.VenvFailed("A 组自己的 Python 环境没建成（没联网）")
+
+    monkeypatch.setattr(setup, "make_venv", fails)
+    capsys.readouterr()
+    with pytest.raises(SystemExit, match="没建成"):
+        setup.main(["--dest", str(dest), "--force", "--venv"])
+    last = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    st = json.loads((dest / ".claude/settings.json").read_text())["permissions"]
+    assert last["ok"] is False and not (dest / "py").exists() and "`./py`" not in (dest / "CLAUDE.md").read_text() and "Bash(./py:*)" not in st["allow"]
+    # 这个仓库（和工作树）、项目一二的 Claude Code 会话记录和记忆也不给读：~/.claude/projects/<路径换成横线> 下面
+    home = str(Path.home()).lstrip("/")
+    enc = lambda p: __import__("re").sub(r"[^A-Za-z0-9]", "-", str(p))       # 整条路径换成横线（第四轮审查：原来只按目录名通配，别的项目名字里带这几个字的也被挡）
+    p2_root = Path(config.machine()["p2"]["root"]).expanduser()
+    assert f"Read(//{home}/.claude/projects/{enc(main)}*/**)" in st["deny"] and f"Read(//{home}/.claude/projects/{enc(p2_root)}*/**)" in st["deny"]
+    man = json.loads((dest / "MANIFEST.json").read_text())["transcripts_denied"]
+    assert str(main) in man["covered"] and all(not p.isascii() for p in man["uncovered"]) and "globs" not in man      # 路径里有汉字的不猜怎么换，列出来
+    assert not any("projects" in r for r in st["deny"] if r.startswith("Bash("))          # 不把 projects 这种常见的词加进按字样拒绝的命令里
+    assert 'NXB_CALLER_PID="$PPID"' in (dest / "nxb").read_text()                         # 入口把叫起它的进程号带进来
 
 
 def test_the_bridge_does_not_reach_into_the_skill_layer():
     src = (config.REPO / "src/nexarm_rt/bridge.py").read_text()
     for name in ("skills", "executor", "verify", "queue", "trial", "tasklayer", "register", "strategy"):
         assert f"import {name}" not in src and f".{name} " not in src and f"from .{name}" not in src, name
+
+
+# ---------- 第四轮审查（2026-12-10）----------
+
+def test_a_command_cut_short_by_an_interrupt_is_interrupted_not_a_fault(b):
+    """试验到点、叫起它的进程没了、agent 自己套的超时：桥接把中断转给启动器，启动器没来得及给结果时原来记成 fault（多算一次故障）。"""
+    real = b.be._cmd
+
+    def cut(*w, flags=(), **k):
+        bridge._NOW["cut"] = True                                           # 等启动器的时候转过一次中断
+        return dict(ok=False, _no_result=True, error="命令没有返回 JSON")
+
+    b.be._cmd = cut
+    res = b.grip("close")
+    assert res["stopped"] == "interrupted" and "fault" not in res
+    b.be._cmd = lambda *w, flags=(), **k: dict(ok=False, _no_result=True, error="命令没有返回 JSON")
+    assert b.grip("close")["fault"] == "no_result"                          # 没有中断过：照旧是故障
+    b.be._cmd = real
+
+
+def test_sigterm_and_sighup_are_forwarded_like_sigint(tmp_path):
+    """agent 给 ./nxb 套的 timeout 默认发 SIGTERM，终端关掉是 SIGHUP：原来桥接直接死掉，启动器接着走完。"""
+    import os
+    import subprocess
+    import sys
+
+    child = ("import time\nfrom nexarm_rt.backends.p2_launch import die_with_parent\ndie_with_parent()\n"
+             "print('ready', flush=True)\n"
+             "try:\n    time.sleep(30)\n    print('ran on', flush=True)\nexcept KeyboardInterrupt:\n    print('held', flush=True)\n")
+    for sig in ("SIGTERM", "SIGHUP"):
+        parent = ("import os, signal, subprocess, sys\nfrom nexarm_rt import bridge\nassert bridge.die_with_parent()\n"
+                  f"p = subprocess.Popen([sys.executable, '-c', {child!r}], stdout=subprocess.PIPE, text=True)\n"
+                  "assert p.stdout.readline().strip() == 'ready'\n"
+                  f"os.kill(os.getpid(), signal.{sig})\n"
+                  "out, _ = p.communicate(timeout=20)\nprint(out.strip(), flush=True)\n")
+        done = subprocess.run([sys.executable, "-c", parent], env={**os.environ, "PYTHONPATH": str(config.REPO / "src")}, capture_output=True, text=True, timeout=60)
+        assert done.stdout.strip() == "held", (sig, done.stdout, done.stderr[-600:])
+
+
+def test_a_command_from_a_finished_trial_or_from_outside_a_running_one_is_refused(monkeypatch, sandbox):
+    """试验的记号：运行器放进脚本环境里，桥接只认现在这次试验的。上一次试验留下的进程（setsid 脱离了会话的、运行器被杀以后还活着的）
+    带的是旧记号，登记撤了、clear 了、下一次试验开始了都一样被拒。"""
+    import os
+
+    lim = dict(speed=100.0, max_delta=None, unlimited=True)
+    from nexarm_rt import trial
+
+    monkeypatch.setenv(bridge.TRIAL_ENV, "ext/t01/old")
+    assert bridge.gate(False, True, lim)["refused"] == "trial_over"                       # 没有登记了：那次试验已经结束
+    assert bridge.gate(False, False, lim, serial=False) is None                           # 只拍照的不拦
+    bridge.write_lease(dict(by="rt trial run", trial="t02", token="ext/t02/new", proc=trial._proc_id(os.getpid())))
+    assert bridge.gate(False, True, lim)["refused"] == "trial_over"                       # 下一次试验在跑：旧记号照样拒
+    monkeypatch.setenv(bridge.TRIAL_ENV, "ext/t02/new")
+    assert bridge.gate(False, True, lim) is None                                          # 这次试验的脚本
+    monkeypatch.delenv(bridge.TRIAL_ENV)
+    assert bridge.gate(False, True, lim)["refused"] == "trial_running"                    # 试验在跑，不是它的脚本发的
+    assert bridge.drop_lease(pid=os.getpid()) is True and bridge.gate(False, True, lim) is None
+
+
+def test_setup_keeps_a_py_file_the_agent_wrote_and_names_what_transcripts_it_cannot_cover(tmp_path):
+    import importlib.util
+    from pathlib import Path
+
+    sp = importlib.util.spec_from_file_location("setup_agent_a", config.REPO / "scripts" / "setup_agent_a.py")
+    setup = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(setup)
+    mine, theirs = tmp_path / "py", tmp_path / "py2"
+    mine.write_text(f'#!/bin/sh\n{setup.PY_MARK}\nexec "x" "$@"\n')
+    theirs.write_text("#!/bin/sh\necho my own helper\n")
+    assert setup.py_is_ours(mine) and not setup.py_is_ours(theirs) and not setup.py_is_ours(tmp_path / "none")
+    r = setup.transcript_rules([Path("/home/u/my.repo"), Path("/home/u/机械臂")])
+    assert r["globs"] == ["//" + str(Path.home() / ".claude/projects").lstrip("/") + "/-home-u-my-repo*/**"]
+    assert r["covered"] == ["/home/u/my.repo"] and r["uncovered"] == ["/home/u/机械臂"]      # 换不准的不猜，列出来

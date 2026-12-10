@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import time
+from pathlib import Path
 
 import pytest
 
@@ -114,7 +115,12 @@ def test_look_finds_each_object_without_moving_and_its_use_during_the_eval_is_re
     by = {r["object"]: r for r in out["objects"]}
     assert not out["all_good"] and (by["cup"]["found"], by["cup"]["why_not"]) == (False, "not_found") and by["plush"]["reachable"] is False
     assert json.loads(open(out["file"]).read())["objects"] == out["objects"] and be.arm_state()["pose"] == "park"
-    assert at.analyze(spec, "mock")["looks"] == dict(total=2, during_eval=[])        # 还没有算数的试验：都是之前看的
+    assert at.analyze(spec, "mock")["looks"] == dict(total=2, during_eval=[], unreadable=[])
+    half = trial.record_dir("unit") / "looks" / "look_20990101_000000.json"
+    half.write_text('{"objects": [')                                                 # 写到一半的：汇总照出，列出来（第四轮审查：原来直接出错）
+    res = at.analyze(spec, "mock")
+    assert res["looks"]["total"] == 2 and [Path(x).name for x in res["looks"]["unreadable"]] == [half.name]
+    half.unlink()        # 还没有算数的试验：都是之前看的
     time.sleep(1.05)                                                                 # 时间记到秒：之前看的和试验开始错开
     run(spec, "t01", Person(), tmp_path, monkeypatch)
     time.sleep(1.05)
