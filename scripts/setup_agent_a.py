@@ -88,18 +88,48 @@ def python_has_libs(exe: Path) -> bool:
 
 def make_venv(dest: Path) -> Path:
     """--venv：在 A 组目录里建它自己的 Python 环境（只装 numpy 和 OpenCV，要联网），不用这个仓库的那个（那里面装着这个仓库的代码）。
-    装不上（没联网）就把建了一半的环境删掉、说清楚：留着的话下一次不带 --venv 重建会把一个空环境写成"装了 numpy 和 OpenCV"。"""
+    装不上（没联网）就把建了一半的环境删掉、抛 VenvFailed：留着的话下一次不带 --venv 重建会把一个空环境写成"装了 numpy 和 OpenCV"。
+    调用方接住以后照样把目录里别的文件重写一遍（不带 ./py），最后报错——不然上一次建的说明和权限配置还写着"有 ./py"，后面却没有解释器了。"""
     venv = dest / ".venv"
+    if (venv / "bin/python").exists() and python_has_libs(venv / "bin/python"):
+        return venv / "bin/python"          # 已经有一个能用的：不动它（冻结的脚本可能正靠它），也不用联网
     try:
         subprocess.run([shutil.which("python3") or sys.executable, "-m", "venv", str(venv)], check=True)
         subprocess.run([str(venv / "bin/python"), "-m", "pip", "install", "--quiet", "numpy", "opencv-python-headless"], check=True)
     except (subprocess.CalledProcessError, OSError) as e:
         shutil.rmtree(venv, ignore_errors=True)
-        raise SystemExit(f"A 组自己的 Python 环境没建成（{e}）：要联网装 numpy 和 opencv-python-headless。建了一半的 {venv} 已删掉，联网以后带 --venv 重跑") from None
+        raise VenvFailed(f"A 组自己的 Python 环境没建成（{e}）：要联网装 numpy 和 opencv-python-headless。建了一半的 {venv} 已删掉，联网以后带 --venv 重跑") from None
     if not python_has_libs(venv / "bin/python"):
         shutil.rmtree(venv, ignore_errors=True)
-        raise SystemExit(f"{venv} 建好了但导不进 numpy / OpenCV：已删掉，带 --venv 重跑")
+        raise VenvFailed(f"{venv} 建好了但导不进 numpy / OpenCV：已删掉，带 --venv 重跑")
     return venv / "bin/python"
+
+
+class VenvFailed(Exception):
+    pass
+
+
+PY_MARK = "# 这个目录自己的 Python（numpy、OpenCV）。"
+
+
+def py_is_ours(f: Path) -> bool:
+    """./py 是不是这个脚本自己写的那个外壳（agent 自己也可能有一个叫 py 的文件或目录：那个不删、不盖）。"""
+    try:
+        return f.is_file() and not f.is_symlink() and PY_MARK in f.read_text(errors="replace")[:300]
+    except OSError:
+        return False
+
+
+def transcript_rules(outside: list[Path]) -> dict:
+    """Claude Code 把每个项目的会话记录和记忆存在 ~/.claude/projects/<项目路径> 下面，路径里字母数字以外的字符都换成 -
+    （这台机器上看到的：/ 、. 、空格都是）。这个仓库（和它的工作树）、项目一二的那几个目录里有源码和真机记录的原文，不给读。
+    按整条路径换好以后加 * 通配（工作树、子目录的记录也算）。路径里有非 ASCII 字符的不知道会换成什么，不猜：列在 uncovered 里，写进 MANIFEST。"""
+    import re
+
+    base = str(Path.home() / ".claude" / "projects").lstrip("/")
+    ok = sorted({str(p) for p in outside if str(p).isascii()})
+    return dict(globs=[f"//{base}/{re.sub(r'[^A-Za-z0-9]', '-', p)}*/**" for p in ok], covered=ok,
+                uncovered=sorted({str(p) for p in outside if not str(p).isascii()}))
 
 
 def deny_words(outside: list[Path]) -> list[str]:
@@ -114,6 +144,7 @@ def settings(dest: Path, own_python: bool = False) -> dict:
     有没有绕过 ./nxb（docs/eval-plan.md 第 4 节）。"""
     outside = outside_dirs()
     deny = [f"{tool}(//{str(p).lstrip('/')}/**)" for p in outside for tool in ("Read", "Edit")]
+    deny += [f"{tool}({g})" for g in transcript_rules(outside)["globs"] for tool in ("Read", "Edit")]
     # 命令里出现这些路径或名字就拒绝：这个仓库的解释器和 rt（路径都在仓库里）、启动器、项目一二。./nxb 自己不含这些字样，照常放行。
     # 规则的写法 2026-12-10 对着 Claude Code 的权限文档查过：Bash 规则里 * 可以在任何位置、按整条命令的文字匹配；deny 先于 allow；
     # //路径 是绝对路径；写文件归 Edit 规则管（Write(路径) 不起作用，所以不写）。文档也写明这是按文字匹配，不是安全边界
@@ -170,14 +201,26 @@ def main(argv=None) -> int:
             missing.append(name)
     has = python3_has()
     warn = []
-    own = make_venv(dest) if a.venv else (dest / ".venv/bin/python" if (dest / ".venv/bin/python").exists() else None)
+    venv_error = None
+    try:
+        own = make_venv(dest) if a.venv else (dest / ".venv/bin/python" if (dest / ".venv/bin/python").exists() else None)
+    except VenvFailed as e:
+        own, venv_error = None, str(e)
+        warn.append(venv_error)
     if own and not a.venv and not python_has_libs(own):
         # 上一次 --venv 建到一半留下的空环境：不把它写成"装了 numpy 和 OpenCV"
         warn.append(f"{own} 在，但导不进 numpy / OpenCV（上次 --venv 没装完？）：没有给 A 组用。要用就联网带 --venv 重建")
         own = None
-        (dest / "py").unlink(missing_ok=True)
+    theirs = ((dest / "py").exists() or (dest / "py").is_symlink()) and not py_is_ours(dest / "py")
+    if theirs:
+        # agent 自己有一个叫 py 的文件或目录：不删、不盖（--force 说的就是 agent 自己写的文件不动）。那就不给 ./py
+        if own:
+            warn.append(f"{dest / 'py'} 不是这个脚本写的（agent 自己的？）：没有动它，所以没有给 ./py。要用这个目录自己的 Python，先把它改个名再重建")
+        own = None
+    elif not own:
+        (dest / "py").unlink(missing_ok=True)       # 没有可用的环境就不留 ./py：.venv 被删掉以后旧的 ./py 还指着一个不存在的解释器（第三轮审查复现过）
     if own:
-        (dest / "py").write_text(f'#!/bin/sh\n# 这个目录自己的 Python（numpy、OpenCV）。\nexec "{own}" "$@"\n')
+        (dest / "py").write_text(f'#!/bin/sh\n{PY_MARK}\nexec "{own}" "$@"\n')
         (dest / "py").chmod((dest / "py").stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
         files["py"] = None
     lib = lambda ok: "有" if ok else "没有"      # noqa: E731
@@ -190,7 +233,9 @@ def main(argv=None) -> int:
     py = Path(sys.executable)
     # 入口脚本不设 RT_ALLOW_HARDWARE、RT_BACKEND：这两个由本人在启动 A 组会话的那条命令前面给（CLAUDE.md"常用命令"下面的规矩）。
     # -P：不把当前目录放进 sys.path。不然 agent 在自己目录里存一个叫 signal.py、queue.py 的文件，桥接进程就会把它当标准库导进来
-    (dest / "nxb").write_text(f'#!/bin/sh\n# NexArm 从臂的关节级桥接（评测用）。用法见 CLAUDE.md。\nexec env PYTHONPATH="{REPO / "src"}" "{py}" -P -m nexarm_rt.bridge "$@"\n')
+    # NXB_CALLER_PID：叫起 ./nxb 的那个进程（sh 的 $PPID）。桥接设好"它没了就停"以后核对一遍，对不上（它在那之前就没了）就拒绝
+    (dest / "nxb").write_text(f'#!/bin/sh\n# NexArm 从臂的关节级桥接（评测用）。用法见 CLAUDE.md。\n'
+                              f'exec env NXB_CALLER_PID="$PPID" PYTHONPATH="{REPO / "src"}" "{py}" -P -m nexarm_rt.bridge "$@"\n')
     (dest / "nxb").chmod((dest / "nxb").stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
     (dest / ".claude" / "settings.json").write_text(json.dumps(settings(dest, bool(own)), ensure_ascii=False, indent=1) + "\n")
     files.update({"CLAUDE.md": None, "nxb": None, ".claude/settings.json": None})
@@ -202,10 +247,14 @@ def main(argv=None) -> int:
                     "两边不是同一个目录时桥接看不到评测时段（一律拒绝）。真机评测前合并进主检出，从那里重建一次（--force）。")
     man = dict(made=datetime.now().isoformat(timespec="seconds"), repo=str(REPO), runs=str(REPO / "runs"), repo_commit=head, dest=str(dest), files=files,
                missing=missing, python3=has, own_python=str(own) if own else None, warnings=warn,
+               transcripts_denied={k: v for k, v in transcript_rules(outside_dirs()).items() if k != "globs"},
                not_given=["这个仓库的 src/、libraries/、runs/、docs/", "项目二的代码和别的标定文件", "物体登记、抓取策略、验证器"])
     (dest / "MANIFEST.json").write_text(json.dumps(man, ensure_ascii=False, indent=1) + "\n")
-    print(json.dumps(dict(ok=True, dest=str(dest), files=sorted(files), missing=missing, python3=has, own_python=str(own) if own else None, warnings=warn),
-                     ensure_ascii=False))
+    print(json.dumps(dict(ok=venv_error is None, dest=str(dest), files=sorted(files), missing=missing, python3=has, own_python=str(own) if own else None,
+                          warnings=warn, **({"error": venv_error} if venv_error else {})), ensure_ascii=False))
+    if venv_error:
+        # 别的文件都重写过了（说明和权限配置里不再有 ./py）；--venv 要的环境没建成，所以照样算失败
+        raise SystemExit(venv_error + "\n目录里别的文件已经按\"没有 ./py\"重写过。")
     return 0
 
 

@@ -1071,8 +1071,9 @@ def rtgrip_full(robot) -> None:
         arm.close()
 
 
-def rtgrip(robot) -> None:
+def rtgrip(robot, stop_file: Path | None = None) -> None:
     """合爪合到"刚好夹住"为止（没有示范的姿态用；本人 2026-12-06 定的"有限的、固定的力"）。
+    stop_file（只有桥接发的带）：合的过程中每一步看一眼，在了就把夹爪停在当前读数、报 stopped。不给就和原来一模一样。
 
     指令每 60 ms 加 20 计数；读数落后指令超过 25 就停 0.15 秒再读一次，还落后这么多才算顶住（匀速合的时候读数本来就落后）。
     顶住后最终指令 = 读数 + 30（示范时本人合到落后 40，立着自动抓成功那次落后 30）。一路没顶住、合到项目二的"夹住"读数上限（HOLD_MAX）就是夹空，
@@ -1086,6 +1087,8 @@ def rtgrip(robot) -> None:
         cur = arm.read()
         hold = [int(v) for v in arm.cmd[:5]]
         c, r, contact = int(cur[5]), int(cur[5]), False
+        if stop_file is not None:
+            return _rtgrip_stoppable(robot, arm, stop_file, hold, c)
         while c < robot.GRIP_MAX and r < robot.HOLD_MAX:
             c = min(c + g["step"], int(robot.GRIP_MAX))
             arm.port.write_positions([*hold, c])
@@ -1111,6 +1114,57 @@ def rtgrip(robot) -> None:
                   contact_reading=r if contact else None, squeeze=int(final - p[5]))
     finally:
         arm.close()
+
+
+def _rtgrip_stoppable(robot, arm, stop_file: Path, hold: list[int], c: int) -> None:
+    """桥接发的合爪：和 rtgrip 同一个合法，多两件事——每一步看停止文件；被打断（试验到点、叫起它的进程没了）时把夹爪停在当前读数、
+    给出一个不带 fault 的结果再退出。B 组的合爪不走这里（不带停止文件），一行都没变。"""
+    import time
+
+    g = GRIP_GUARD
+    r, contact, why = c, False, None
+    try:
+        while c < robot.GRIP_MAX and r < robot.HOLD_MAX:
+            if stop_requested(stop_file):
+                why = "stop_file"
+                break
+            c = min(c + g["step"], int(robot.GRIP_MAX))
+            arm.port.write_positions([*hold, c])
+            time.sleep(g["period"])
+            r = int(robot._quick_read(arm)[5])
+            if c - r > g["lead"]:
+                time.sleep(g["settle"])
+                r = int(robot._quick_read(arm)[5])
+                if c - r > g["lead"]:
+                    contact = True
+                    break
+    except KeyboardInterrupt:
+        why = "interrupted"
+    if why:
+        # 夹爪不再合，停在当前读数。原来合爪不看停止文件，会接着合最多约 2.5 秒；被打断时启动器直接带着回溯退出、夹爪留在最后一步的指令上，
+        # 桥接把它记成一次故障（第三、四轮审查复现过）
+        arm.port.write_positions([*hold, r])
+        arm.cmd = [*hold, r]
+        st = robot.load_state()
+        st["grip_cmd"] = int(r)
+        robot.save_state(st)
+        robot.out(ok=False, stopped=why, judged=False, gripper=int(r), command=int(r),
+                  error=(f"合到一半看到停止文件（{stop_file}）" if why == "stop_file" else "合到一半被打断") + "，夹爪停在当前读数、保持力矩")
+        if why == "interrupted":
+            raise KeyboardInterrupt
+        return
+    final = min(r + g["squeeze"], int(robot.GRIP_MAX)) if contact else c
+    arm.port.write_positions([*hold, final])
+    arm.cmd = [*hold, final]
+    time.sleep(0.4)
+    p = arm.read()
+    st = robot.load_state()
+    st["grip_cmd"] = int(final)
+    if contact and p[5] < robot.HOLD_MAX:
+        st["phase"] = "grasp"
+    robot.save_state(st)
+    robot.out(ok=True, holding=bool(contact and p[5] < robot.HOLD_MAX), judged=True, gripper=int(p[5]), command=int(final),
+              contact_reading=r if contact else None, squeeze=int(final - p[5]))
 
 
 # 从停放位附近慢速走回停放位（rt capture park）。本人 2026-12-10 03:1x 问"就不能通过命令回到起始状态吗"、选了"写，500 计数以内"。
@@ -1292,21 +1346,27 @@ def jmove_rows(far: float, speed: float, rate: float) -> int:
 def die_with_parent(parent_pid: int | None = None) -> bool:
     """发这条命令的进程（桥接）没了，这个进程就收到 SIGINT：项目二的 follow 接住它，停在当前读数。只有桥接发的命令带
     （--die-with-parent）：裸 agent 自己给命令套了超时、或者试验到点被杀的时候，机械臂不该接着把这一条走完。
-    先把 SIGINT 恢复成默认处理：不带作业控制的 shell 里后台起的命令（脚本里 ./nxb … &）SIGINT 是被忽略的，这个设置一路传到这里，
-    那样信号来了也白来（审查复现过）。parent_pid 给了就在设好以后核对一遍：对不上说明桥接在这之前已经没了，返回 False，调用方拒绝。"""
+    不带作业控制的 shell 里后台起的命令（脚本里 ./nxb … &）SIGINT 是被忽略的，这个设置一路传到这里，那样信号来了也白来（审查复现过），
+    所以这里总是装上自己的处理：第一次 SIGINT 照常打断，之后的不理——桥接会把它收到的 SIGINT 转过来，试验到点时又是逐个进程发的，
+    同一次停下可能来两次，第二次不能把"停在当前读数"那一下写打断。parent_pid 给了就在设好以后核对一遍：对不上说明桥接在这之前已经没了，
+    返回 False，调用方拒绝。"""
     import ctypes
     import signal
 
+    def once(_signum, _frame):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        raise KeyboardInterrupt
+
     try:
-        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGINT, once)
         ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, int(signal.SIGINT), 0, 0, 0)       # 1 = PR_SET_PDEATHSIG
     except (OSError, AttributeError, ValueError):
         pass
     return parent_pid is None or os.getppid() == parent_pid
 
 
-def rtjopen(robot) -> None:
-    """桥接的张开：只有夹爪走到张开，手臂五个关节保持现在的指令，一个计数都不动。
+def rtjopen(robot, stop_file: Path | None = None) -> None:
+    """桥接的张开：只有夹爪走到张开，手臂五个关节保持现在的指令，一个计数都不动。走的时候每个周期看一眼停止文件，在了就停在当前读数。
     不用项目二的 grip open：它用 Arm.move（目标先夹到软限位），手臂读数在软限位外时会把那个关节以最高 800 计数/秒拉到限位上
     （2026-12-10 审查在假硬件上复现：肩 2600 → 2080）。夹爪的速度照项目二（800 计数/秒），桥接的限速管的是手臂关节。"""
     import time
@@ -1321,9 +1381,16 @@ def rtjopen(robot) -> None:
         g0, g1 = float(arm.cmd[5]), float(robot.GRIP_OPEN)
         n = jmove_rows(abs(g1 - g0), 800.0, robot.traj.RATE)
         rows = np.array([[*hold, g0 + (g1 - g0) * k / n] for k in range(1, n + 1)], float)
-        arm.follow(rows, clip=False)
+        _, stopped_at = arm.follow(rows, monitor=lambda _i, _reading: stop_requested(stop_file), clip=False)
         time.sleep(0.4)
         p = [int(v) for v in arm.read()]
+        if stopped_at is not None:
+            # 记下夹爪现在的位置：不记的话状态里还是合爪时的指令，下一条开串口的命令（哪怕只是读状态）会把夹爪往回合（第四轮审查复现过）
+            st = robot.load_state()
+            st["grip_cmd"] = int(p[5])
+            robot.save_state(st)
+            return robot.out(ok=False, stopped="stop_file", row=int(stopped_at), gripper=p[5], joints=p[:5],
+                             error=f"张到一半看到停止文件（{stop_file}），停在当前读数、保持力矩。由本人删掉它才能继续")
         st = robot.load_state()
         st.pop("grip_cmd", None)
         robot.save_state(st)
@@ -1334,6 +1401,17 @@ def rtjopen(robot) -> None:
         robot.out(ok=False, fault="connection", error=f"串口断了（{e}）。夹爪张没张开不知道，要人处理")
     except RuntimeError as e:
         robot.out(ok=False, fault=unreadable_kind(e), error=f"{e}。夹爪张没张开不知道，要人处理")
+    except KeyboardInterrupt:
+        # 被打断（试验到点、叫起它的进程没了）：项目二的 follow 已经停在当前读数。给一个不带 fault 的结果，记下夹爪现在的位置
+        if arm is not None:
+            try:
+                st = robot.load_state()
+                st["grip_cmd"] = int(arm.cmd[5]) if getattr(arm, "last", None) is None else int(arm.last[5])
+                robot.save_state(st)
+            except Exception:       # noqa: BLE001
+                pass
+        robot.out(ok=False, stopped="interrupted", error="张到一半被打断，停在当前读数、保持力矩")
+        raise
     finally:
         if arm is not None:
             arm.close()
@@ -1421,7 +1499,7 @@ def rtjmove(robot, mode: str, target: str, max_delta: int | None, speed: float, 
         cut = isinstance(e, KeyboardInterrupt)
         # 读不到从臂（开串口时、动之前、到位以后）：带 fault，试验才会停下等人。被打断（发命令的进程没了、Ctrl-C）不是故障，不带
         robot.out(ok=False, moved="unknown" if started else False, last_command=None if arm is None else [int(v) for v in arm.cmd],
-                  **({} if cut else {"fault": unreadable_kind(e)}),
+                  **({"stopped": "interrupted"} if cut else {"fault": unreadable_kind(e)}),
                   error=("被打断" if cut else str(e)) + "。" + ("已经开始走，现在停在哪不知道：要人处理" if started else "还没开始走"))
         if cut:
             raise
@@ -1536,7 +1614,7 @@ def main() -> None:
     ap.add_argument("--jmove-no-delta-limit", action="store_true",
                     help="rtjmove：每条命令的变化量不设上限（本人 2026-12-10 定；machine.yaml 的 bridge.max_delta_counts: unlimited）。和 --jmove-max-delta 只能给一个")
     ap.add_argument("--jmove-speed", type=float, default=JMOVE_V_HARD, help=f"rtjmove：速度（计数/秒，按动得最多的关节），不超过 {JMOVE_V_HARD}")
-    ap.add_argument("--stop-file", help="这个文件在就不走（rtjmove、桥接发的合爪张爪）；走到一半出现就停在当前读数")
+    ap.add_argument("--stop-file", help="这个文件在就不走（rtjmove、桥接发的合爪张爪、读状态）；rtjmove、rtjopen、rtgrip 做到一半出现就停在当前读数")
     ap.add_argument("--port-lock", help="从臂串口的独占锁文件：给了就先占锁，占不到就拒绝")
     ap.add_argument("--die-with-parent", action="store_true", help="发命令的进程没了就停在当前读数（桥接发的命令带）")
     ap.add_argument("--parent-pid", type=int, help="和 --die-with-parent 一起：发命令的进程号。设好以后父进程已经不是它了就拒绝")
@@ -1686,7 +1764,7 @@ def main() -> None:
     if words[0] == "rtguard":
         return rtguard(robot, words[1], a.touch_step, a.touch_max, a.touch_push_stop, a.guard_stay, a.guard_lift, a.guard_speed)
     if words[0] == "rtgrip":
-        return rtgrip_full(robot) if a.grip_full else rtgrip(robot)
+        return rtgrip_full(robot) if a.grip_full else rtgrip(robot, stop_file)
     if words[0] == "rtaim":
         return rtaim(robot, *words[1:4])
     if words[0] == "rtshift":
@@ -1700,7 +1778,7 @@ def main() -> None:
     if words[0] == "rtjstate":
         return rtjstate(robot, stop_file)
     if words[0] == "rtjopen":
-        return rtjopen(robot)
+        return rtjopen(robot, stop_file)
     if words[0] == "rtjmove":
         return rtjmove(robot, *(words[1:3] + ["", ""])[:2], a.jmove_max_delta, a.jmove_speed, stop_file, a.jmove_no_delta_limit)
     robot.main()

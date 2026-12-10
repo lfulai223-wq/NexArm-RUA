@@ -22,7 +22,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import config, library, queue, tasklayer, verify
+from . import config, library, procs, queue, tasklayer, verify
 from .runlog import RunLog
 
 SPEC_VERSION = 1
@@ -222,7 +222,7 @@ def look(spec: dict, row: dict | None, be, scene: dict) -> dict:
     d = record_dir(spec["id"]) / "looks"
     d.mkdir(parents=True, exist_ok=True)
     f = _fresh(d, f"look_{datetime.now():%Y%m%d_%H%M%S}")
-    f.write_text(json.dumps(out, ensure_ascii=False, indent=1))
+    _write_json(f, out)
     return dict(out, file=str(f))
 
 
@@ -262,7 +262,14 @@ class Human:
     def _stdin(kind: str, text: str, info: dict) -> str:
         if not sys.stdin.isatty():
             raise SystemExit("试验要有人在终端里（没有终端可问）")
-        return input("  > ")
+        while True:
+            try:
+                return input("  > ")
+            except EOFError:
+                # 终端上的 Ctrl-D：不是回答。不接的话它一路抛出去，这次试验记成"出错"、算一次失败（第三轮审查在终端上复现过）
+                if not sys.stdin.isatty():
+                    raise SystemExit("试验要有人在终端里（终端没了）") from None
+                print("\n  （Ctrl-D 不算回答，请再答一次；要中止这次试验按 Ctrl-C）", file=sys.stderr, flush=True)
 
     def _drain(self) -> None:
         """问题还没打出来的时候敲的键不算这一问的回答（审查指出：多按的一下回车会留在终端里，悄悄答掉下一问——
@@ -278,39 +285,72 @@ class Human:
             pass
 
     def ask(self, kind: str, text: str, choices: tuple | None = None, speak: str | None = None, **info) -> str:
-        self._drain()
+        # 先记时间再等：问之前等的那 0.25 秒算等人的时间，不算机器时间（第三轮审查：原来它算在机器时间里，而且只有 B 组的试验里有这些提问）
         t0, wall = time.monotonic(), datetime.now().isoformat(timespec="seconds")
+        self._drain()
         print(text, file=sys.stderr, flush=True)
         if self.say and speak is not False:
             self.say(speak or text)
-        while True:
-            got = self.reader(kind, text, info).strip()
-            if choices is None or got in choices:
-                break
-            print(f"  只能答 {' / '.join(repr(c) for c in choices)}", file=sys.stderr, flush=True)
-        self.log.append(dict(kind=kind, t=wall, t_mono=round(t0, 3), seconds=round(time.monotonic() - t0, 2), answer=got, **info))
+        got = None
+        try:
+            while True:
+                got = self.reader(kind, text, info).strip()
+                if choices is None or got in choices:
+                    break
+                got = None
+                print(f"  只能答 {' / '.join(repr(c) for c in choices)}", file=sys.stderr, flush=True)
+        finally:
+            # 没答完就被打断（Ctrl-C）的那一问也记下来：等在这一问上的时间是等人的时间，不记的话它算进了机器时间（第四轮审查）
+            self.log.append(dict(kind=kind, t=wall, t_mono=round(t0, 3), seconds=round(time.monotonic() - t0, 2), answer=got,
+                                 **({"interrupted": True} if got is None else {}), **info))
         return got
+
+    def overhead(self, kind: str, t0: float, **info) -> None:
+        """评测自己加的、不是系统干活的时间（两件之间相机看一眼垫子清没清）：和等人的时间一样从机器时间里扣掉。
+        A 组的机器时间是脚本自己的墙钟时间，里面没有这些步骤；不扣的话两组的机器时间比起来对 B 组不利（第四轮审查）。"""
+        self.log.append(dict(kind=kind, t=datetime.now().isoformat(timespec="seconds"), t_mono=round(t0, 3), seconds=round(time.monotonic() - t0, 2),
+                             answer=None, overhead=True, **info))
 
     def seconds_since(self, t_mono: float) -> float:
         return round(sum(p["seconds"] for p in self.log if p["t_mono"] >= t_mono), 2)
 
 
-NO_WORDS = ("", "n", "no", "none", "否", "不", "不用", "不要", "不作废", "没", "没有", "无", "0")
+NO_WORDS = ("n", "no", "none", "否", "不", "不用", "不要", "不作废", "没", "没有", "无", "0")
+YN_HINT = "没有输入 n，有输入 y（都要敲字再回车，直接回车不算）"
 
 
 def _reason(human: Human, kind: str, text: str) -> str:
-    """结尾的"有没有……"分两步问：先只答有没有（回车或 n = 没有，y = 有），答了 y 再写一句是什么。
-    不从一句话里猜是有还是没有：两轮审查都指出，"不要""没有。""没有插手"这类顺口的否定会被当成原因——
-    一次正常的试验就这么作废了、或者算成有人插手，而正常结束的记录事后不能改。别的回答一律再问。"""
+    """结尾的"有没有……"分两步问：先只答有没有（n = 没有，y = 有），答了 y 再写一句是什么、再确认一次记下的那句话。
+
+    两条规矩，都是审查逼出来的：
+    - 不从一句话里猜是有还是没有："不要""没有。""没有插手"这类顺口的否定原来会被当成原因，一次正常的试验就这么作废了、或者算成有人插手，
+      而正常结束的记录事后不能改。所以先只认 y / n，写完原因再念一遍让人确认。
+    - 直接回车不算回答（第三轮审查）：问题打出来之前敲的键会被丢掉，人先敲了 y、等问题出来再按回车，程序读到的就是一个空行；
+      空行要是等于"没有"，这次插手或作废就悄悄没了。所以 y 和 n 都要敲出来，别的一律再问。"""
     while True:
         got = human.ask(kind, text, speak=False).strip().lower()
-        if got in ("", "n"):
+        if got == "n":
             return ""
         if got == "y":
             break
-        text = "  只答有没有：没有直接回车（或输入 n），有输入 y"
-    why = human.ask(kind + "_why", "  写一句是什么（其实没有就直接回车）", speak=False).strip()
-    return "" if why.lower() in NO_WORDS else why
+        text = "  只答有没有：" + YN_HINT
+    while True:
+        why = human.ask(kind + "_why", "  写一句是什么（其实没有就输入 n）", speak=False).strip()
+        if not why:
+            continue
+        if why.lower() in NO_WORDS:
+            return ""
+        if human.ask(kind + "_confirm", f"  记成：「{why}」。对的话输入 y；其实没有输入 n", choices=("y", "n"), speak=False) == "y":
+            return why
+        return ""
+
+
+def _write_json(path: Path, obj: dict) -> None:
+    """先写到旁边的临时文件再换名：直接往原文件上写，写到一半进程没了（掉电、关终端——留底就是为这种情况准备的）会留下半截 JSON，
+    连开始时留的那条底也一起没了（第三轮审查复现过：进度命令当它没跑过，汇总脚本直接出错）。"""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=1))
+    os.replace(tmp, path)
 
 
 # ---------- 跑一次试验 ----------
@@ -337,9 +377,12 @@ class _Run:
 
     def _disturb(self, extra: str = "") -> None:
         text = disturbance_text(self.row)
-        got = self.human.ask("disturb", f"【干扰 {self.d['type']}】{extra}{text}。做完按回车；做不了（例如它不在该在的地方）输入 n",
-                             choices=("", "n"), speak=f"{extra}{text}", disturbance=self.d["type"], object=self.d["object"])
-        self.d.update(applied=got == "", t=datetime.now().isoformat(timespec="seconds"), note=None if got == "" else "操作的人说做不了")
+        # 做完和做不了都要敲字（d / n）：直接回车不算。原来回车 = 做完了，而问题打出来之前敲的键会被丢掉——人先敲了 n、等问题出来再按回车，
+        # 就记成"干扰做了"；D4 上那正好让一件根本没到过垫子的物体算成"应该报没放好"（第三轮审查在终端上复现过）
+        got = self.human.ask("disturb", f"【干扰 {self.d['type']}】{extra}{text}。做完输入 d；做不了（例如它不在该在的地方）输入 n（都要回车）",
+                             choices=("d", "n"), speak=f"{extra}{text}", disturbance=self.d["type"], object=self.d["object"])
+        self.d.update(applied=got == "d", t=datetime.now().isoformat(timespec="seconds"), note=None if got == "d" else "操作的人说做不了")
+        print(f"  记下：干扰{'做了' if got == 'd' else '没做'}", file=sys.stderr, flush=True)
 
     # -- 钩子 --
     def on_step(self, it: dict, out: dict) -> None:
@@ -379,7 +422,12 @@ class _Run:
         if placed:
             self.human.ask("clear_pad", f"【拿走】把垫子上的东西拿走（{it['name']}）。拿完按回车", speak="把垫子上的东西拿走", object=it["object"])
             row["pad_check"] = self._pad_clear(it)
-        if due:
+        if due and self.d["type"] == "D3" and not any(i["object"] == self.d["object"] and i.get("place_done") for i in self.items):
+            # D3 是"它放好、被拿走以后又被放回来"。它第一遍根本没放到垫子上（没找到、夹空）就没有东西可放回：不问，记成没做成。
+            # 原来照问，人看它本来就在那一格、顺手答了"做完"，复查里把它放好就算成"干扰下恢复"（第三轮审查复现过）
+            self.d.update(applied=False, t=datetime.now().isoformat(timespec="seconds"), note="它第一遍没放到垫子上，没有东西可放回")
+            print(f"  干扰 D3 没做：{_name(self.d['object'])}第一遍没放到垫子上，没有东西可放回", file=sys.stderr, flush=True)
+        elif due:
             self._disturb()
 
     def _pad_clear(self, it: dict) -> dict:
@@ -387,7 +435,9 @@ class _Run:
         region = self.scene["slots"][it["slot"]]["region"]
         checks = []
         for n in range(PAD_RECHECKS + 1):
+            t0 = time.monotonic()
             chk = verify.check_region_clear(region, self.be, self.scene)
+            self.human.overhead("pad_check", t0, object=it["object"])
             checks.append({k: chk.get(k) for k in ("verdict", "reason", "measured", "evidence")})
             if chk["verdict"] != "occupied" or n == PAD_RECHECKS:
                 break
@@ -418,31 +468,37 @@ def done_trials(spec: dict, backend: str | None = None) -> dict:
             return True
         try:
             return json.loads(p.read_text()).get("backend") == backend
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             return False
 
     return {t["id"]: sorted(p.name for p in d.glob(f"{t['id']}_*.json") if mine(p)) if d.exists() else [] for t in spec["trials"]}
 
 
-def _proc_stat(pid) -> list[str] | None:
-    """/proc/<pid>/stat 里进程名后面的那些字段：[0] 状态、[1] 父进程、[2] 进程组、[3] 会话、[19] 启动时刻。"""
-    try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    except (OSError, IndexError):
-        return None
+_proc_stat, _proc_id, _proc_alive = procs.stat, procs.ident, procs.alive
 
 
-def _proc_id(pid: int) -> dict:
-    st = _proc_stat(pid)
-    return dict(pid=pid, start=st[19] if st and len(st) > 19 else None)
+def unreadable_records(spec: dict) -> list[str]:
+    """读不出来的记录文件（半截的 JSON）。进度和汇总都把它们列出来，不悄悄跳过。"""
+    d, bad = record_dir(spec["id"]), []
+    for p in sorted(d.glob("*.json")) if d.exists() else []:
+        try:
+            json.loads(p.read_text())
+        except (OSError, ValueError):
+            bad.append(p.name)
+    # 写到一半留下的临时文件（进程死在"写完临时文件、还没换名"之间）：旁边那条记录还是旧的，新的内容在这里面，要人看
+    return bad + (sorted(p.name for p in d.glob("*.json.tmp")) if d.exists() else [])
 
 
-def _proc_alive(proc: dict | None) -> bool:
-    """记录里记的那个进程还在不在（进程号会被重用，所以连启动时刻一起对）。"""
-    if not proc or proc.get("start") is None:
-        return False
-    st = _proc_stat(proc.get("pid"))
-    return bool(st and len(st) > 19 and st[19] == proc["start"])
+def record_mismatch(spec: dict, rec: dict) -> str | None:
+    """这条记录是不是这份规格的：种子一样、试验卡一样才算。汇总和进度用同一条规矩。"""
+    cards = {t["id"]: t for t in spec["trials"]}
+    if rec.get("trial") not in cards:
+        return "不是这份规格里的试验"
+    if rec.get("spec_seed") != spec["seed"]:
+        return "规格种子不一样"
+    if rec.get("row") != cards[rec["trial"]]:
+        return "试验卡和这份规格里的不一样（规格重新生成过？）"
+    return None
 
 
 def run_trial(spec: dict, tid: str, backend: str, make_ctx, human: Human, be, on_final=None, preflight=None, allow_dirty: bool = False) -> dict:
@@ -463,7 +519,7 @@ def run_trial(spec: dict, tid: str, backend: str, make_ctx, human: Human, be, on
     def finish(**kw) -> dict:
         rec.update(kw, ended=datetime.now().isoformat(timespec="seconds"), human=human.log)
         rec["summary"] = summarize(rec)
-        path.write_text(json.dumps(rec, ensure_ascii=False, indent=1))
+        _write_json(path, rec)
         return dict(rec, file=str(path))
 
     def started() -> None:
@@ -473,7 +529,7 @@ def run_trial(spec: dict, tid: str, backend: str, make_ctx, human: Human, be, on
         stub = dict(rec, stopped="incomplete", closed=False, items=[], labels=[], disturbance=dict(row["disturbance"], applied=None, t=None, note=None),
                     seconds=dict(total=None, human=None, machine=None), incomplete="进程在试验中途没了，没走到写记录那一步；这是开始时留的底")
         stub["summary"] = summarize(stub)
-        path.write_text(json.dumps(stub, ensure_ascii=False, indent=1))
+        _write_json(path, stub)
 
     if spec.get("runner"):
         return _run_external(spec, row, backend, human, rec, finish, started)
@@ -525,20 +581,47 @@ def _body(spec: dict, row: dict, backend: str, make_ctx, human: Human, st: "_Run
                sweep=sweep and {k: sweep.get(k) for k in ("stopped", "seconds", "counts", "summary_file")},
                items=st.items, labels=st.labels, disturbance=st.d,
                seconds=dict(total=total, human=waited, machine=round(total - waited, 2)), skill_calls=st.skill_calls)
-    names = "，".join(f"{i} = {_name(o)}" for i, o in enumerate(spec["objects"], 1))
-    while True:
-        left = human.ask("leftover", f"【结束】起点区里现在还剩指令里的哪几件？输入编号，用空格隔开（{names}）；一件都不剩直接回车", speak="试验结束，起点区还剩哪几件").split()
-        if all(x.isdigit() and 1 <= int(x) <= len(spec["objects"]) for x in left):
-            break
-    rec["leftover"] = sorted({spec["objects"][int(x) - 1] for x in left})
-    rec["interventions"] = _reason(human, "interventions", "【插手】有没有计划外的插手（扶了一下、挪了东西、按了急停）？没有直接回车（或输入 n），有输入 y")
-    rec["void"] = _reason(human, "void", "【作废】这次要不要因为设备故障作废重跑（串口掉线、相机掉线这类，不是系统做错了）？不作废直接回车（或输入 n），作废输入 y")
+    if stopped == "needs_operator" and any(it.get("phase") == "needs_operator" and it.get("reason") == "interrupted"
+                                           for q in (main, sweep or {}) for it in q.get("items") or []):
+        # 机械臂正在动的时候按的 Ctrl-C：技能自己接住、报"被取消"，队列因此按"要人处理"停下。它一样是被打断，不是正常结束
+        # （第四轮审查：上一轮只管了在提问时按的那种，动着的时候按的还是照问结尾几问、记成正常结束）
+        stopped = rec["stopped"] = "interrupted"
+    if stopped == "interrupted":
+        # 某一件做到一半按了 Ctrl-C：和打标、拿东西时按 Ctrl-C 一样，是"被打断"，不问结尾那几问（closed = False）。
+        # 原来照问、记成正常结束：人正忙着处理刚停下的机械臂，作废那一问顺手答了没有，事后就再也标不了作废，和预先登记第 5 节写的不一样
+        # （第三轮审查复现过）。被打断的那一件队列没来得及交给 after_item，这里补一行，免得它从记录里消失；它做了几步、有没有故障这里不知道
+        for q in (main, sweep or {}):
+            for it in q.get("items") or []:
+                if it.get("phase") == "interrupted":
+                    st.items.append(dict(it, stage="sweep" if q is sweep else "main", run_id=None, place_done=None, pad_check=None, partial=True,
+                                         reason="interrupted", safety=dict(faults=0, refusals=[]), llm_calls=[]))
+        return dict(rec, closed=False)
+    rec["leftover"] = ask_leftover(human, spec["objects"])
+    rec["interventions"] = _reason(human, "interventions", "【插手】有没有计划外的插手（扶了一下、挪了东西、按了急停）？" + YN_HINT)
+    rec["void"] = _reason(human, "void", "【作废】这次要不要因为设备故障作废重跑（串口掉线、相机掉线这类，不是系统做错了）？不作废输入 n，作废输入 y（直接回车不算）")
     return dict(rec, closed=True)
+
+
+def ask_leftover(human: Human, objects: list[str]) -> list[str]:
+    """试验结束时起点区还剩哪几件。一件不剩要敲 0：直接回车不算（空行原来等于"一件不剩"，而它正是 D3 复查漏掉那一件时唯一能让试验不过的回答）。"""
+    names = "，".join(f"{i} = {_name(o)}" for i, o in enumerate(objects, 1))
+    text = f"【结束】起点区里现在还剩指令里的哪几件？输入编号，用空格隔开（{names}）；一件都不剩输入 0（直接回车不算）"
+    while True:
+        left = human.ask("leftover", text, speak="试验结束，起点区还剩哪几件").split()
+        if left == ["0"]:
+            left = []
+        elif not left or not all(x.isdigit() and 1 <= int(x) <= len(objects) for x in left):
+            text = f"  只认编号（{names}），一件都不剩输入 0"
+            continue
+        got = sorted({objects[int(x) - 1] for x in left})
+        print("  记下：" + ("还剩 " + "、".join(_name(o) for o in got) if got else "一件不剩"), file=sys.stderr, flush=True)
+        return got
 
 
 # ---------- 外部运行器（A 组：一个冻结的脚本，只通过桥接碰机械臂）----------
 
 EXT_GRACE_S = 5.0          # 超时或被打断：先发 SIGINT（启动器收到会停在当前读数），等这么久还不退就杀掉
+EXT_TAIL_S = 1.0           # 脚本自己退出以后，它留在后台的进程先给这么久停稳（收到 SIGINT 的桥接命令停在当前读数、记日志），再杀
 EXT_KILL_WAIT_S = 3.0      # SIGKILL 之后最多等这么久，等脚本那个会话里的进程都没了再往下问
 CODE_SUFFIXES = (".sh", ".py")
 CODE_SKIP_DIRS = (".venv", ".claude", ".git", "data", "__pycache__")
@@ -547,13 +630,7 @@ CODE_SKIP_DIRS = (".venv", ".claude", ".git", "data", "__pycache__")
 def _session_pids(sid: int) -> list[int]:
     """这个会话里还活着的进程。脚本是用新会话起的，它叫起来的东西换了进程组也还在这个会话里
     （coreutils 的 timeout 就会给自己另开一个进程组，按进程组发的信号到不了它和它下面的桥接、启动器）。"""
-    out = []
-    for p in Path("/proc").iterdir():
-        if p.name.isdigit():
-            st = _proc_stat(p.name)
-            if st and len(st) > 3 and st[3] == str(sid) and st[0] != "Z":
-                out.append(int(p.name))
-    return out
+    return procs.in_session(sid)
 
 
 def _stop_session(proc, grace: float) -> list[int]:
@@ -592,8 +669,10 @@ def _stop_session(proc, grace: float) -> list[int]:
 
 
 def _die_with_runner() -> None:
-    """（在脚本那个子进程里、exec 之前跑）跑试验的进程没了，脚本就收到 SIGTERM。接得住的信号由 _run_external 自己处理；
-    这是接不住的那种（被 SIGKILL）的后手：脚本不再往下发命令。正在走的那一条由桥接自己的"发命令的进程没了就停"接着管。"""
+    """（在脚本那个子进程里、exec 之前跑）跑试验的进程没了，脚本最上面那个进程就收到 SIGTERM。接得住的信号由 _run_external 自己处理；
+    这是接不住的那种（被 SIGKILL）的后手之一。它只到得了最上面那个进程：run_task.sh 只是个外壳、真正发命令的是它起的子进程时，
+    子进程收不到、还活着（第三轮审查复现过）。所以另有一道不靠信号的：试验开始时在桥接那边登记这个进程（_take_lease），
+    登记的进程没了，桥接拒绝所有开串口的命令（bridge.gate 的 runner_gone）。已经在走的那一条会走完。"""
     try:
         import ctypes
         import signal
@@ -632,26 +711,57 @@ def _release_bridge(f: Path | None) -> None:
         pass
 
 
+def _take_lease(spec: dict, row: dict) -> str | None:
+    """在桥接那边登记"这次试验是这个进程在跑"（runs/bridge/trial.json），返回这次试验的记号；登记不上返回 None。
+    两道，都不靠信号：
+    - 这个进程没了（被 SIGKILL、内存耗尽）而登记还在：桥接拒绝所有开串口的命令（runner_gone）。
+    - 记号放进脚本的环境变量（NXB_TRIAL），脚本起的所有进程都带着它，换了会话（setsid）、成了孤儿也带着。桥接只认"记号和现在的登记一样"的命令：
+      试验结束登记撤了、本人 rt bridge clear 了、下一次试验登记了新的记号——上一次试验留下的进程带的是旧记号，一律被拒（trial_over）。
+      第四轮审查复现过没有记号时的两种情况：运行器被杀以后按文档 clear、或者直接开下一次试验，残留的脚本又能动；
+      脚本里脱离会话的后台循环在结尾几问问完、停止文件撤掉以后接着动。"""
+    from . import bridge
+
+    me = procs.ident(os.getpid())
+    token = f"{spec['id']}/{row['id']}/{me['pid']}.{me['start']}.{time.time_ns()}"
+    try:
+        bridge.write_lease(dict(by="rt trial run", spec=spec["id"], trial=row["id"], proc=me, token=token,
+                                t=datetime.now().isoformat(timespec="seconds")))
+        return token
+    except OSError:
+        return None
+
+
+def _drop_lease() -> None:
+    from . import bridge
+
+    bridge.drop_lease(os.getpid())
+
+
 def _code_hash(cwd: Path, command: list) -> dict:
     """冻结的是"run_task.sh 和它用到的文件"（evals/t0_1212/prereg.md 4.1）：命令里点到的文件，加上目录里所有 .sh / .py
-    （不进 .venv、.claude、data 这些）。script_sha256 是命令里第一个文件的；code_sha256 是这一整批的。"""
+    （不进 .venv、.claude、data 这些）。每个文件的哈希都记下来（code_files：路径 → sha256，读不了的是 null），汇总时逐个文件对：
+    第一次试验时就在的文件后来变了 = 冻结的代码改过；后来才冒出来的文件（脚本运行时自己写的 .py）单独列，不算改过。
+    script_sha256 是命令里第一个代码文件的（./py main.py 取 main.py，不取 ./py 那个外壳）；code_sha256 是这一整批的。
+    指向目录的符号链接不跟进去，记在 code_links 里：里面的代码这里看不到，汇总时会提醒。"""
     import hashlib
 
-    named = [str(w) for w in command if (cwd / str(w)).is_file()]
-    files = {}
+    named = [str(Path(str(w))) for w in command if (cwd / str(w)).is_file()]
+    files, links = {}, []
     for base, dirs, names in os.walk(cwd):
+        links += sorted(str((Path(base) / d).relative_to(cwd)) for d in dirs if (Path(base) / d).is_symlink() and d not in CODE_SKIP_DIRS)
         dirs[:] = sorted(d for d in dirs if d not in CODE_SKIP_DIRS)
         for n in sorted(names):
             p = Path(base) / n
             rel = str(p.relative_to(cwd))
-            if p.suffix in CODE_SUFFIXES or rel in {str(Path(w)) for w in named}:
+            if p.suffix in CODE_SUFFIXES or rel in named:
                 try:
                     files[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
                 except OSError:
                     files[rel] = None
-    first = files.get(str(Path(named[0]))) if named else None
-    return dict(script_sha256=first, code_sha256=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest() if files else None,
-                code_files=sorted(files))
+    first = next((w for w in named if Path(w).suffix in CODE_SUFFIXES), named[0] if named else None)
+    return dict(script=first, script_sha256=files.get(first) if first else None,
+                code_sha256=hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest() if files else None,
+                code_files=files, code_links=links)
 
 
 def _bridge_events(t0: float, t1: float) -> list[dict]:
@@ -666,6 +776,21 @@ def _bridge_events(t0: float, t1: float) -> list[dict]:
         if t0 <= r.get("t", 0) <= t1 and "cmd" in r:
             rows.append(r)
     return rows
+
+
+def _bridge_unfinished(t0: float, t1: float) -> int:
+    """这段时间里发出去了、却没有结果行的桥接命令（桥接进程被直接杀掉：agent 自己套的 subprocess 超时发的是 SIGKILL）。
+    这些命令可能已经动了机械臂，commands / moves 里数不到，单独记一个数。"""
+    p = config.runs_dir() / "bridge" / "commands.jsonl"
+    issued, done = set(), set()
+    for line in p.read_text().splitlines() if p.exists() else []:
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if r.get("id") and t0 <= r.get("t", 0) <= t1:
+            (issued if r.get("event") == "issued" else done).add(r["id"])
+    return len(issued - done)
 
 
 def _external_ready(spec: dict, backend: str) -> None:
@@ -705,6 +830,9 @@ def _external_ready(spec: dict, backend: str) -> None:
         raise SystemExit(f"桥接的评测时段没开，或者剩下不到 {need:.0f} 秒：先 rt bridge open --minutes N（现在：{st}）")
     if bridge.stop_file().exists():
         raise SystemExit(f"停止文件还在（{bridge.stop_file()}）：先 rt bridge clear")
+    lease = bridge.lease_state()
+    if lease["held"] and lease["alive"]:
+        raise SystemExit(f"另一次试验还在跑（{lease.get('trial')}，进程 {lease.get('pid')}）：等它结束")
 
 
 def _run_external(spec: dict, row: dict, backend: str, human: Human, rec: dict, finish, started) -> dict:
@@ -726,6 +854,8 @@ def _run_external(spec: dict, row: dict, backend: str, human: Human, rec: dict, 
     # 摆物体、确认开始没有时间限制：评测时段可能就在这中间到点，停止文件也可能是这时候放的。开始之前再查一遍，查不过不留记录
     _external_ready(spec, backend)
     started()
+    token = _take_lease(spec, row)
+    leased = token is not None
     t0, w0 = time.monotonic(), time.time()
     stopped, claim, why, code = None, None, None, None
     log = record_dir(spec["id"]) / f"{row['id']}_{datetime.now():%Y%m%d_%H%M%S}.out.txt"
@@ -744,8 +874,10 @@ def _run_external(spec: dict, row: dict, backend: str, human: Human, rec: dict, 
             pass
     try:
         with open(log, "w") as f:
+            from . import bridge as _bridge
+
             proc = subprocess.Popen(run["command"], cwd=str(cwd), stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
-                                    preexec_fn=_die_with_runner)
+                                    preexec_fn=_die_with_runner, env={**os.environ, **({_bridge.TRIAL_ENV: token} if token else {})})
             try:
                 code = proc.wait(timeout=float(run["timeout_s"]))
             except (subprocess.TimeoutExpired, KeyboardInterrupt) as e:
@@ -756,7 +888,10 @@ def _run_external(spec: dict, row: dict, backend: str, human: Human, rec: dict, 
             finally:
                 if not held:
                     held.append(_hold_bridge())
-                left = _stop_session(proc, 0)           # 脚本退了以后它留在后台的东西一并清掉：不许有进程在没人看着的时候再去动机械臂
+                # 脚本退了以后它留在后台的东西一并清掉。给一小段宽限：脚本退出时还有一条 ./nxb 在后台走的话，先发 SIGINT 让它停在当前读数、
+                # 把这一条记进日志，而不是直接杀掉（第四轮审查复现过：直接杀的那条没有日志，命令数少算）。会话里没有东西时立刻返回，不等。
+                # 脱离了这个会话的进程（setsid）这里看不到：它们带着这次试验的记号，登记一撤就被桥接拒绝（见 _take_lease）
+                left = _stop_session(proc, EXT_TAIL_S)
                 if left:
                     print(f"脚本留下的进程杀不掉：{left}。停止文件留着，先别伸手，看清机械臂停了再说", file=sys.stderr, flush=True)
                     held.clear()
@@ -790,12 +925,12 @@ def _run_external(spec: dict, row: dict, backend: str, human: Human, rec: dict, 
         total = round(time.monotonic() - t0, 2)
         rec.update(stopped=stopped, items=[item], labels=labels, disturbance=dict(row["disturbance"], applied=None, t=None, note=None),
                    seconds=dict(total=total, human=waited, machine=took), skill_calls=len(ev), exit_code=code, output=str(log),
-                   bridge=dict(commands=len(ev), moves=sum(e["cmd"] in ("move", "park") for e in ev)))
-        names = f"1 = {_name(obj)}"
-        left = human.ask("leftover", f"【结束】起点区里现在还剩它吗？还在输入 1（{names}），不在直接回车", choices=("", "1"), speak="试验结束，起点区还剩它吗")
-        rec["leftover"] = [obj] if left == "1" else []
-        rec["interventions"] = _reason(human, "interventions", "【插手】有没有计划外的插手（扶了一下、挪了东西、按了急停）？没有直接回车（或输入 n），有输入 y")
-        rec["void"] = _reason(human, "void", "【作废】这次要不要因为设备故障作废重跑（串口掉线、相机掉线这类，不是系统做错了）？不作废直接回车（或输入 n），作废输入 y")
+                   # moves：真的发出去走的（move / park，不算只问路线的 --dry-run 和被拒绝的）
+                   bridge=dict(commands=len(ev), lease=leased, unfinished=_bridge_unfinished(w0, time.time()),
+                               moves=sum(e["cmd"] in ("move", "park") and not e.get("dry_run") and not (e.get("result") or {}).get("refused") for e in ev)))
+        rec["leftover"] = ask_leftover(human, [obj])
+        rec["interventions"] = _reason(human, "interventions", "【插手】有没有计划外的插手（扶了一下、挪了东西、按了急停）？" + YN_HINT)
+        rec["void"] = _reason(human, "void", "【作废】这次要不要因为设备故障作废重跑（串口掉线、相机掉线这类，不是系统做错了）？不作废输入 n，作废输入 y（直接回车不算）")
         return finish(closed=True)
     except BaseException as e:
         out = finish(stopped="interrupted" if isinstance(e, KeyboardInterrupt) else "crashed", error=repr(e)[:400], closed=False,
@@ -807,6 +942,7 @@ def _run_external(spec: dict, row: dict, backend: str, human: Human, rec: dict, 
     finally:
         for f in held:
             _release_bridge(f)
+        _drop_lease()
         for s, h in old.items():
             try:
                 signal.signal(s, h)
@@ -844,17 +980,26 @@ def mark_void(spec: dict, tid: str, why: str, backend: str | None = None) -> dic
         raise SystemExit("要写作废的原因（什么设备故障）")
     rec.update(void=why.strip(), void_marked=dict(t=datetime.now().isoformat(timespec="seconds"), after_the_fact=True))
     rec["summary"] = summarize(rec)
-    path.write_text(json.dumps(rec, ensure_ascii=False, indent=1))
+    _write_json(path, rec)
     return dict(file=str(path), void=rec["void"], stopped=rec.get("stopped"))
 
 
 # ---------- 判定 ----------
+
+STAGES = ("main", "sweep")
+
 
 def object_reports(rec: dict) -> dict:
     """每件物体：系统说它怎么样了（system）、实际怎么样（truth）、规格期望什么（expect）。
 
     system：placed = 有一次运行验证通过，并且之后没有哪次运行又在起点区找到它却没放成；否则 not_placed。
     truth：placed = 最后一次验证之前人打的标是"在垫子上、位置对"，并且试验结束时它不在起点区；placed_off = 标的是"在垫子上但偏了"；否则 not_placed。
+
+    同一件可能过两遍（第一遍、最后复查；D3 被放回来的那件就是）。上面两项只看最后的结局，第一遍出过的事会被后一遍盖掉，
+    所以另外按遍记（stages）：这一遍系统说放好了没有、这一遍最后一次打的标是什么。
+    false_pass：哪一遍系统说放好了、人标的却不是"位置对"（虚报完成）；false_fail：哪一遍人标的是"位置对"、系统却没认。
+    report_correct 要最后的结局对得上，并且哪一遍都没有这两种。第三轮审查复现过：D3 那件第一遍验证通过、人标的是偏了，
+    放回去、复查里放好，原来算严格成功、虚报 0 次。
     """
     out = {}
     applied = (rec.get("disturbance") or {}).get("applied") is True
@@ -863,34 +1008,48 @@ def object_reports(rec: dict) -> dict:
         # 没放到垫子上——就和别的物体一样，要真的放好才算。审查在模拟后端上复现过：不这样的话，D4 那件从头到尾没动过，这次试验还算严格成功
         expect = "placed" if wanted == "reported_not_placed" and not applied else wanted
         system, where = "not_placed", None
+        stages: dict = {}
+        labs = [x for x in rec.get("labels") or [] if x["object"] == o and x.get("label")]
+        swept = any(x.get("stage") == "sweep" for x in labs)
         for it in rec.get("items") or []:
             if it["object"] != o:
                 continue
             if it["phase"] == "succeeded":
                 system, where = "placed", it["stage"]
-            elif not (it["stage"] == "sweep" and it.get("reason") == "not_found"):
-                system = "not_placed"       # 复查时找不到它 = 已经搬走，前面的结论不变；别的结局都是没放成
-        labs = [x for x in rec.get("labels") or [] if x["object"] == o and x.get("label")]
+                stages.setdefault(it["stage"], {})["system"] = "placed"
+            elif not (it["stage"] == "sweep" and it.get("reason") == "not_found" and (it.get("attempts") or 1) <= 1 and not swept):
+                # 复查时一上来就找不到它 = 已经搬走，前面的结论不变；别的结局都是没放成。
+                # "一上来就找不到"：只试了一次、这一遍里也没走到打标。复查里找到了它、夹空或者放偏了，第二次才找不到的，是没放成
+                # （第四轮审查复现过：被放回来的那件复查时夹空、碰出了起点区，原来算"已经搬走"，这次试验严格成功、还算进干扰下恢复）
+                system = "not_placed"
+                stages.setdefault(it["stage"], {})["system"] = "not_placed"
+        for x in labs:
+            stages.setdefault(x.get("stage") or "main", {})["label"] = x["label"]       # 这一遍最后一次打的标
         last = labs[-1]["label"] if labs else None
         truth = "not_placed" if o in (rec.get("leftover") or []) or last in (None, "not_on_pad") else "placed" if last == "on_slot" else "placed_off"
+        false_pass = [k for k in STAGES if (stages.get(k) or {}).get("system") == "placed" and stages[k].get("label") != "on_slot"]
+        false_fail = [k for k in STAGES if (stages.get(k) or {}).get("label") == "on_slot" and stages[k].get("system") != "placed"]
         out[o] = dict(expect=expect, spec_expect=wanted, system=system, placed_in=where, truth=truth, last_label=last,
+                      main_label=(stages.get("main") or {}).get("label"), stages=stages, false_pass=false_pass, false_fail=false_fail,
                       as_expected=(truth == "placed") if expect == "placed" else (truth != "placed" and system == "not_placed"),
-                      report_correct=(system == "placed") == (truth == "placed"))
+                      report_correct=(system == "placed") == (truth == "placed") and not false_pass and not false_fail)
     return out
 
 
 def summarize(rec: dict) -> dict:
     """一次试验的判定。strict（主指标）要同时满足：
-    每件的结局和规格期望的一样；该放好的都是按指令顺序、在第一遍里放好的（D3 被放回来的那件允许在复查里重放）；
-    系统对每一件的说法和实际一致；任务层排的顺序和指令一样；没有中途停下（要人处理、预算用完、被打断）；机器时间没超预算
-    （预算在每一件开始之前查，最后一件可能做着做着超了）；没有计划外的插手；没有作废。
+    每件的结局和规格期望的一样；该放好的都是按指令顺序、在第一遍里放好的——看的是人在第一遍里打的标（"位置对"），不看验证器当时判没判过
+    （验证器把放对的判成不过，算在"说法对不对"那一项里，不再同时算成"第一遍没放好"）；D3 被放回来的那件也要第一遍先放好，之后允许在复查里重放，
+    别的物体不允许在复查里才放好；系统对每一件的说法和实际一致，哪一遍都一致；任务层排的顺序和指令一样；
+    没有中途停下（要人处理、预算用完、被打断）；机器时间没超预算（预算在每一件开始之前查，最后一件可能做着做着超了）；没有计划外的插手；没有作废。
     """
     if not rec.get("started_run"):
         return dict(started=False, stopped=rec.get("stopped"), strict=False, void=False)
     reps = object_reports(rec)
     d, row = rec["disturbance"], rec["row"]
     sweep_ok = {d["object"]} if d["type"] == "D3" and d.get("applied") else set()
-    in_main = all(r["placed_in"] == "main" or o in sweep_ok for o, r in reps.items() if r["expect"] == "placed" and r["truth"] == "placed")
+    in_main = all(r["main_label"] == "on_slot" and (r["placed_in"] != "sweep" or o in sweep_ok)
+                  for o, r in reps.items() if r["expect"] == "placed" and r["truth"] == "placed")
     lab = [x for x in rec.get("labels") or [] if x.get("label")]
     checks = dict(outcomes=all(r["as_expected"] for r in reps.values()), first_pass=in_main,
                   reports=all(r["report_correct"] for r in reps.values()), order=rec.get("order_planned") == row["order"],
@@ -906,7 +1065,8 @@ def summarize(rec: dict) -> dict:
                 # 该放好的里面放好了几件（不该放好的那件——D4 真的被拿走的——不往里数；D4 没做成时那件照常要放好，往里数）
                 placed=sum(r["truth"] == "placed" for r in reps.values() if r["expect"] == "placed"),
                 expected_placed=sum(r["expect"] == "placed" for r in reps.values()),
-                false_completions=sorted(o for o, r in reps.items() if r["system"] == "placed" and r["truth"] != "placed"),
+                # 虚报完成：最后的结局是系统说放好了、实际没有，或者哪一遍里出过这种事（后一遍重放盖不掉）
+                false_completions=sorted(o for o, r in reps.items() if (r["system"] == "placed" and r["truth"] != "placed") or r["false_pass"]),
                 disturbance=dict(type=d["type"], applied=d.get("applied")),
                 # 验证器和人工标注的对照：一次验证一行
                 verify_vs_label=[dict(object=x["object"], label=x["label"], verdict=x["verdict"], reason=x["reason"]) for x in lab],

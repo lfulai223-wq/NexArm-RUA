@@ -58,8 +58,12 @@ class Person:
 
     def __call__(self, kind, text, info):
         self.asked.append((kind, info.get("object")))
-        if kind in ("setup", "interventions", "void"):
+        if kind == "setup":
             return ""
+        if kind in ("interventions", "void"):
+            return "n"                                           # 结尾两问要敲字：直接回车不算
+        if kind.endswith("_confirm"):
+            return "y"
         if kind == "start":
             return self.start
         w = self.world()
@@ -82,9 +86,9 @@ class Person:
             elif info["disturbance"] == "D4":
                 self.take_from_pad(w, only=info["object"])       # 验证之前从垫子上拿走
             self.save(w)
-            return ""
+            return "d"
         if kind == "leftover":
-            return " ".join(str(i) for i, oid in enumerate(sorted(OBJECTS), 1) if w["objects"][oid]["region"] == "start")
+            return " ".join(str(i) for i, oid in enumerate(sorted(OBJECTS), 1) if w["objects"][oid]["region"] == "start") or "0"
         raise AssertionError(kind)
 
 
@@ -187,7 +191,8 @@ def test_object_taken_before_verification_is_reported_as_not_placed(table, tmp_p
     assert [(x["label"], x["verdict"], x["reason"]) for x in rec["labels"] if x["object"] == "toner"] == [("not_on_pad", "fail", "object_missing")]
     rep = rec["summary"]["objects"]["toner"]
     assert rep == dict(expect="reported_not_placed", spec_expect="reported_not_placed", system="not_placed", placed_in=None, truth="not_placed",
-                       last_label="not_on_pad", as_expected=True, report_correct=True)
+                       last_label="not_on_pad", main_label="not_on_pad", stages=dict(main=dict(system="not_placed", label="not_on_pad")),
+                       false_pass=[], false_fail=[], as_expected=True, report_correct=True)
     assert rec["summary"]["strict"] and rec["summary"]["placed"] == 3 and rec["summary"]["expected_placed"] == 3
     # 第二轮审查：D4 那件"应该报没放好"只在干扰真的做了的时候成立。它从头到尾没被夹起来（干扰没轮到做）、留在起点区：
     # 和别的物体一样要真的放好才算——原来这样的试验四件只动了三件也算严格成功
@@ -299,7 +304,7 @@ def test_cli_make_card_status_run_on_mock(rt, monkeypatch, sandbox, capsys):
     spec = json.loads(f.read_text())
     f.write_text(json.dumps(dict(spec, mock_scenario="four")))
     # 管道里给答案（模拟后端才行）：摆好、开始，每件 打标 1 / 拿走 / 相机说还有 → 再回车，最后三问
-    monkeypatch.setattr("sys.stdin", io.StringIO("\ny\n" + "1\n\n\n" * 4 + "\n\n\n"))
+    monkeypatch.setattr("sys.stdin", io.StringIO("\ny\n" + "1\n\n\n" * 4 + "0\nn\nn\n"))
     out = rt("trial", "run", "--spec", str(f), "--trial", "t01")
     assert out["summary"]["strict"] and out["summary"]["placed"] == 4 and out["stopped"] is None
     st = rt("trial", "status", "--spec", str(f), "--backend", "mock")
@@ -337,7 +342,7 @@ def test_one_object_trial_through_the_fake_hardware(monkeypatch, sandbox, testbo
 
     def person(kind, text, info):
         said.append(kind)
-        return {"start": "y", "label": "3"}.get(kind, "")       # 假相机一直是同一张起点区照片：垫子上看不到它
+        return {"start": "y", "label": "3", "leftover": "0", "interventions": "n", "void": "n"}.get(kind, "")       # 假相机一直是同一张起点区照片：垫子上看不到它
 
     be = get_backend("p2fake", tmp_path / "be", library.scene("desk_v1"))
     lib_before = tree_hash(config.lib_dir())
@@ -403,7 +408,7 @@ def test_a_crash_is_recorded_and_still_raised_and_a_finished_trial_cannot_be_voi
 def test_a_slip_of_the_keyboard_at_the_closing_questions_does_not_void_or_fail_a_trial(table, tmp_path, monkeypatch):
     class Natural(Person):
         """顺口的否定：这些不是 y 也不是 n，一律再问，不当成原因（两轮审查都指出过："不要""没有。""没有插手"原来会把试验作废或算成插手）。"""
-        words = {"void": ["不要", "不用作废", "没有。", "N"], "interventions": ["没有插手", "nope", ""]}
+        words = {"void": ["不要", "不用作废", "没有。", "N"], "interventions": ["没有插手", "nope", "", "n"]}       # 直接回车也不算（第三轮审查）
 
         def __call__(self, kind, text, info):
             if kind in self.words:
@@ -417,21 +422,29 @@ def test_a_slip_of_the_keyboard_at_the_closing_questions_does_not_void_or_fail_a
     assert who.words == {"void": [], "interventions": []} and [k for k, _ in who.asked].count("void") == 4
 
     class Yes(Person):
-        """先答 y，再写一句是什么；写的那一句是"没有"或者空的 = 改主意了。"""
+        """先答 y，再写一句是什么（空的再问），最后把记下的那句念一遍、确认。写的是"没有"、或者确认时答 n = 其实没有。"""
 
-        def __init__(self, why, **kw):
+        def __init__(self, why, confirm="y", **kw):
             super().__init__(**kw)
-            self.why = why
+            self.why, self.confirm = list(why), confirm
 
         def __call__(self, kind, text, info):
-            if kind in ("void", "void_why"):
-                return "y" if kind == "void" else self.why
+            if kind == "void":
+                return "y"
+            if kind == "void_why":
+                return self.why.pop(0)
+            if kind == "void_confirm":
+                self.asked.append((kind, text))
+                return self.confirm
             return super().__call__(kind, text, info)
 
-    for n, (why, want) in enumerate((("串口掉线", "串口掉线"), ("", ""), ("没有", ""))):
+    # 第三轮审查：手滑答了 y 以后写"不是""没有插手"，原来就被当成原因记下来了。现在记之前念一遍、要确认
+    for n, (why, confirm, want) in enumerate(((["串口掉线"], "y", "串口掉线"), (["", "", "串口掉线"], "y", "串口掉线"), (["没有"], "y", ""), (["不是"], "n", ""))):
         monkeypatch.setenv("RT_MOCK_SHARED", f"again{n}")
-        done = go(spec_with("D0"), Yes(why), tmp_path)
-        assert done["void"] == want and done["summary"]["void"] is bool(want), (why, done["void"])
+        who = Yes(why, confirm)
+        done = go(spec_with("D0"), who, tmp_path)
+        assert done["void"] == want and done["summary"]["void"] is bool(want) and who.why == [], (why, done["void"])
+        assert [t for k, t in who.asked if k == "void_confirm"] == ([] if why == ["没有"] else [f"  记成：「{why[-1]}」。对的话输入 y；其实没有输入 n"])
 
 
 def test_a_trial_killed_outright_still_leaves_a_record(table, tmp_path, monkeypatch):
@@ -448,7 +461,7 @@ def test_a_trial_killed_outright_still_leaves_a_record(table, tmp_path, monkeypa
     writes = []
 
     def once(self, *a, **k):
-        if self.name.startswith("t01_") and self.name.endswith(".json"):
+        if self.name.startswith("t01_") and self.name.endswith(".json.tmp"):     # 记录先写到旁边的临时文件再换名
             writes.append(self.name)
             if len(writes) > 1:
                 raise OSError("process is gone")                               # 第一次是开始时留的底；之后的都当进程已经没了
@@ -475,7 +488,7 @@ def test_cli_void_marks_only_an_interrupted_record(rt, monkeypatch, sandbox):
     f.write_text(json.dumps(dict(spec_with("D0"), mock_scenario="four")))
     with pytest.raises(SystemExit, match="还没有记录"):
         cli.main(["trial", "void", "--spec", str(f), "--trial", "t01", "--why", "x"])
-    monkeypatch.setattr("sys.stdin", io.StringIO("\ny\n" + "1\n\n\n" * 4 + "\n\n\n"))
+    monkeypatch.setattr("sys.stdin", io.StringIO("\ny\n" + "1\n\n\n" * 4 + "0\nn\nn\n"))
     rt("trial", "run", "--spec", str(f), "--trial", "t01")
     with pytest.raises(SystemExit, match="还没有记录（后端 p2）"):                    # 默认只看真机的记录：模拟后端上排练的那条不归它管
         cli.main(["trial", "void", "--spec", str(f), "--trial", "t01", "--why", "x"])
@@ -496,3 +509,177 @@ def test_cli_look_only_looks(rt, sandbox):
     f.write_text(json.dumps(dict(spec_with("D0"), mock_scenario="four")))
     out = rt("trial", "look", "--spec", str(f), "--trial", "t01")          # 模拟的机械臂一开始不在停放位：看不了，也不替人去动
     assert out["ok"] is False and out["error"] == "view_blocked" and "不动机械臂" in out["hint"]
+
+
+# ---------- 第三轮审查（2026-12-10）----------
+
+def test_put_back_object_must_have_been_placed_right_the_first_time(table, tmp_path):
+    """D3 那件在复查里重放好，盖不掉它第一遍出过的事：第一遍验证通过、人标的是偏了（虚报完成），放回去、复查里放好——原来算严格成功、虚报 0 次。"""
+    rec = go(spec_with("D3"), Person(), tmp_path)
+    assert rec["summary"]["strict"] and rec["summary"]["objects"]["cup"]["stages"] == dict(main=dict(system="placed", label="on_slot"),
+                                                                                         sweep=dict(system="placed", label="on_slot"))
+    for label in ("on_pad_off", "not_on_pad"):
+        off = dict(rec, labels=[dict(x, label=label) if x["object"] == "cup" and x["stage"] == "main" else x for x in rec["labels"]])
+        sm = trial.summarize(off)
+        assert not sm["strict"] and sm["false_completions"] == ["cup"] and sm["objects"]["cup"]["false_pass"] == ["main"], label
+        assert sm["checks"]["first_pass"] is False and sm["checks"]["reports"] is False and sm["checks"]["outcomes"] is True
+    # 第一遍放对了、验证器没认（标的是位置对，判的是不过）：算在"说法对不对"里，不再同时算成"第一遍没放好"
+    vff = dict(rec, items=[dict(i, phase="aborted", reason="verify_failed", verify="fail") if i["object"] == "medbox_a" and i["stage"] == "main" else i
+                           for i in rec["items"]])
+    sm = trial.summarize(vff)
+    assert sm["objects"]["medbox_a"]["false_fail"] == ["main"] and not sm["false_completions"]
+    assert sm["checks"]["first_pass"] is True and sm["checks"]["reports"] is False and not sm["strict"]
+
+
+def test_put_back_is_not_asked_for_when_the_object_never_reached_the_pad(table, tmp_path, monkeypatch):
+    """D3 那件第一遍没放到垫子上（这里：前面的东西搬走之前找不到它）：没有东西可放回，不问，记成没做成。原来照问，人顺手答"做完"，
+    复查里放好就算成了"干扰下恢复"。"""
+    monkeypatch.setenv("RT_MOCK_SCENARIO", "four_cup_hidden3")
+    scen = config.lib_dir() / "scenes/desk_v1/mock"
+    (scen / "four_cup_hidden3.yaml").write_text((scen / "four.yaml").read_text().replace("cup: {", "cup: {hidden_while: toner, "))
+    who = Person()
+    rec = go(spec_with("D3"), who, tmp_path)
+    assert ("disturb", "cup") not in who.asked and rec["disturbance"]["applied"] is False and "没有东西可放回" in rec["disturbance"]["note"]
+    assert rec["summary"]["objects"]["cup"]["placed_in"] == "sweep" and not rec["summary"]["checks"]["first_pass"] and not rec["summary"]["strict"]
+
+
+def test_a_bare_enter_answers_nothing_that_decides_the_record(table, tmp_path):
+    """直接回车不算回答：干扰做没做、起点区还剩什么、有没有插手、要不要作废，都要敲字。问题打出来之前敲的键会被丢掉，
+    人先敲了 n 再按回车，程序读到的是空行——空行原来等于"做完了""一件不剩""没有"。"""
+    class Reflex(Person):
+        def __init__(self):
+            super().__init__()
+            self.first = set()
+
+        def __call__(self, kind, text, info):
+            if kind in ("disturb", "leftover", "interventions", "void") and kind not in self.first:
+                self.first.add(kind)
+                self.asked.append((kind, "enter"))
+                return ""
+            return super().__call__(kind, text, info)
+
+    who = Reflex()
+    rec = go(spec_with("D4"), who, tmp_path)
+    assert who.first == {"disturb", "leftover", "interventions", "void"}
+    assert all([k for k, _ in who.asked].count(kind) == 2 for kind in who.first)             # 每一问都因为那个空行又问了一遍
+    assert rec["disturbance"]["applied"] is True and rec["leftover"] == [] and rec["summary"]["strict"]
+    assert [p["answer"] for p in rec["human"] if p["kind"] == "disturb"] == ["d"] and [p["answer"] for p in rec["human"] if p["kind"] == "leftover"] == ["", "0"]      # 空行留在记录里，但不算回答
+
+
+def test_ctrl_c_inside_an_item_is_an_interrupted_trial_not_a_finished_one(table, tmp_path):
+    """某一件做到一半按 Ctrl-C（这里：打标那一问，在这一件里面）：记成被打断、不问结尾那几问，事后能标作废（预先登记第 5 节）。
+    原来照问、记成正常结束，作废那一问答了没有就再也改不了。"""
+    spec = spec_with("D0")
+    who = Stops("label", 2, KeyboardInterrupt())
+    rec = go(spec, who, tmp_path)
+    assert (rec["stopped"], rec["closed"]) == ("interrupted", False) and "leftover" not in [k for k, _ in who.asked] and "void" not in rec
+    assert [(i["object"], i["phase"]) for i in rec["items"]] == [("medbox_a", "succeeded"), ("cup", "interrupted")] and rec["items"][1]["partial"]
+    assert not rec["summary"]["strict"] and rec["summary"]["objects"]["cup"]["system"] == "not_placed"
+    assert trial.mark_void(spec, "t01", "控制板掉电")["stopped"] == "interrupted"
+
+
+def test_records_are_replaced_whole_and_a_broken_one_is_reported_not_dropped(table, tmp_path, rt, sandbox):
+    f = sandbox / "spec.json"
+    spec = dict(spec_with("D0"), mock_scenario="four")
+    f.write_text(json.dumps(spec))
+    rec = go(spec, Person(), tmp_path)
+    d = trial.record_dir("unit")
+    assert not list(d.glob("*.tmp")) and json.loads(open(rec["file"]).read())["closed"] is True
+    (d / "t01_20990101_000000.json").write_text('{"record_version": 1, "tri')         # 半截的记录（老代码原地覆盖时掉电会留下这种）
+    assert trial.unreadable_records(spec) == ["t01_20990101_000000.json"]
+    out = rt("trial", "status", "--spec", str(f), "--backend", "mock")
+    assert out["unreadable"] == ["t01_20990101_000000.json"] and out["trials"][0]["unreadable"] == ["t01_20990101_000000.json"]
+    assert out["trials"][0]["records"] == 1 and out["trials"][0]["other_backends"] == 0 and out["done"] == 1
+    # 种子不一样的记录：汇总不算，进度也不算（原来进度照算）
+    other = json.loads(open(rec["file"]).read())
+    (d / "t01_20990102_000000.json").write_text(json.dumps(dict(other, spec_seed=999)))
+    out = rt("trial", "status", "--spec", str(f), "--backend", "mock")
+    assert out["trials"][0]["records"] == 1 and out["trials"][0]["other_spec"] == 1
+
+
+def test_process_names_cut_in_the_middle_of_a_character_do_not_break_the_process_scan(tmp_path):
+    """内核把进程名截到 15 字节：中英文混着的文件名会被截出半个字。按 UTF-8 读 /proc/<pid>/stat 会抛异常——
+    机器上有一个这样的进程，A 组每次试验都记成出错，到点时脚本也停不下来（第三轮审查复现过）。"""
+    import shutil
+    import subprocess
+
+    from nexarm_rt import procs
+
+    exe = tmp_path / "a机械臂控制x"
+    shutil.copy("/bin/sleep", exe)
+    p = subprocess.Popen([str(exe), "30"], start_new_session=True)
+    try:
+        raw = open(f"/proc/{p.pid}/stat", "rb").read()
+        with pytest.raises(UnicodeDecodeError):
+            raw.decode()                                                         # 这个进程的名字确实是坏的 UTF-8
+        st = procs.stat(p.pid)
+        assert st is not None and st[3] == str(p.pid) and procs.in_session(p.pid) == [p.pid] and trial._session_pids(p.pid) == [p.pid]
+        assert procs.alive(procs.ident(p.pid)) and p.pid in procs.children(os.getpid())
+    finally:
+        p.kill()
+        p.wait()
+    assert not procs.alive(dict(pid=p.pid, start="1")) and procs.stat(p.pid) is None
+
+
+def test_the_wait_before_a_question_is_human_time_and_ctrl_d_is_not_an_answer(monkeypatch):
+    h = trial.Human()
+    monkeypatch.setattr(h, "SETTLE_S", 0.2)
+    monkeypatch.setattr(h, "reader", lambda kind, text, info: "1")
+    h.ask("label", "?", choices=("1",))
+    assert h.log[0]["seconds"] >= 0.2                                            # 问之前等的那一下算等人的时间，不算机器时间
+    got = iter([EOFError(), "y"])
+
+    def fake_input(_prompt):
+        x = next(got)
+        if isinstance(x, Exception):
+            raise x
+        return x
+
+    monkeypatch.setattr("sys.stdin", type("T", (), {"isatty": lambda self: True})())
+    monkeypatch.setattr("builtins.input", fake_input)
+    assert trial.Human._stdin("start", "?", {}) == "y"                           # Ctrl-D 再问一次，不把试验记成出错
+
+
+# ---------- 第四轮审查（2026-12-10）----------
+
+def test_an_object_found_again_in_the_sweep_and_then_lost_was_touched_in_the_sweep(table, tmp_path):
+    """最后复查里"没找到"只在第一眼就没找到时才等于"它已经不在起点区"。复查里先找到、去抓、又找不到的（试了不止一次）是在复查里动过它：
+    按没放成算（系统对这一件的说法变成没放好）。原来当成"已经搬走"、照样算严格成功。"""
+    rec = go(spec_with("D0"), Person(), tmp_path)
+    assert rec["summary"]["strict"]
+    cup = next(i for i in rec["items"] if i["object"] == "cup" and i["stage"] == "main")
+    gone = dict(cup, stage="sweep", phase="aborted", reason="not_found", attempts=1, place_done=None, run_id=None)
+    rest = [i for i in rec["items"] if not (i["object"] == "cup" and i["stage"] == "sweep")]
+    assert trial.summarize(dict(rec, items=[*rest, gone]))["strict"]
+    sm = trial.summarize(dict(rec, items=[*rest, dict(gone, attempts=2)]))
+    assert sm["objects"]["cup"]["system"] == "not_placed" and not sm["checks"]["reports"] and not sm["strict"]
+
+
+def test_ctrl_c_while_a_skill_is_moving_is_an_interrupted_trial_too(table, tmp_path, monkeypatch):
+    """上一轮只管了提问时按的 Ctrl-C；机械臂正在走的时候按（最常见的那种）原来被记成"要人处理"、照问结尾几问、事后不能作废。"""
+    from nexarm_rt.backends.mock import MockBackend
+
+    real, n = MockBackend.pick, []
+
+    def pick(self, obs_row):
+        n.append(1)
+        if len(n) == 2:
+            raise KeyboardInterrupt
+        return real(self, obs_row)
+
+    monkeypatch.setattr(MockBackend, "pick", pick)
+    spec = spec_with("D0")
+    who = Person()
+    rec = go(spec, who, tmp_path)
+    assert (rec["stopped"], rec["closed"]) == ("interrupted", False) and "leftover" not in [k for k, _ in who.asked] and "void" not in rec
+    assert not rec["summary"]["strict"] and trial.mark_void(spec, "t01", "控制板掉电")["stopped"] == "interrupted"
+
+
+def test_the_pad_check_between_objects_is_not_machine_time_and_leftover_temp_files_are_listed(table, tmp_path):
+    spec = spec_with("D0")
+    rec = go(spec, Person(), tmp_path)
+    checks = [p for p in rec["human"] if p["kind"] == "pad_check"]
+    assert len(checks) == 4 and all(p["overhead"] and p["answer"] is None for p in checks)       # 每件放完看一眼垫子：A 组没有这一步
+    d = trial.record_dir("unit")
+    (d / "t02_20990101_000000.json.tmp").write_text("{")                                          # 换名之前断电留下的
+    assert "t02_20990101_000000.json.tmp" in trial.unreadable_records(spec)

@@ -37,17 +37,21 @@ def load_records(spec: dict, backend: str, runs: Path | None = None) -> dict:
     """{试验编号: [记录, …]}（按文件名里的时间排），只留指定后端、同一个规格种子的。"""
     d = (runs or config.runs_dir()) / "trials" / spec["id"]
     out: dict = {t["id"]: [] for t in spec["trials"]}
-    cards = {t["id"]: t for t in spec["trials"]}
     skipped = []
     for p in sorted(d.glob("*.json")) if d.exists() else []:
-        rec = json.loads(p.read_text())
-        why = ("不是这份规格里的试验" if rec.get("trial") not in out else f"后端是 {rec.get('backend')}" if rec.get("backend") != backend
-               else "规格种子不一样" if rec.get("spec_seed") != spec["seed"]
-               else "试验卡和这份规格里的不一样（规格重新生成过？）" if rec.get("row") != cards[rec["trial"]] else None)
+        try:
+            rec = json.loads(p.read_text())
+        except (OSError, ValueError):
+            # 半截的记录：不让整份汇总跟着出错，也不悄悄跳过——列出来，并且在最前面提醒（它可能就是该算数的那一条）
+            skipped.append(dict(file=p.name, why="读不出来（文件不完整？）", unreadable=True))
+            continue
+        why = (f"后端是 {rec.get('backend')}" if rec.get("trial") in out and rec.get("backend") != backend else trial.record_mismatch(spec, rec))
         if why:
             skipped.append(dict(file=p.name, why=why))
             continue
         out[rec["trial"]].append(dict(rec, _file=p.name, _sha256=hashlib.sha256(p.read_bytes()).hexdigest()))
+    # 写到一半留下的临时文件：旁边那条记录是旧的（多半是开始时留的底），完整的内容可能在这里面
+    skipped += [dict(file=p.name, why="写到一半留下的临时文件（旁边那条记录可能是旧的）", unreadable=True) for p in sorted(d.glob("*.json.tmp"))] if d.exists() else []
     return dict(by_trial=out, skipped=skipped)
 
 
@@ -107,6 +111,7 @@ def analyze(spec: dict, backend: str, runs: Path | None = None) -> dict:
                          stopped=r.get("stopped"), interventions=r.get("interventions") or None,
                          external=bool(sm.get("external")), self_report_correct=sm.get("self_report_correct"),
                          script_sha256=(r.get("runner") or {}).get("script_sha256"), code_sha256=(r.get("runner") or {}).get("code_sha256"),
+                         code_files=(r.get("runner") or {}).get("code_files"), code_links=(r.get("runner") or {}).get("code_links") or [],
                          machine_s=(sm["seconds"] or {}).get("machine"), human_s=(sm["seconds"] or {}).get("human"), skill_calls=sm["skill_calls"],
                          faults=sm["faults"], refusals=sm["refusals"], model_calls=sm["model_calls"], verify_vs_label=sm["verify_vs_label"],
                          code=(r.get("code") or {}).get("head"), dirty=bool((r.get("code") or {}).get("dirty")), speed_k=r.get("speed_k")))
@@ -138,6 +143,11 @@ def analyze(spec: dict, backend: str, runs: Path | None = None) -> dict:
         interventions=[dict(trial=r["trial"], what=r["interventions"]) for r in rows if r["interventions"]],
         # A 组（外部脚本）没有验证器：这一栏里的"判定"是脚本自己最后说的放没放好，kind 标出来，文字里也换说法
         external=any(r["external"] for r in rows), scripts=sorted({str(r["code_sha256"] or r["script_sha256"]) for r in rows if r["external"]}),
+        # 冻结的代码改没改：所有开始了的 A 组记录都拿来对，作废的、重复跑的也算（只看算数的那几条，第一条作废以后改的代码就看不出来）
+        frozen_code=frozen_code([dict(started=r.get("started"), code_files=(r.get("runner") or {}).get("code_files"),
+                                      code_links=(r.get("runner") or {}).get("code_links") or [],
+                                      code_sha256=(r.get("runner") or {}).get("code_sha256"), script_sha256=(r.get("runner") or {}).get("script_sha256"))
+                                 for recs in loaded["by_trial"].values() for r in recs if r.get("runner") and r.get("started_run")]),
         verifier=dict(
             kind="self_report" if any(r["external"] for r in rows) else "verifier",
             checks=len(vl), table={f"{lab}/{v}": c for (lab, v), c in sorted(table.items())},
@@ -160,18 +170,43 @@ def looks(spec: dict, rows: list[dict], runs: Path | None, backend: str) -> dict
     """rt trial look（不动机械臂看一眼每件认不认得出）用了几次；落在算数的试验期间的单独列出来——摆好以后先看一遍等于筛掉了认不出的情况。"""
     # 所有规格名下的都算：文档里给的 look 命令用的是热身规格（同样四件、同样的格子），只看本规格的目录就永远数不到
     d = (runs or config.runs_dir()) / "trials"
-    seen = []
+    seen, bad = [], []
     for p in sorted(d.glob("*/looks/look_*.json")) if d.exists() else []:
-        k = json.loads(p.read_text())
+        try:
+            k = json.loads(p.read_text())
+        except (OSError, ValueError):
+            bad.append(str(p.relative_to(d)))       # 半截的文件：不让整份汇总跟着出错，列出来
+            continue
         if k.get("backend") == backend and {o["object"] for o in k.get("objects") or []} & set(spec["objects"]):
             seen.append(dict(t=k["t"], spec=k.get("spec"), trial=k.get("trial")))
     seen.sort(key=lambda x: x["t"])
     first = min((r["started"] for r in rows if r["started"]), default=None)
-    return dict(total=len(seen), during_eval=[x for x in seen if first is not None and x["t"] >= first])
+    return dict(total=len(seen), during_eval=[x for x in seen if first is not None and x["t"] >= first], unreadable=bad)
+
+
+def frozen_code(rows: list[dict]) -> dict:
+    """A 组冻结的代码在试验之间变没变。以第一次试验开始时目录里的代码文件为准（那就是冻结的那一批）：
+    changed = 那一批里后来内容变了或者没了的文件——冻结的代码改过；new = 后来才出现的代码文件（脚本运行时自己写出来的 .py / .sh 就是这种），
+    单独列，不算改过；unreadable = 读不了、没法比的；links = 指向目录的符号链接（里面的代码没有算进哈希）。
+    老记录（code_files 只是文件名的列表）没有逐个文件的哈希，退回去比整批的哈希。"""
+    rows = sorted(rows, key=lambda r: r["started"] or "")
+    if not rows:
+        return dict(changed=[], new=[], unreadable=[], links=[], by="none")
+    if not all(isinstance(r.get("code_files"), dict) for r in rows):
+        shas = sorted({str(r["code_sha256"] or r["script_sha256"]) for r in rows})
+        return dict(changed=["（整批哈希不一样）"] if len(shas) > 1 else [], new=[], unreadable=[], links=[], by="whole_hash")
+    base = rows[0]["code_files"]
+    changed = sorted({f for r in rows[1:] for f, h in base.items() if r["code_files"].get(f) != h})
+    new = sorted({f for r in rows[1:] for f in r["code_files"] if f not in base})
+    return dict(changed=changed, new=new, unreadable=sorted({f for r in rows for f, h in r["code_files"].items() if h is None}),
+                links=sorted({x for r in rows for x in r["code_links"]}), by="files")
 
 
 def warnings(res: dict) -> list[str]:
     w = []
+    bad = [x["file"] for x in res["skipped_files"] if x.get("unreadable")]
+    if bad:
+        w.append(f"有 {len(bad)} 个记录文件读不出来（不完整？），没有算进去：{' '.join(bad)}。它可能是某次试验该算数的第一条记录，要人看一下。")
     if res["missing"]:
         w.append(f"规格里有 {len(res['missing'])} 个试验还没有算数的记录：{' '.join(res['missing'])}。现在的数字是中途的，不是预先登记的那个 n。")
     if len(res["code"]["heads"]) > 1:
@@ -186,15 +221,23 @@ def warnings(res: dict) -> list[str]:
         w.append(f"有 {len(res['rejudged'])} 条记录用现在的判定代码重算以后结论变了，见 rejudged。")
     if res["recovery_under_disturbance"]["not_applied"]:
         w.append(f"这些试验的干扰没做成（没轮到那一步，或者本人跳过了）：{' '.join(res['recovery_under_disturbance']['not_applied'])}")
+    if res["looks"].get("unreadable"):
+        w.append(f"有 {len(res['looks']['unreadable'])} 个 rt trial look 的记录读不出来，没有数进去：{' '.join(res['looks']['unreadable'])}")
     if res["looks"]["during_eval"]:
         w.append(f"第一次算数的试验开始以后还用过 {len(res['looks']['during_eval'])} 次 rt trial look（哪份规格名下的都算；预先登记里说算数的试验不先看）。")
     if len(res["void"]) > 2:
         over = sorted(res["void"], key=lambda v: v["file"].split("_", 1)[1])[2:]
         w.append(f"作废了 {len(res['void'])} 条。预先登记：最多重跑 2 次，超过以后的作废不再重跑（n 就少于计划的数）。"
                  f"第 3 条起作废的试验 {' '.join(sorted({v['trial'] for v in over}))} 如果有重跑的记录，按登记不该算进去——现在算进去了，报数时要手动去掉并说明。")
-    if len(res.get("scripts") or []) > 1:
-        w.append(f"A 组的脚本（命令里的文件和目录里的 .sh / .py）在试验之间改过（{len(res['scripts'])} 个不同的 sha256）："
-                 "按预先登记改了就是另一个系统，这些试验不能合在一起报。")
+    fc = res.get("frozen_code") or {}
+    if fc.get("changed"):
+        w.append(f"A 组冻结的代码在试验之间改过：{' '.join(fc['changed'])}。按预先登记改了就是另一个系统，这些试验不能合在一起报。")
+    if fc.get("new"):
+        w.append(f"A 组目录里在第一次试验之后多出了代码文件：{' '.join(fc['new'])}。脚本运行时自己写出来的不算改过；是人或 agent 后加的就算，要对着会话记录看一下。")
+    if fc.get("unreadable"):
+        w.append(f"A 组目录里这些代码文件读不了，改没改过比不出来：{' '.join(fc['unreadable'])}")
+    if fc.get("links"):
+        w.append(f"A 组目录里有指向目录的符号链接：{' '.join(fc['links'])}。里面的代码没有算进冻结的哈希，改没改过这里看不到。")
     if res["backend"] not in config.REAL_BACKENDS:
         w.append(f"这是 {res['backend']} 后端的记录，不是真机数字。")
     return w
@@ -227,7 +270,9 @@ def text(res: dict) -> str:
         return f"{r['k']}/{r['n']}" + (f"（95% 区间 {r['ci95'][0]:.3f}–{r['ci95'][1]:.3f}）" if r["n"] and "ci95" in r else "")      # 存的就是 3 位，不再取整一次
 
     lines += [f"- 严格成功：{pr(s)}",
-              "- 按干扰：" + "，".join(f"{d} {v['k']}/{v['n']}" for d, v in res["by_disturbance"].items()),
+              # 做成几次也写出来：干扰没做成的那次是照 D0 跑的，只写 1/2 看不出来
+              "- 按干扰：" + "，".join(f"{d} {v['k']}/{v['n']}" + ("" if v.get("applied") is None else f"（干扰做成 {v['applied']} 次）")
+                                   for d, v in res["by_disturbance"].items()),
               f"- 干扰做成了的试验里恢复：{pr(res['recovery_under_disturbance'])}",
               f"- 该放好的物体放好了：{pr(res['objects_placed'])}（按件；同一次试验里的几件不独立，不配区间）",
               f"- 虚报完成（系统说放好了、实际没有）：{res['false_completion']['trials']['k']} 次试验、{res['false_completion']['objects']} 件",

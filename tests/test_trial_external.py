@@ -22,12 +22,12 @@ def spec_for(work, body: str, timeout=20.0, **over):
 class Judge:
     """测试里的人：开始、打标、结尾三问。"""
 
-    def __init__(self, label="1", left="", start="y", void=""):
+    def __init__(self, label="1", left="0", start="y", void="n"):
         self.label, self.left, self.start, self.void, self.asked = label, left, start, void, []
 
     def __call__(self, kind, text, info):
         self.asked.append(kind)
-        return {"start": self.start, "label": self.label, "leftover": self.left, "void": self.void}.get(kind, "")
+        return {"start": self.start, "label": self.label, "leftover": self.left, "void": self.void, "interventions": "n"}.get(kind, "")
 
 
 def go(spec, judge, tid="t01"):
@@ -143,7 +143,7 @@ def test_bridge_faults_and_refusals_during_the_script_go_into_the_record(tmp_pat
     body = "\n".join([f"{LINE} {log} move '{{\"ok\": true}}'", f"{LINE} {log} move '{{\"ok\": false, \"refused\": \"delta_too_large\"}}'",
                       f"{LINE} {log} grip_close '{{\"ok\": true}}'", "echo '{\"placed\": true}'"])
     rec = go(spec_for(tmp_path / "a", body), Judge())
-    assert rec["summary"]["strict"] and rec["skill_calls"] == 3 and rec["bridge"] == dict(commands=3, moves=2)
+    assert rec["summary"]["strict"] and rec["skill_calls"] == 3 and rec["bridge"] == dict(commands=3, moves=1, lease=True, unfinished=0)       # 被拒绝的那条不算走了
     assert rec["items"][0]["safety"] == dict(faults=0, refusals=[dict(reason="delta_too_large", cmd="move")])
     body = f"{LINE} {log} move '{{\"ok\": false, \"fault\": \"tracking\"}}'\necho '{{\"placed\": true}}'"
     rec = go(spec_for(tmp_path / "b", body), Judge(), tid="t02")
@@ -183,13 +183,21 @@ def test_the_frozen_code_is_the_script_and_the_files_beside_it(tmp_path):
     (work / "data" / "teach.py").write_text("x = 1\n")
     (work / "photos" / "p.jpg").write_text("jpg")
     a = trial._code_hash(work, spec["runner"]["command"])
-    assert a["code_files"] == ["main.py", "run_task.sh"] and a["script_sha256"] and a["code_sha256"]
+    assert sorted(a["code_files"]) == ["main.py", "run_task.sh"] and a["script_sha256"] == a["code_files"]["run_task.sh"] and a["code_sha256"]
+    assert a["script"] == "run_task.sh" and a["code_links"] == []
     (work / "photos" / "q.jpg").write_text("jpg")                       # 照片、数据、环境不算
     (work / "data" / "teach.py").write_text("x = 2\n")
     assert trial._code_hash(work, spec["runner"]["command"]) == a
     (work / "main.py").write_text("print(2)\n")                        # 脚本用到的文件改了：入口没变，整批的哈希变了
     b = trial._code_hash(work, spec["runner"]["command"])
     assert b["script_sha256"] == a["script_sha256"] and b["code_sha256"] != a["code_sha256"]
+    # ./py main.py：记的是 main.py，不是 ./py 那个外壳。指向目录的符号链接不跟进去，但记下来
+    (work / "py").write_text("#!/bin/sh\n")
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / "helper.py").write_text("y = 1\n")
+    (work / "lib").symlink_to(tmp_path / "elsewhere")
+    c = trial._code_hash(work, ["./py", "main.py"])
+    assert c["script"] == "main.py" and c["script_sha256"] == c["code_files"]["main.py"] and c["code_links"] == ["lib"] and "py" in c["code_files"]
 
 
 def test_the_summary_calls_a_script_s_own_claim_what_it_is(tmp_path):
@@ -209,7 +217,51 @@ def test_the_summary_calls_a_script_s_own_claim_what_it_is(tmp_path):
     spec2 = dict(spec, trials=[*spec["trials"]])
     trial.run_trial(dict(spec2), "t02", "mock", None, trial.Human(reader=Judge()), None, allow_dirty=True)
     sorted(trial.record_dir("ext").glob("t02_*.json"))[0].unlink()   # 让改过脚本之后的那条成为 t02 算数的记录
-    assert any("改过" in w for w in at.analyze(spec, "mock")["warnings"])
+    res = at.analyze(spec, "mock")
+    assert any("改过：run_task.sh" in w for w in res["warnings"]) and res["frozen_code"]["changed"] == ["run_task.sh"]
+
+
+def test_a_file_the_script_writes_at_run_time_is_not_a_changed_frozen_script(tmp_path):
+    """脚本运行时自己写出来的 .py（第三轮审查复现过）：原来整批哈希变了，汇总说"脚本改过、这些试验不能合在一起报"。"""
+    import importlib.util
+
+    sp = importlib.util.spec_from_file_location("analyze_trials", config.REPO / "scripts" / "analyze_trials.py")
+    at = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(at)
+    spec = spec_for(tmp_path / "a", 'date +%N > last_plan.py; echo \'{"placed": true}\'')
+    go(spec, Judge())
+    time.sleep(1.1)                                                # 记录文件名按秒
+    go(spec, Judge(), tid="t02")
+    res = at.analyze(spec, "mock")
+    assert res["frozen_code"] == dict(changed=[], new=["last_plan.py"], unreadable=[], links=[], by="files")
+    assert not any("不能合在一起报" in w for w in res["warnings"]) and any("多出了代码文件：last_plan.py" in w for w in res["warnings"])
+
+
+def test_the_runner_registers_itself_with_the_bridge_and_a_dead_runner_blocks_commands(tmp_path):
+    """rt trial run 被 SIGKILL 以后，run_task.sh 起的子进程收不到信号、接着发命令（第三轮审查复现过）。不靠信号的那一道：
+    试验开始时登记这个进程，登记的进程没了，桥接拒绝开串口的命令。"""
+    spec = spec_for(tmp_path / "a", f'cat "{bridge.lease_file()}" > seen.json; echo "$NXB_TRIAL" > token.txt; echo \'{{"placed": true}}\'')
+    assert bridge.lease_state() == dict(held=False, alive=False)
+    rec = go(spec, Judge())
+    seen = json.loads((tmp_path / "a" / "seen.json").read_text())           # 脚本跑着的时候登记在
+    assert seen["proc"] == trial._proc_id(__import__("os").getpid()) and seen["trial"] == "t01" and rec["bridge"]["lease"] is True
+    assert bridge.lease_state()["held"] is False                             # 试验结束就撤掉
+    token = (tmp_path / "a" / "token.txt").read_text().strip()               # 脚本环境里的记号就是登记里的那个，每次试验一个
+    assert token and token == seen["token"] and token.startswith("ext/t01/")
+    lim = dict(speed=100.0, max_delta=None, unlimited=True)
+    assert bridge.gate(False, True, lim) is None
+    bridge.write_lease(dict(by="rt trial run", trial="t09", proc=dict(pid=seen["proc"]["pid"], start="1")))       # 登记的进程已经不在了
+    assert bridge.lease_state()["alive"] is False
+    assert bridge.gate(False, True, lim)["refused"] == "runner_gone" and bridge.gate(False, False, lim, serial=True)["refused"] == "runner_gone"
+    assert bridge.gate(False, False, lim, serial=False) is None              # 只拍照的不拦
+    assert bridge.drop_lease(pid=1) is False and bridge.drop_lease(only_dead=True) is True and bridge.gate(False, True, lim) is None
+    bridge.write_lease(dict(by="rt trial run", trial="t09", proc=trial._proc_id(__import__("os").getpid())))       # 还在跑的试验：不许再开一次，clear 也不撤
+    with pytest.raises(SystemExit, match="另一次试验还在跑"):
+        bridge.open_session(30)
+        trial._external_ready(spec, "p2")
+    assert bridge.drop_lease(only_dead=True) is False and bridge.gate(False, True, lim) is None
+    bridge.lease_file().write_text("{not json")                               # 读不懂的登记：宁可拒绝
+    assert bridge.gate(False, True, lim)["refused"] == "runner_gone"
 
 
 def test_on_the_real_arm_the_session_must_be_open_long_enough_before_a_trial_counts(tmp_path):
