@@ -372,6 +372,147 @@ def test_hover_high_and_demo_offset_reach_project_two_commands(rt, monkeypatch, 
     assert not be._cmd("look", flags=("--hover-high", "--grasp-k", 1.2, "--grasp-res", "300,0,0,0")).get("ok")        # 差量太大：拒绝
 
 
+def _joint_writes(log) -> np.ndarray:
+    """AGENT_JOINT_LOG 里写给从臂的每一行（底座、肩、肘、腕俯仰、腕旋转、夹爪）。"""
+    return np.array([[int(v) for v in ln.split()[2:8]] for ln in Path(log).read_text().splitlines() if ln.split()[1] == "w"])
+
+
+def test_hover_extra_arrives_high_directly_above_then_descends_once_straight_down(rt, monkeypatch, testbox, sandbox):
+    """本人 2026-12-09 04:2x：立着的瓶子"在z轴上不动，只是移动到正上方，然后再下降到位夹取"。原来的抬高悬停只比夹取位高 0.5–1.15 个 UP，
+    从 park 过去一边移一边降，04:17 到瓶子跟前手指差不多在瓶盖那么高，把瓶子碰倒了。--hover-extra：悬停在平移高度上再抬，
+    到了正上方 descend 一条关节直线竖直下到同一个夹取位；夹住后竖直抬回这个高度再走，不在它上面再抬；放置垫那边一点不变。"""
+    from nexarm_rt import capture, library
+
+    monkeypatch.setenv("RT_BACKEND", "p2fake")
+    be = capture.backend(library.scene("desk_v1"))
+    up = np.array([0, 102, 5, 88, 0])
+    base = ("--hover-high", "--grasp-k", 1.2)
+    extra = (*base, "--hover-extra=1.0")
+    got = {}
+    for name, flags in (("high", base), ("extra", extra)):
+        if got:
+            assert be._cmd("recover")["ok"]                                   # 第二次也从 park 出发
+        assert be._cmd("look", flags=flags)["ok"]
+        logs = {w: sandbox / f"{name}.{w}.txt" for w in ("hover", "descend", "carry")}
+        h = be._cmd("hover", flags=flags, env={"AGENT_JOINT_LOG": str(logs["hover"])})
+        g = be._cmd("descend", flags=flags, env={"AGENT_JOINT_LOG": str(logs["descend"])})
+        assert h["ok"] and g["ok"], (h, g)
+        assert be._cmd("grip", "close", flags=(*flags, "--grip-cap", 1840))["ok"]
+        c = be._cmd("carry", "--to", "pad", "--to-start", flags=(*flags, "--grip-cap", 1840, "--place-k", 1.5), env={"AGENT_JOINT_LOG": str(logs["carry"])})
+        assert c["ok"] and c["placed"], c
+        got[name] = dict(h=np.array(h["joints"][:5]), g=np.array(g["joints"][:5]), **{w: _joint_writes(f) for w, f in logs.items()})
+    h0, g0, h1, g1 = got["high"]["h"], got["high"]["g"], got["extra"]["h"], got["extra"]["g"]
+    assert np.abs(h1 - (h0 + 1.0 * up)).max() <= 3, (h0, h1)                  # 悬停高了 1.0 个 UP，水平位置（底座、手腕）不变
+    assert np.abs(g1 - g0).max() <= 3, (g0, g1)                               # 夹取位一样：只改从哪儿下去
+    # 过去的路上不比悬停位高（没有先冲高、被限位夹住再下来）
+    assert got["extra"]["hover"][:, 1].max() <= h1[1] + 3, got["extra"]["hover"][:, 1].max()
+    # 一次下去：descend 写出的每一行都在 悬停 → 夹取 这条关节直线上，肩关节只往下走，没有先抬一下或拐弯
+    down, seg = got["extra"]["descend"][:, :5], g1 - h1
+    t = (down - h1) @ seg / (seg @ seg)
+    off = down - h1 - np.outer(t, seg)
+    assert len(down) > 5 and np.abs(off).max() <= 4 and np.all(np.diff(down[:, 1]) <= 1), (off, down[:, 1])
+    assert (h1 - g1)[1] >= (h0 - g0)[1] + 95                                  # 下降段比原来长约 1 个 UP（肩关节 102 计数）
+    # 夹住后搬走：先竖直抬回这个悬停高度，全程不在它上面再抬 1.6 个 UP
+    writes = got["extra"]["carry"]
+    assert writes[:, 1].max() <= h1[1] + 40
+    # 底座开始转之前，肩关节已经抬了夹取位到悬停位的八成以上（项目二的平滑轨迹在悬停位那个拐角会切一点，假硬件里约九成）
+    i_turn = int(np.argmax(np.abs(writes[:, 0] - g1[0]) > 3))
+    assert i_turn > 0 and writes[i_turn, 1] >= g1[1] + 0.8 * (h1[1] - g1[1]), (i_turn, writes[i_turn], g1, h1)
+    # 放置垫那边一点不变：从松手前最后一行起，两种悬停下写给从臂的完全一样
+    tails = []
+    for name in ("high", "extra"):
+        w = got[name]["carry"]
+        i_rel = int(np.argmax(w[:, 5] < w[0, 5] - 100))
+        assert i_rel > 0, w[:, 5]
+        tails.append(w[i_rel - 1:])
+    assert tails[0].shape == tails[1].shape and np.abs(tails[0] - tails[1]).max() <= 1, (tails[0][:3], tails[1][:3])
+    # 停在抬高后的悬停位时回 park（拍参考结束、pick 半路失败）：不在它上面再抬 1.6 个 UP（原来会冲到肩关节限位被夹住）
+    assert be._cmd("recover")["ok"] and be._cmd("look", flags=extra)["ok"] and be._cmd("hover", flags=extra)["ok"]
+    log = sandbox / "park_from_hover.txt"
+    r = be._cmd("park", flags=extra, env={"AGENT_JOINT_LOG": str(log)})
+    w = _joint_writes(log)
+    assert r["ok"] and w[:, 1].max() <= h1[1] + 3, (r, w[:, 1].max())
+    # 夹空以后从夹取高度回 park：先竖直抬到抬高后的悬停位那么高（平滑轨迹在拐角切一点，到九成以上），不更高
+    assert be._cmd("look", flags=extra)["ok"] and be._cmd("hover", flags=extra)["ok"] and be._cmd("descend", flags=extra)["ok"]
+    log = sandbox / "park_from_grasp.txt"
+    r = be._cmd("park", flags=extra, env={"AGENT_JOINT_LOG": str(log)})
+    w = _joint_writes(log)
+    i_turn = int(np.argmax(np.abs(w[:, 0] - g1[0]) > 3))
+    assert r["ok"] and g1[1] + 0.9 * (h1[1] - g1[1]) <= w[:, 1].max() <= h1[1] + 3 and w[i_turn, 1] >= g1[1] + 0.8 * (h1[1] - g1[1]), (r, w[:, 1].max(), w[i_turn])
+    # 写错的数都拒绝，不夹紧、不忽略
+    for flags in (("--hover-extra=1.0", "--grasp-k", 0.5), (*base, "--hover-extra=1.5"), (*base, "--hover-extra=-0.2"), (*base, "--hover-extra=nan")):
+        r = be._cmd("look", flags=flags)
+        assert not r["ok"] and r.get("refused_by") == "rt_launcher", (flags, r)
+
+
+def test_raise_stays_inside_joint_limits_and_knows_the_raised_hover_in_every_command(capsys):
+    """raised()：超出关节限位时整体少抬（还是沿"往上"），不让项目二逐个关节夹住；这条命令自己不算目标（park）也知道抬高后的悬停位在哪；
+    目标位（悬停位）超限照样拒绝。用一个假的 robot 模块直接测 install_height_offsets，不开子进程。"""
+    import types
+
+    from nexarm_rt.backends import p2_launch
+
+    UP6 = np.array([0, 102, 5, 88, 0, 0])
+    LIM = np.array([[1170, 2700], [1170, 2080], [1320, 2880], [1860, 3078], [1018, 3078], [1190, 2100]])
+
+    def make(state):
+        class Pad:
+            def pose(self, xy, a, kind):
+                return [2400, 1600, 2000, 2500, 2000, 1200]
+
+        r = types.SimpleNamespace(LIMITS=LIM, CLEAR=1.6, PLACE_CLEAR=0.0, grasp_map=types.SimpleNamespace(PadModel=Pad),
+                                  up_for=lambda pose: UP6, pad_up=lambda: UP6, load_state=lambda: state)
+        r.raised = lambda pose, k=1.6: [int(round(v)) for v in np.asarray(pose, float) + k * UP6]
+        def poses(st):
+            b = st["target"].get("base", 1800)
+            return [b, *st["target"]["hs"], 2500, 1800, 1200], [b, st["target"]["hs"][0] - 80, 1700, 2420, 1800, 1200], np.zeros(2)
+
+        r._target_poses = poses
+        return r
+
+    # 状态里有目标：装好的时候就算出了抬高后的悬停位（这条命令自己没算目标），从它回 park 不再往上抬
+    st = {"target": {"area": "start", "hs": [1780, 1700]}}
+    rb = make(st)
+    p2_launch.install_height_offsets(rb, 1.0, None, None, True, None, 1.0)
+    H = [int(round(v)) for v in np.array([1800, 1780, 1700, 2500, 1800, 1200], float) + 2.6 * UP6]
+    assert rb.raised(H) == H
+    # 在它正下方（同一个底座）从夹取高度往上抬：到它那么高为止
+    assert rb.raised([1800, 1850, 1700, 2420, 1800, 1200], 2.6)[1] == H[1]
+    # 状态里的目标和机械臂所在的位置对不上（底座差得远）：不拿那边的悬停高度封顶（否则会算成 0、不抬就转底座），照常抬，只按限位少抬
+    assert rb.raised([2200, 1850, 1700, 2420, 2200, 1200], 2.6)[1] == 2080
+    assert rb._target_poses(st)[0][:5] == H[:5]
+    # 状态里没有目标（high 是空的）：离限位近的姿势只抬到肩关节正好 2080，五个关节一起按"往上"的比例少抬，不是只把肩关节夹住
+    rb = make({})
+    p2_launch.install_height_offsets(rb, 1.0, None, None, True, None, 1.0)
+    q = [1800, 2000, 1700, 2600, 1800, 1200]
+    out = rb.raised(q)
+    k = (2080 - 2000) / 102
+    assert out[1] == 2080 and abs(out[3] - (2600 + k * 88)) <= 1 and abs(out[2] - (1700 + k * 5)) <= 1, out
+    assert rb.raised([1800, 1700, 1700, 2500, 1800, 1200], 1.0)[1] == 1802          # 不靠近限位：照常抬
+    assert p2_launch._lift_room(np.array([1800, 2090, 1700, 2600, 1800]), UP6[:5], LIM) < 0      # 已经在限位外：一点不抬
+    assert rb.raised([1800, 2090, 1700, 2600, 1800, 1200])[1] == 2090
+    w = rb.raised([1800, 1700, 1700, 3000, 1800, 1200])                          # 腕俯仰先到限位：按它少抬，肩关节跟着少抬
+    assert w[3] == 3078 and abs(w[1] - (1700 + (78 / 88) * 102)) <= 1, w
+    # 目标的悬停位抬高后超限：拒绝（一行 JSON 退出），不夹紧
+    rb = make({})
+    p2_launch.install_height_offsets(rb, 1.0, None, None, True, None, 1.0)
+    with pytest.raises(SystemExit) as e:
+        rb._target_poses({"target": {"area": "start", "hs": [1900, 1700]}})          # 1900 + 2.6 × 102 = 2165 > 2080
+    assert "悬停位超出关节限位" in str(e.value)
+    # 状态里的目标算不了（超限、不在覆盖范围）：装的时候不拒绝（park、recover 要能走），stderr 里只写原因，不抄拒绝的那行 JSON
+    capsys.readouterr()
+    rb = make({"target": {"area": "start", "hs": [1900, 1700]}})
+    p2_launch.install_height_offsets(rb, 1.0, None, None, True, None, 1.0)
+    err = capsys.readouterr().err
+    assert "悬停位超出关节限位" in err and '"ok"' not in err and "算出了抬高悬停位" in err, err
+    assert rb.raised(q)[1] == 2080
+    # 放置垫上的目标不加 hover_extra（只为起点区立着的瓶子）
+    rb = make({})
+    p2_launch.install_height_offsets(rb, 1.0, None, None, True, None, 1.0)
+    pad_h = rb._target_poses({"target": {"area": "pad", "hs": [1700, 1700]}})[0]
+    assert pad_h[1] == round(1700 + 1.6 * 102), pad_h
+
+
 def test_an_upright_tall_object_is_grasped_once_and_never_probed_downward(rt, monkeypatch, testbox, sandbox):
     """长轴沿"竖直方向"：可能是立着，也可能正好朝那边躺着。认成立着的高物体就只按立着抓一次（悬停抬高、示范高度），
     夹空了报 empty_grasp、回 park，不在同一次 pick 里换成往下探（本人 2026-12-08 定：往下探把立着的瓶子顶歪了）。"""
@@ -664,18 +805,510 @@ def test_wrist_reference_is_captured_by_hand_placing_then_calibrated(rt, monkeyp
     monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1800")                     # 合到 1840 时瓶子在 1800 顶住：落后 40，算夹住
     got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright")
     assert got["ok"] and got["shots_used"] == [1, 2, 3] and got["lifted"], got
-    assert np.allclose(got["jacobian"]["J"], [[8, 1], [-1, 9]], atol=0.05) and got["center_drift_px"] < 0.5
+    assert np.allclose(got["jacobian"]["J"], [[8, 1], [-1, 9]], atol=0.05) and got["residual_max_px"] < 0.5
     ref = json.loads((sandbox / "lib/objects/testbox/wrist_ref/upright/ref.json").read_text())
     assert ref["wrist_rel"] == -94 and ref["grasp_k"] == 1.0 and [s["hold"]["lead"] for s in ref["shots"]] == [40, 40, 40]
     assert all(len(s["sha256"]) == 64 and len(s["mask_sha256"]) == 64 for s in ref["shots"])
     work = Path(ref["work"])
     sent = [json.loads(line)["words"] for line in (work / "p2" / "commands.jsonl").read_text().splitlines()]
     moves = [w[0] if w[0] != "grip" else f"grip {w[1]}" for w in sent if w[0] not in ("rtstate", "rtsay", "rtsnap")]
-    assert moves == ["rtaim", "hover", "descend", *["grip close", "grip open", "rtshift"] * 3, *["rtshift"] * 6, "hover", "park"], moves
+    assert moves == ["rtaim", "hover", "descend", *["grip close", "grip open", "rtshift"] * 3, *["rtshift"] * 6, "hover", "park", "rtlocate"], moves
+    assert "stand" in got and "stand" in ref                                          # 停放位上用支架相机量一次瓶子（真值），不动机械臂
     assert [w[1:] for w in sent if w[0] == "rtshift"][:1] == [["0", "0"]]            # 合爪张开之后先回到准确的抓取位再拍
     assert all("--wrist-rel" not in w for w in sent)                                  # 开关在 argv 里，不在命令词里
     # 采集用自己的目录：同一天别的采集命令不带这个物体的开关
     assert not (capture_session(sandbox) / "p2" / "adapter.json").exists()
+
+
+# 假舵机照 2026-12-08 23:19 真机标定时量到的样子（runs/capture/20261208/wristref_toner_upright_231904/p2/commands.jsonl）：
+# 肩关节往上走不动（死区 20）、每条命令一开串口往下沉 3；肘往上落后 15；其余几个计数。用同样的开关重放当晚 7 下，读数和真机差几个计数以内。
+SERVO_REAL = "4:4,20:0,15:0,5:5,5:5@0,-3,0,0,0"
+
+
+def _probe_sequence(out, flags):
+    """拍参考时的那一串：rtaim → hover → descend → rtshift 0 0 → 前后左右各 ±4 再回来。返回每一下 rtshift 的结果。"""
+    assert launch(out, "rtaim", "300", "200", "45", flags=flags)[1]["ok"]
+    assert launch(out, "hover", "--quiet", flags=flags)[1]["ok"]
+    assert launch(out, "descend", "--quiet", flags=flags)[1]["ok"]
+    probe = (*flags, "--shift-step-max", "8", "--shift-total-max", "4")
+    got = [launch(out, "rtshift", "0", "0", flags=flags)[1]]
+    for d in (("4", "0"), ("-8", "0"), ("4", "0"), ("0", "4"), ("0", "-8"), ("0", "4")):
+        got.append(launch(out, "rtshift", *d, flags=probe)[1])
+    assert all(g["ok"] for g in got), got
+    return got
+
+
+def test_fake_servo_lags_like_the_real_arm_and_rtshift_reports_command_and_reading(tmp_path):
+    """假舵机：读数不再等于指令。rtshift 报这一下的指令、读数和差。
+    照项目二的做法（每条命令开串口把目标设成读数，--no-hold）：三次回到同一个指令，肩关节一次比一次低，真机 12-08 当晚就是这样。"""
+    pin = ("--wrist-rel", "-94", "--grasp-k", "1.0", "--hover-high", f"--fake-servo={SERVO_REAL}", "--no-hold")
+    got = _probe_sequence(tmp_path, pin)
+    centres = [g for g in got if g["offset"] == [0.0, 0.0]]
+    assert len(centres) == 3 and len({tuple(g["target"]) for g in centres}) == 1            # 指令一模一样
+    sh = [g["joints"][1] for g in centres]
+    assert sh[0] > sh[1] > sh[2] and sh[0] - sh[2] >= 10, sh                                # 读数一次比一次低
+    assert len((tmp_path / "fake_servo_sag.jsonl").read_text().splitlines()) >= 3           # 没到位的关节每开一次串口卸一次力
+    for g in got:
+        assert g["err"] == [g["joints"][j] - g["target"][j] for j in range(5)]
+        assert len(g["before"]) == 5 and len(g["target_before"]) == 5
+    assert not (tmp_path / "arm_hold.json").exists()
+
+
+def test_holding_the_last_command_stops_the_sinking(tmp_path):
+    """开串口时保持上一条指令（本人 2026-12-09 同意）：同样的假舵机、同样的一串，一次卸力都没有，肩关节不再一条命令沉一点。
+    假舵机只在"目标被设成读数、而原来扛着的目标不在那儿"时下沉：开串口那一下保持了，之后的轨迹还得从保持的指令出发
+    （Arm.cmd 跟着改），不然轨迹第一步又把目标拉回读数。后两次回到原处（来的方向一样）读数相同；第一次是从上面下来的，
+    差的只是死区（肩关节往下到位、往上十几个计数不动）。每次的决定记在 arm_hold.jsonl。"""
+    pin = ("--wrist-rel", "-94", "--grasp-k", "1.0", "--hover-high", f"--fake-servo={SERVO_REAL}")
+    got = _probe_sequence(tmp_path, pin)
+    assert not (tmp_path / "fake_servo_sag.jsonl").exists(), (tmp_path / "fake_servo_sag.jsonl").read_text()
+    sh = [g["joints"][1] for g in got if g["offset"] == [0.0, 0.0]]
+    assert sh[1] == sh[2] and sh[0] - sh[2] <= 5, sh
+    log = [json.loads(line) for line in (tmp_path / "arm_hold.jsonl").read_text().splitlines()]
+    assert log[0]["used"] is False and log[0]["why"] == "no_record"                         # 第一条命令还没有记录：照项目二
+    assert all(x["used"] for x in log[1:]) and {x["word"] for x in log} >= {"hover", "descend", "rtshift"}, log
+    rec = json.loads((tmp_path / "arm_hold.json").read_text())
+    assert rec["word"] == "rtshift" and rec["cmd"][:5] == got[-1]["target"]
+
+
+def test_hold_falls_back_to_the_reading_when_the_record_is_far_or_old(tmp_path):
+    """记录离读数太远（被手推过、断过电）或太旧：照项目二的做法设成读数，不往记录那里跳。"""
+    import time
+
+    rec = tmp_path / "arm_hold.json"
+    assert launch(tmp_path, "rtstate")[1]["ok"]                                             # 假臂在 park，记下了 park
+    park = json.loads(rec.read_text())["cmd"]
+    far = [park[0] + 31, *park[1:]]
+    rec.write_text(json.dumps(dict(cmd=far, t=time.time(), word="test")))
+    assert launch(tmp_path, "rtstate")[1]["joints"][:5] == park[:5]                         # 没往记录那里跳
+    near = [park[0] + 20, *park[1:]]
+    rec.write_text(json.dumps(dict(cmd=near, t=time.time() - 601, word="test")))
+    assert launch(tmp_path, "rtstate")[1]["joints"][:5] == park[:5]
+    rec.write_text(json.dumps(dict(cmd=near, t=time.time(), word="test")))
+    assert launch(tmp_path, "rtstate")[1]["joints"][:5] == near[:5]                         # 近、新：保持记录里的指令（假串口照指令走）
+    log = [json.loads(line) for line in (tmp_path / "arm_hold.jsonl").read_text().splitlines()]
+    assert [x["used"] for x in log[-3:]] == [False, False, True] and [x.get("why") for x in log[-3:-1]] == ["too_far", "too_old"]
+
+
+def test_hold_keeps_a_sagging_arm_up_but_releases_one_pressing_on_something(tmp_path):
+    """逐个关节：读数在指令下面（扛着重量往下沉）保持；读数在指令上面超过 3 计数（指尖顶着桌面、瓶盖，舵机在往下顶）
+    这个关节照项目二设成读数，把劲卸掉。只看管上下的关节（肩、腕俯仰）。"""
+    import time
+
+    rec = tmp_path / "arm_hold.json"
+    assert launch(tmp_path, "rtstate")[1]["ok"]
+    now = json.loads(rec.read_text())["cmd"]                                                 # 假臂现在的读数
+    for dj, sh in ((+12, "cmd"), (-12, "reading"), (-3, "cmd")):
+        cmd = [now[0], now[1] + dj, now[2] + 5, *now[3:]]                                    # 肩关节：+ 是往上；肘不管上下，照保持
+        rec.write_text(json.dumps(dict(cmd=cmd, t=time.time(), word="test")))
+        got = launch(tmp_path, "rtstate")[1]["joints"][:5]
+        x = json.loads((tmp_path / "arm_hold.jsonl").read_text().splitlines()[-1])
+        assert x["used"] and x["push"]["2"] == -dj and x["released"] == ([2] if sh == "reading" else []), x
+        assert got == [now[0], now[1] if sh == "reading" else cmd[1], cmd[2], *cmd[3:5]], (got, cmd, now)
+        now = got
+
+
+def test_hold_does_not_keep_pressing_after_a_descent_lands_on_something(tmp_path):
+    """审查找到的情形：下到抓取位时指尖落在东西上（假桌面把肩关节顶在指令上面 12 计数）。之后的命令（rtstate、合爪）开串口时
+    肩关节不保持那条压下去的指令，照项目二设成读数；不保持时（--no-hold）也是这样。"""
+    pin = ("--wrist-rel", "-94", "--grasp-k", "0.0")
+    for mode, extra in (("hold", ()), ("nohold", ("--no-hold",))):
+        out = tmp_path / mode
+        out.mkdir()
+        flags = (*pin, *extra)
+        assert launch(out, "rtaim", "300", "200", "45", flags=flags)[1]["ok"]
+        assert launch(out, "hover", "--quiet", flags=flags)[1]["ok"]
+        tgt = launch(out, "descend", "--quiet", flags=flags)[1]["joints"]
+        floor = (*flags, "--fake-shoulder-floor", f"{tgt[1] + 12}@{tgt[0]}")
+        assert launch(out, "rtstate", flags=floor)[1]["joints"][1] == tgt[1] + 12
+        assert json.loads((out / "fake_pose.json").read_text())[1] == tgt[1] + 12, mode       # 指令跟着读数，不再往下顶
+        g = launch(out, "rtgrip", flags=(*floor, "--grip-full"))[1]
+        assert g["ok"] and json.loads((out / "fake_pose.json").read_text())[1] == tgt[1] + 12, (mode, g)
+        if mode == "hold":
+            x = [json.loads(line) for line in (out / "arm_hold.jsonl").read_text().splitlines()]
+            assert x[-2]["word"] == "rtstate" and x[-2]["released"] == [2], x[-2]
+
+def _wristref_env(monkeypatch, tmp_path, shift):
+    from nexarm_rt import cli
+
+    empty, bottle = _wrist_scenes(tmp_path)
+    monkeypatch.setattr(cli, "_confirm", lambda _q: True)
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(empty))
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_AFTER_GRIP", str(bottle))
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_SHIFT", shift)
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1800")
+    return empty, bottle
+
+
+def test_wrist_reference_calibration_uses_where_the_arm_really_went(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """舵机走不到指令（照真机当晚的量级）：按读数算实际挪了多少再拟合，雅可比还是对的；按指令拟合的会偏。
+    注意：假画面就是按"读数 → 换成平移 → 乘 J"生成的，和被测代码用的是同一种换算（M 各自独立估），所以这里验的是按读数换算这条路
+    接得对（符号、投影、M 的估法），不验真机上关节误差怎么变成画面位移；肩关节离开平面的那部分对画面的影响这里设成 0。"""
+    _upright_wrist_box(sandbox, testbox)
+    _wristref_env(monkeypatch, tmp_path, J_FAKE + ",0,0")
+    monkeypatch.setenv("RT_P2_FAKE_SERVO", SERVO_REAL)
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright")
+    assert got["ok"], got
+    assert np.allclose(got["jacobian"]["J"], [[8, 1], [-1, 9]], atol=0.6), got["jacobian"]
+    off = np.abs(np.subtract(got["jacobian_commanded"]["J"], [[8, 1], [-1, 9]])).max()
+    assert off > 1.5, got["jacobian_commanded"]                                                  # 把指令当成位置：差得多
+    assert got["arm"]["worst_off_plane"]["joint"] == "肩关节" and got["arm"]["worst_off_plane"]["counts"] < -6
+    ref = json.loads((sandbox / "lib/objects/testbox/wrist_ref/upright/ref.json").read_text())
+    assert ref["jacobian"]["fit_on"] == "actual" and len(ref["jacobian"]["arm"]["actual_ref"]) == 7
+
+
+def test_wrist_reference_blames_the_arm_when_it_sank_and_the_bottle_when_the_arm_was_fine(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """标定对不上时先看读数：肩关节沉下去（不是平移）、画面跟着动 → 报机械臂没走到；机械臂走到了、画面却跳了 → 才说瓶子被碰。"""
+    _upright_wrist_box(sandbox, testbox)
+    # 和当晚一样只拍 1 张：拍参考时肩关节只差几个计数，标定那几下沉到差 20（拍 3 张时到最后一张已经沉到底，差不多是常数，会被拟合的常数项吃掉）。
+    # 每沉 1 计数画面往上 1.2 px（高度变了），平移换算不进去。照项目二原来的做法（开串口把目标设成读数）肩关节一条命令沉一点
+    _wristref_env(monkeypatch, tmp_path, J_FAKE + ",0,0,0,-1.2")
+    monkeypatch.setenv("RT_P2_FAKE_SERVO", SERVO_REAL)
+    monkeypatch.setenv("RT_P2_FAKE_NO_HOLD", "1")
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright", "--shots", "1")
+    assert not got["ok"] and got.get("lifted"), got
+    assert got["error"].startswith("机械臂没走到指令的位置") and "肩关节" in got["error"] and "瓶子被碰" not in got["error"], got["error"]
+    assert not (sandbox / "lib/objects/testbox/wrist_ref/upright/ref.json").exists()
+
+    # 同一个假舵机、同一个假画面，开串口时保持上一条指令（2026-12-09 起的默认）：肩关节不再越沉越多，标定过了
+    monkeypatch.delenv("RT_P2_FAKE_NO_HOLD")
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright", "--shots", "1")
+    assert not (Path(got["since_ref"]["photo"]).parents[1] / "p2/fake_servo_sag.jsonl").exists()   # 一次卸力都没有
+    # 剩下的是死区：肩关节往下到位、往上十几个计数不动，标定往前那几下肩关节没跟上（偏离平面 7–10 计数），画面跟着偏的那点
+    # 被拟合吃进去，J 的一个元素差 2 左右。这个保持治不了（不是越沉越多），闭环对正时一张张照片补得回来
+    assert got["ok"] and np.allclose(got["jacobian"]["J"], [[8, 1], [-1, 9]], atol=2.5) and got["jacobian"]["rms_px"] < 3.0, got
+    assert min(o[1] for o in got["arm"]["off_plane"]) > -12, got["arm"]
+    assert (sandbox / "lib/objects/testbox/wrist_ref/upright/ref.json").exists()
+
+    # 舵机照指令走（读数 = 指令），第 6 次拍手腕（空的、合着、参考、标定起点、标定第 1–2 下）之后瓶子在画面里跳了 12 px：
+    # 标定不过，原来那份参考留着（新的没存）
+    monkeypatch.delenv("RT_P2_FAKE_SERVO")
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_SHIFT", J_FAKE + ",0,0")
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_BUMP", "6,12,0")
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright", "--shots", "1")
+    assert not got["ok"], got
+    assert got["error"].startswith("机械臂按读数换算走到了") and "瓶子被碰动了" in got["error"], got["error"]
+
+    # 瓶子在拍完参考之后、标定之前动了（12-08 23:19：语音让转瓶子、随后按了回车不拍）：标定相对起点重拍的那张算，照样过；动了多少记下来
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_BUMP", "3,10,0")
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright", "--shots", "1")
+    assert got["ok"] and got["residual_max_px"] < 0.5, got
+    assert np.allclose(got["since_ref"]["e"], [10, 0], atol=0.5), got["since_ref"]
+
+
+def test_upright_pick_alignment_checks_the_arm_readings_before_blaming_the_image(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """对正时每一下都记指令、读数、走了几成。舵机照真机的样子落后：闭环照样对得上。一下平移读数几乎没动：
+    报"机械臂没跟上"（align_no_progress，cause = arm_lag），不说雅可比不对、瓶子被碰。"""
+    _upright_wrist_box(sandbox, testbox)
+    empty, bottle = _wristref_env(monkeypatch, tmp_path, J_FAKE + ",0,0")
+    assert rt("capture", "wristref", "--object", "testbox", "--pose", "upright")["ok"]
+    monkeypatch.delenv("RT_P2_FAKE_WRIST_AFTER_GRIP")
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(bottle))
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_SHIFT", J_FAKE + ",30,-25")
+
+    def pick_detail():
+        ev = [json.loads(line) for line in (RunLog.current().dir / "events.jsonl").read_text().splitlines()]
+        return next(e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick")
+
+    monkeypatch.setenv("RT_P2_FAKE_SERVO", SERVO_REAL)
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    pick = pick_detail()
+    wa = pick["detail"]["wrist_align"]
+    assert pick["status"] == "succeeded" and wa[-1]["aligned"] and len(wa) <= 5, wa
+    assert all(len(r["target"]) == 5 and len(r["joints"]) == 6 and r["followed"] is not None for r in wa[:-1]), wa
+
+    # 假舵机落后多少，闭环都在下一张照片里看得到、补得上；要报"没跟上"得是一下平移读数几乎没动（真机肩关节往上走不动那种）
+    from nexarm_rt.backends.p2 import P2Backend
+
+    lag = dict(followed=0.1, err=[0, -19, -15, -4, -1])
+    why = P2Backend._align_why(lag, 3.2)
+    assert why["cause"] == "arm_lag" and why["why"].startswith("机械臂没跟上") and "肩关节读数比指令低 19 计数" in why["why"], why
+    why = P2Backend._align_why(dict(followed=0.9, err=[1, -2, 0, 0, 0]), 3.2)
+    assert why["cause"] == "image" and "雅可比" in why["why"] and "瓶子被碰动了" in why["why"], why
+    assert P2Backend._align_why(None, 3.2) == {"why": "还差 3.2 个基准像素"}
+
+
+def test_upright_pick_reports_arm_lag_end_to_end_when_a_shift_did_not_move_the_arm(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """整条路走一遍：对正时一下平移读数没动（真机肩关节往上走不动那种）、画面也就没变 → align_no_progress，
+    原因看的是上一下的读数（rows[-2]），走了 0 成 → cause = arm_lag，说明写进技能结果。"""
+    import shutil
+
+    from nexarm_rt.backends import p2 as p2mod
+
+    _upright_wrist_box(sandbox, testbox)
+    empty, bottle = _wristref_env(monkeypatch, tmp_path, J_FAKE + ",0,0")
+    assert rt("capture", "wristref", "--object", "testbox", "--pose", "upright")["ok"]
+    monkeypatch.delenv("RT_P2_FAKE_WRIST_AFTER_GRIP")
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(bottle))
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_SHIFT", J_FAKE + ",30,-25")
+    orig, first = p2mod.P2Backend._cmd, {}
+
+    def stuck(self, *words, **kw):
+        r = orig(self, *words, **kw)
+        if words[0] == "rtsnap" and "wrist_align_" in str(words[2]):
+            if "img" in first:
+                shutil.copy(first["img"], words[2])                  # 机械臂没动，画面也不变
+            else:
+                first["img"] = str(words[2])
+        if words[0] == "rtshift" and r.get("ok") and r.get("before"):
+            r = dict(r, joints=[*r["before"][:5], *r["joints"][5:]], err=[r["before"][j] - r["target"][j] for j in range(5)])
+        return r
+
+    monkeypatch.setattr(p2mod.P2Backend, "_cmd", stuck)
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    assert outs[2]["result"]["reason"] == "align_no_progress", outs[2]
+    ev = [json.loads(line) for line in (RunLog.current().dir / "events.jsonl").read_text().splitlines()]
+    pick = next(e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick")
+    d = pick["detail"]
+    assert d["cause"] == "arm_lag" and d["followed"] == 0.0 and d["why"].startswith("机械臂没跟上"), d
+    assert d["wrist_align"][0]["followed"] == 0.0 and len(d["wrist_align"]) == 2
+
+
+def _aim_base_box(sandbox, testbox, monkeypatch, tmp_path):
+    import yaml
+
+    od = _upright_wrist_box(sandbox, testbox)
+    y = yaml.safe_load(od.read_text())
+    y["poses"]["upright"]["aim"] = "base"
+    od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+    _, bottle = _wristref_env(monkeypatch, tmp_path, J_FAKE + ",0,0")
+    return bottle
+
+
+def test_aiming_at_the_base_point_refuses_when_it_is_out_of_reach_and_falls_back_to_the_centre_only_without_one(
+        rt, monkeypatch, testbox, sandbox, tmp_path):
+    """瓶底点不在手教覆盖范围里（rtaim 拒绝）：这个目标算够不着，pick 在动之前被门检查拒绝，不退回去瞄中心。
+    轮廓算不出瓶底点：瞄中心，记下 aim_used = center / no_base_point。"""
+    from nexarm_rt.backends import p2 as p2mod
+
+    bottle = _aim_base_box(sandbox, testbox, monkeypatch, tmp_path)
+    assert rt("capture", "wristref", "--object", "testbox", "--pose", "upright")["ok"]
+    monkeypatch.delenv("RT_P2_FAKE_WRIST_AFTER_GRIP")
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(bottle))
+    orig = p2mod.P2Backend._cmd
+
+    def aim_refused(self, *words, **kw):
+        if words[0] == "rtaim":
+            return dict(ok=False, error="目标不在手教覆盖范围里")
+        return orig(self, *words, **kw)
+
+    monkeypatch.setattr(p2mod.P2Backend, "_cmd", aim_refused)
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    assert outs[2]["result"]["status"] == "refused" and outs[2]["result"]["reason"] == "out_of_coverage", outs[2]
+    _, sent = p2_words(RunLog.current().dir)
+    assert "hover" not in sent and "descend" not in sent, sent
+    ad = json.loads((RunLog.current().dir / "p2/adapter.json").read_text())
+    assert ad["aim_used"]["at"] == "base" and ad["aim_used"]["ok"] is False, ad["aim_used"]
+    rt("run", "stop")
+
+    def no_base(self, *words, **kw):
+        r = orig(self, *words, **kw)
+        if words[0] == "rtlocate":
+            r = {k: v for k, v in r.items() if k != "base_ref"}
+        return r
+
+    monkeypatch.setattr(p2mod.P2Backend, "_cmd", no_base)
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    assert outs[2]["result"]["status"] == "succeeded", outs[2]
+    rows, sent = p2_words(RunLog.current().dir)
+    assert "rtaim" not in sent, sent
+    loc = next(r["result"] for r in rows if r["words"][0] == "rtlocate")
+    hover = next(r["result"] for r in rows if r["words"][0] == "hover")
+    assert hover["target_ref"] == loc["center_ref"], hover
+    ad = json.loads((RunLog.current().dir / "p2/adapter.json").read_text())
+    assert ad["aim_used"] == {"at": "center", "why": "no_base_point"}, ad
+
+
+def test_wrist_reference_condition_limit_is_8(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """条件数上限从 4 放到 8（12-09：真机这一片两个方向本来就差 4–6 倍）：5 左右的过，超过 8 的拒绝、不存。"""
+    _upright_wrist_box(sandbox, testbox)
+    _wristref_env(monkeypatch, tmp_path, "8,0,0,1.5,0,0")
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright", "--shots", "1")
+    assert got["ok"] and 4 < got["jacobian"]["cond"] < 8, got["jacobian"]
+    ref = sandbox / "lib/objects/testbox/wrist_ref/upright/ref.json"
+    before = ref.read_text()
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_SHIFT", "10,0,0,1.1,0,0")
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright", "--shots", "1")
+    assert not got["ok"] and got["error"].startswith("标定结果不可用") and got["jacobian"]["cond"] > 8, got
+    assert ref.read_text() == before
+
+
+def test_wrist_reference_stops_when_the_bottle_left_the_fingers_after_the_reference_shot(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """拍完参考、标定之前瓶子被拿走或挪得很远（标定起点那张和参考对不上）：不标定，参考不存。"""
+    _upright_wrist_box(sandbox, testbox)
+    _wristref_env(monkeypatch, tmp_path, J_FAKE + ",0,0")
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_BUMP", "3,400,0")
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright", "--shots", "1")
+    assert not got["ok"] and got["stopped_at"] == "probe_start" and "对不上" in got["error"], got
+    assert got.get("lifted") and not (sandbox / "lib/objects/testbox/wrist_ref/upright/ref.json").exists()
+
+
+def test_upright_bottle_can_be_aimed_between_the_centre_and_the_base_point(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """aim 是 0–1 之间的数（本人 2026-12-09 02:5x 为立着的瓶子定 0.5）：瞄 中心 + k ×（瓶底点 − 中心），悬停、下降都去那里。
+    aim 写错了（超出 0–1、不认识的字）：定位时就拒绝，不猜。"""
+    import yaml
+
+    od = _upright_wrist_box(sandbox, testbox)
+    y = yaml.safe_load(od.read_text())
+    y["poses"]["upright"]["aim"] = 0.5
+    od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+    _, bottle = _wristref_env(monkeypatch, tmp_path, J_FAKE + ",0,0")
+    assert rt("capture", "wristref", "--object", "testbox", "--pose", "upright")["ok"]
+    monkeypatch.delenv("RT_P2_FAKE_WRIST_AFTER_GRIP")
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(bottle))
+
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    assert outs[2]["result"]["status"] == "succeeded", outs[2]
+    rows, sent = p2_words(RunLog.current().dir)
+    i = sent.index("rtlocate")
+    assert sent[i + 1:i + 4] == ["rtaim", "hover", "descend"], sent
+    loc = next(r["result"] for r in rows if r["words"][0] == "rtlocate")
+    aim = next(r for r in rows if r["words"][0] == "rtaim")
+    c, b = loc["center_ref"], loc["base_ref"]
+    mid = [round(c[j] + 0.5 * (b[j] - c[j]), 1) for j in range(2)]
+    assert [float(v) for v in aim["words"][1:3]] == mid and aim["result"]["target_ref"] == mid, (aim, c, b)
+    assert next(r["result"] for r in rows if r["words"][0] == "hover")["target_ref"] == mid
+    ad = json.loads((RunLog.current().dir / "p2/adapter.json").read_text())
+    assert ad["aim_used"] == {"at": "between", "k": 0.5, "ref": mid, "ok": True, "error": None}, ad["aim_used"]
+    ev = [json.loads(line) for line in (RunLog.current().dir / "events.jsonl").read_text().splitlines()]
+    pick = next(e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick")
+    assert pick["detail"]["aim"] == ad["aim_used"], pick["detail"].get("aim")                 # 这次 pick 瞄的点跟着 pick 的结果走
+    # 同一个运行目录里后一次定位没有瞄（这里是没找到）：aim_used 清掉，不留上一次的
+    from nexarm_rt import library
+    from nexarm_rt.backends.p2 import P2Backend
+
+    be = P2Backend(RunLog.current().dir, library.scene("desk_v1"), fake=True)
+    front = os.environ["RT_P2_FAKE_FRONT"]
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", str(sandbox / "lib/scenes/desk_v1/empty_start.png"))
+    assert be.observe("start", ["testbox"]).ok
+    ad2 = json.loads((RunLog.current().dir / "p2/adapter.json").read_text())
+    assert ad2["look_seq"] == ad["look_seq"] + 1 and ad2["aim_used"] is None, ad2.get("aim_used")
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", front)
+    rt("run", "stop")
+
+    for bad in (1.5, "top", True):
+        y["poses"]["upright"]["aim"] = bad
+        od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+        rt("run", "start", "--recipe", "testbox_to_pad")
+        outs = [rt("run", "next") for _ in range(2)]
+        assert outs[1]["result"]["reason"] == "unsupported_object" and outs[1]["result"]["status"] != "succeeded", (bad, outs[1])
+        _, sent = p2_words(RunLog.current().dir)
+        assert "rtaim" not in sent and "hover" not in sent, sent
+        rt("run", "stop")
+
+
+def test_wrist_reference_measures_where_the_aim_point_sits_on_the_hand_placed_bottle(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """拍完参考、回到停放位、瓶子还没拿走：支架相机定位一次（不动机械臂），算出拍参考时瞄的点在"中心 → 瓶底点"上的位置 k，
+    记进输出和 ref.json。定位不到时只记原因，参考照样存。"""
+    from nexarm_rt import wristref
+
+    _upright_wrist_box(sandbox, testbox)
+    _wristref_env(monkeypatch, tmp_path, J_FAKE + ",0,0")
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright", "--shots", "1")
+    assert got["ok"] and got["lifted"], got
+    st = got["stand"]
+    assert st["ok"] and st["pose"] == "upright" and st["base_ref"], st
+    loc = json.loads(next(sandbox.rglob("objects/testbox/demo.json")).read_text())["located_px"]
+    assert st["target_ref"] == [round(loc["x"], 1), round(loc["y"], 1)]
+    assert st == {**st, **wristref.aim_fraction(st["target_ref"], st["center_ref"], st["base_ref"])}
+    ref = json.loads((sandbox / "lib/objects/testbox/wrist_ref/upright/ref.json").read_text())
+    assert ref["stand"] == st
+    rows, sent = p2_words(Path(got["shots"][0]["photo"]).parents[1])
+    assert sent[-3:] == ["park", "rtlocate", "rtsay"], sent                                  # 回到停放位以后、叫人拿走瓶子之前
+
+    assert st["calibrated"] is True and np.hypot(*st["since_ref_e"]) < 1, st
+
+    # 拍完参考到标定起点之间瓶子在手腕画面里差了 10 px（> 6）：照样量、数留着，但不当真值（ok False、写明原因），不拿 J 修正目标
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_BUMP", "3,10,0")
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright", "--shots", "1")
+    s2 = got["stand"]
+    assert got["ok"] and s2["ok"] is False and "瓶子可能被挪过或转过" in s2["why"] and s2["k"] is not None, s2
+    assert s2["target_ref"] == st["target_ref"] and np.allclose(s2["since_ref_e"], [10, 0], atol=0.5), s2
+    monkeypatch.delenv("RT_P2_FAKE_WRIST_BUMP")
+
+    # 标定没过（瓶子在标定中被碰）：照样量，ok False
+    from nexarm_rt import capture
+
+    class _Be:
+        def locate_registered(self, oid, region):
+            return dict(ok=True, found=True, pose="upright", center_ref=[10, 10], base_ref=[10, 25], angle_deg=90.0)
+
+    s3 = capture._stand_truth(_Be(), "testbox", "upright", [10, 17.5], since_ref={"e": [0.1, 0.0]}, calibrated=False)
+    assert s3["ok"] is False and "标定没过" in s3["why"] and s3["k"] == 0.5, s3
+    assert capture._stand_truth(_Be(), "testbox", "upright", [10, 17.5], since_ref={"e": [0.1, 0.0]})["ok"] is True
+
+    # 支架相机里找不到（这里换成空桌面）：只记原因，参考照样存
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", str(sandbox / "lib/scenes/desk_v1/empty_start.png"))
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright", "--shots", "1")
+    assert got["ok"] and got["stand"]["ok"] is False and got["stand"]["why"], got["stand"]
+    assert got.get("saved"), got                                                              # 量不到不影响参考存
+    assert json.loads((sandbox / "lib/objects/testbox/wrist_ref/upright/ref.json").read_text())["stand"] == got["stand"]
+
+    # 最后"抬回、回停放位"那一问答 N：机械臂还在夹取高度、在支架相机画面里，不量（不发 rtlocate），也不回停放位
+    from nexarm_rt import cli
+
+    monkeypatch.setattr(cli, "_confirm", lambda q: "竖直抬回高处" not in q)
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright", "--shots", "1")
+    assert not got.get("lifted") and "stand" not in got, {k: got.get(k) for k in ("lifted", "stand", "next")}
+    _, sent = p2_words(Path(got["shots"][0]["photo"]).parents[1])
+    assert sent[-1] != "rtlocate" and "park" not in sent, sent
+
+
+def test_aim_value_outside_zero_to_one_is_refused_not_guessed():
+    from nexarm_rt.backends.p2 import P2Backend
+
+    for bad in (-0.5, 1.5, float("nan"), float("inf"), "top", "0.5", True, False, [0.5]):
+        with pytest.raises(ValueError):
+            P2Backend.aim_k(bad)
+    assert [P2Backend.aim_k(v) for v in (None, "center", 0, 0.5, 1, "base")] == [0.0, 0.0, 0.0, 0.5, 1.0, 1.0]
+
+
+def test_aim_fraction_puts_the_target_on_the_centre_to_base_line():
+    from nexarm_rt import wristref
+
+    assert wristref.aim_fraction([10, 17.5], [10, 10], [10, 25]) == {"k": 0.5, "side_ref_px": 0.0, "base_minus_center_ref_px": 15.0}
+    got = wristref.aim_fraction([12, 10], [10, 10], [10, 25])
+    assert got["k"] == 0.0 and got["side_ref_px"] == -2.0
+    with pytest.raises(ValueError):
+        wristref.aim_fraction([1, 1], [10, 10], [10, 10])
+
+
+def test_upright_bottle_is_aimed_at_its_base_point_not_the_blob_centre(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """aim: base（本人 2026-12-09 为立着的瓶子定）：定位之后把项目二的目标换成瓶底点（rtaim），悬停、下降都去那里。不改的物体照旧瞄中心。"""
+    import yaml
+
+    od = _upright_wrist_box(sandbox, testbox)
+    y = yaml.safe_load(od.read_text())
+    y["poses"]["upright"]["aim"] = "base"
+    od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+    _, bottle = _wristref_env(monkeypatch, tmp_path, J_FAKE + ",0,0")
+    assert rt("capture", "wristref", "--object", "testbox", "--pose", "upright")["ok"]
+    monkeypatch.delenv("RT_P2_FAKE_WRIST_AFTER_GRIP")
+    monkeypatch.setenv("RT_P2_FAKE_WRIST", str(bottle))
+
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(3)]
+    assert outs[2]["result"]["status"] == "succeeded", outs[2]
+    rows, sent = p2_words(RunLog.current().dir)
+    i = sent.index("rtlocate")
+    assert sent[i + 1:i + 4] == ["rtaim", "hover", "descend"], sent
+    loc = next(r["result"] for r in rows if r["words"][0] == "rtlocate")
+    aim = next(r for r in rows if r["words"][0] == "rtaim")
+    base = loc["base_ref"]
+    assert base and [float(v) for v in aim["words"][1:3]] == base and aim["result"]["target_ref"] == base
+    assert np.hypot(base[0] - loc["center_ref"][0], base[1] - loc["center_ref"][1]) > 3        # 瓶底点和中心确实不是一个点
+    hover = next(r["result"] for r in rows if r["words"][0] == "hover")
+    assert hover["target_ref"] == base, hover
+    ev = [json.loads(line) for line in (RunLog.current().dir / "events.jsonl").read_text().splitlines()]
+    obs = [json.loads(line) for line in (RunLog.current().dir / "observations.jsonl").read_text().splitlines()]
+    assert obs[-1]["extra"]["aim"] == {"at": "base", "k": 1.0, "ref": base, "ok": True, "error": None}, obs[-1]
+    pk = next(e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick")
+    assert pk["detail"]["aim"] == obs[-1]["extra"]["aim"], pk["detail"].get("aim")          # 定位时瞄的点跟着这次 pick 的结果走
 
 
 def capture_session(sandbox):
@@ -771,3 +1404,341 @@ def test_a_stale_empty_photo_stops_the_run_before_locating(rt, monkeypatch, test
     ev = [json.loads(line) for line in (RunLog.current().dir / "events.jsonl").read_text().splitlines()]
     loc = next(e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "locate")
     assert "不是同一张" in loc["detail"]["error"]
+
+
+def test_upright_pick_with_alignment_observe_only_closes_without_shifting_or_refusing(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """align.act: false（本人 2026-12-09 03:5x 取消了对正判定）：降到示范高度以后拍一张、和参考比、记下来，不挪、不拒绝，直接合爪。
+    瓶子偏得再多（要挪的超过一步上限）、画面里认不出、没有参考画面，都照样合爪；下去只有一次，中间不抬回悬停。"""
+    import shutil
+
+    import yaml
+
+    od = _upright_wrist_box(sandbox, testbox)
+    y = yaml.safe_load(od.read_text())
+    y["poses"]["upright"]["align"]["act"] = False
+    od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+    empty, bottle = _wristref_env(monkeypatch, tmp_path, J_FAKE + ",0,0")
+    assert rt("capture", "wristref", "--object", "testbox", "--pose", "upright")["ok"]
+    monkeypatch.delenv("RT_P2_FAKE_WRIST_AFTER_GRIP")
+
+    def pick_once(wrist_img):
+        monkeypatch.setenv("RT_P2_FAKE_WRIST", str(wrist_img))
+        rt("run", "start", "--recipe", "testbox_to_pad")
+        [rt("run", "next") for _ in range(3)]
+        ev = [json.loads(line) for line in (RunLog.current().dir / "events.jsonl").read_text().splitlines()]
+        pick = next(e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick")
+        _, sent = p2_words(RunLog.current().dir)
+        rt("run", "stop")
+        i = sent.index("descend")
+        return pick, sent, sent[i:sent.index("grip", i) + 1]
+
+    # 偏很多：对正会要挪超过一步上限 12（act: true 时会挪、会被拒），这里一下不挪就合爪
+    monkeypatch.setenv("RT_P2_FAKE_WRIST_SHIFT", J_FAKE + ",100,-90")
+    pick, sent, seg = pick_once(bottle)
+    wa = pick["detail"]["wrist_align"]
+    assert pick["status"] == "succeeded" and "rtshift" not in sent, (pick["status"], sent)
+    assert seg == ["descend", "rtsnap", "grip"] and sent.count("descend") == 1, seg
+    assert len(wa) == 1 and wa[0]["acted"] is False and wa[0]["score"] is not None and np.hypot(*wa[0]["need_ref"]) > 12, wa
+
+    # 画面里认不出瓶子（空画面）：照样合爪，分数记下来
+    pick, sent, seg = pick_once(empty)
+    assert pick["status"] == "succeeded" and seg == ["descend", "rtsnap", "grip"], (pick, seg)
+
+    # 没有参考画面：只拍不比，照样合爪（act: true 时 pick 动之前就拒绝 wrist_ref_missing）
+    shutil.rmtree(sandbox / "lib/objects/testbox/wrist_ref/upright")
+    pick, sent, seg = pick_once(bottle)
+    wa = pick["detail"]["wrist_align"]
+    assert pick["status"] == "succeeded" and seg == ["descend", "rtsnap", "grip"] and "参考" in wa[0]["error"], (pick, wa)
+
+
+def test_hover_extra_from_the_object_library_raises_only_the_approach(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """物体库 hover_extra_k（立着的瓶子 1.0）：同一个目标，悬停高 1.0 个 UP，夹取位不变，下去还是一次。
+    写在没有 hover: high 的摆法上是物体库写错了：启动器拒绝，机械臂不动，不悄悄当成没写。"""
+    import yaml
+
+    od = _upright_wrist_box(sandbox, testbox)
+    _wristref_env(monkeypatch, tmp_path, J_FAKE + ",0,0")
+    up = np.array([0, 102, 5, 88, 0])
+
+    def pick_with(**upright):
+        y = yaml.safe_load(od.read_text())
+        y["poses"]["upright"]["align"]["act"] = False
+        y["poses"]["upright"].pop("hover_extra_k", None)
+        y["poses"]["upright"].update(upright)
+        od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+        rt("run", "start", "--recipe", "testbox_to_pad")
+        outs = [rt("run", "next") for _ in range(3)]
+        rows, sent = p2_words(RunLog.current().dir)
+        ad = json.loads((RunLog.current().dir / "p2" / "adapter.json").read_text())
+        ev = [json.loads(line) for line in (RunLog.current().dir / "events.jsonl").read_text().splitlines()]
+        ad["_tried"] = next(e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick")["detail"]["tried"]
+        rt("run", "stop")
+        res = {r["words"][0]: r["result"] for r in rows if r["words"][0] in ("hover", "descend")}
+        return outs, sent, res, ad
+
+    _, sent0, r0, ad0 = pick_with()
+    outs, sent1, r1, ad1 = pick_with(hover_extra_k=1.0)
+    assert ad0["hover_extra"] is None and ad1["hover_extra"] == 1.0
+    assert [t["hover_extra"] for t in ad1["_tried"]] == [1.0] and [t["hover_extra"] for t in ad0["_tried"]] == [None]     # 抓取记录里分得出是哪种下法
+    assert outs[2]["result"]["status"] == "succeeded" and sent1.count("descend") == 1 and "rtshift" not in sent1, (outs[2], sent1)
+    h0, h1 = np.array(r0["hover"]["joints"][:5]), np.array(r1["hover"]["joints"][:5])
+    assert np.abs(h1 - (h0 + up)).max() <= 3, (h0, h1)
+    assert np.abs(np.subtract(r1["descend"]["joints"][:5], r0["descend"]["joints"][:5])).max() <= 3
+
+    # 物体库写错了：定位那一步就报 unsupported_object（和 aim 写错一样），不写进 adapter.json、机械臂不动
+    def locate_with(upright=None, lying=None):
+        y = yaml.safe_load(od.read_text())
+        for name, extra in (("upright", upright), ("lying", lying)):
+            y["poses"][name].pop("hover_extra_k", None)
+            y["poses"][name].update(extra or {})
+        od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+        rt("run", "start", "--recipe", "testbox_to_pad")
+        [rt("run", "next") for _ in range(2)]
+        ev = [json.loads(line) for line in (RunLog.current().dir / "events.jsonl").read_text().splitlines()]
+        loc = next(e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "locate")
+        _, sent = p2_words(RunLog.current().dir)
+        f = RunLog.current().dir / "p2" / "adapter.json"
+        ad = json.loads(f.read_text()) if f.exists() else {}
+        rt("run", "stop")
+        return loc, sent, ad
+
+    def refused(loc, sent, ad, why):
+        assert loc["reason"] == "unsupported_object" and why in loc["detail"]["error"], loc
+        assert not {"hover", "descend", "pick", "grip"} & set(sent) and ad.get("hover_extra") is None, (sent, ad.get("hover_extra"))
+
+    for bad in ("1.0", True, 1.5, -0.1, float("nan"), [1.0]):
+        refused(*locate_with(upright={"hover_extra_k": bad}), "hover_extra_k")
+    # 夹空后换的那种抓法（retry）里写错，也在定位时就拒绝
+    retry = {"grasp": {"mode": "hover"}, "grip": {"mode": "limited", "pin": True}, "place": {"at": "hover"}, "hover_extra_k": "abc"}
+    refused(*locate_with(upright={"hover_extra_k": 1.0, "retry": retry}), "hover_extra_k")
+    # 写在没抬高悬停的摆法上：认成"躺着"（它不抬高悬停）时拒绝
+    refused(*locate_with(upright={"hover": "normal"}, lying={"hover_extra_k": 1.0}), "hover: high")
+    # 拍手腕参考也是同一个检查：写错的数不写进它的 adapter.json，一条命令都不发
+    y = yaml.safe_load(od.read_text())
+    y["poses"]["upright"].update(hover="high", hover_extra_k="1.0")
+    y["poses"]["lying"].pop("hover_extra_k", None)
+    od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+    got = rt("capture", "wristref", "--object", "testbox", "--pose", "upright")
+    assert not got["ok"] and "hover_extra_k" in got["error"], got
+    assert not list((sandbox / "runs").rglob("wristref_testbox_upright_*/p2/commands.jsonl")), "拍参考不该发出任何命令"
+    # 启动器自己也拒绝（万一绕过定位直接给了）
+    monkeypatch.setenv("RT_BACKEND", "p2fake")
+    from nexarm_rt import capture, library
+
+    be = capture.backend(library.scene("desk_v1"))
+    r = be._cmd("look", flags=("--hover-extra=1.0",))
+    assert not r["ok"] and r.get("refused_by") == "rt_launcher" and "--hover-high" in r["error"], r
+
+
+def test_shift_step_sent_to_the_launcher_never_exceeds_the_step_limit():
+    """限到 12 以后四舍五入会多出一点点（2026-12-09 03:49 两次 (−11.1, 4.56) = 12.0002，启动器拒绝，没合爪就抬回去了）。往零截就不会。"""
+    from nexarm_rt import wristref
+
+    assert np.hypot(*[round(v, 2) for v in wristref.limit_step([-12.8, 5.26], 12)]) > 12            # 原来的做法：超了
+    sent = wristref.step_to_send([-12.8, 5.26], 12)
+    assert np.hypot(*sent) <= 12 and np.allclose(sent, wristref.limit_step([-12.8, 5.26], 12), atol=0.011), sent
+    for a in np.linspace(0, 2 * np.pi, 3601):
+        for n in (12.0, 12.004, 30.0, 100.0):
+            sent = wristref.step_to_send([n * np.cos(a), n * np.sin(a)], 12)
+            assert np.hypot(*sent) <= 12 and all(round(v, 2) == v for v in sent), (a, n, sent)
+    assert wristref.step_to_send([3.456, -1.234], 12) == [3.45, -1.23]                                # 没到上限只截小数
+
+
+
+def test_near_park_walks_the_last_stretch_slowly_and_refuses_everything_else(rt, monkeypatch, sandbox):
+    """本人 2026-12-10 03:1x："就不能通过命令回到起始状态吗"，选了"写，500 计数以内"。真机 03:09 手扳回来的姿态
+    [1211, 1834, 2267, 2762, 1839] 离停放位最多差 314（腕旋转），项目二的 recover / park 都认不出、不动。
+    rt capture park：五个关节都在 500 以内就按关节直线慢速走过去，走完按读数报；太远、读数在软限位外、夹爪合着、
+    确认之后被动过、move 不带确认时的读数，都在动之前拒绝；项目二认得的桌面附近的姿态（例如放置垫的夹取位）交给 recover（它先抬高）；
+    走不到就照实报，不记成 park。"""
+    from nexarm_rt import capture, library
+    from nexarm_rt.backends.p2_launch import NEAR_PARK_MOVED_TOL, NEAR_PARK_TOL, NEAR_PARK_V
+
+    assert NEAR_PARK_TOL == 500 and NEAR_PARK_V == 100.0          # 500 是本人定的；100 计数/秒是第一次上真机的慢速，要改先说
+    monkeypatch.setenv("RT_BACKEND", "p2fake")
+    be = capture.backend(library.scene("desk_v1"))
+    be.out.mkdir(parents=True, exist_ok=True)
+    park = [int(v) for v in config.machine()["p2"]["park"]["joints"]]
+    pose_file = be.out / "fake_pose.json"
+
+    def at(p5, grip=1199):
+        pose_file.write_text(json.dumps([*p5, grip]))
+
+    def now():
+        return json.loads(pose_file.read_text())
+
+    # 1. plan：只读一次，说清每个关节差多少、要几秒，不动
+    real = [1211, 1834, 2267, 2762, 1839]
+    at(real)
+    assert be._cmd("rtstate")["pose_kind"] is None                   # 项目二认不出：它的 recover / park 不会动
+    plan = be.near_park()
+    assert plan["ok"] and plan["would_move"] and plan["max_diff"] == 314, plan
+    assert plan["diff"] == [park[j] - real[j] for j in range(5)] and plan["joints"][:5] == real and plan["park"] == park
+    assert plan["seconds"] == round(314 / NEAR_PARK_V, 1)
+    assert now()[:5] == real
+
+    # 2. move：每一条指令都在"读数 → 停放位"这条关节直线上，每个周期（50 Hz）不超过 2 计数（100 计数/秒），夹爪不动；
+    #    走完按读数在停放位，项目二的记录改成 park、扔掉合爪指令
+    state = be.out / "agent_runs" / "state.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(json.dumps({"phase": "hover", "grip_cmd": 1199}))      # 合爪指令要和夹爪读数差不多（否则项目二开串口时会照它把夹爪合上）
+    log = sandbox / "near.log"
+    r = be._cmd("rtnearpark", "move", ",".join(map(str, real)), env={"AGENT_JOINT_LOG": str(log)})
+    assert r["ok"] and r["at"] == "park" and r["moved"] and r["joints"][:5] == park and r["park_distance"] == 0, r
+    assert json.loads(state.read_text()) == {"phase": "park"}
+    w = _joint_writes(log)
+    assert (w[:, 5] == 1199).all()
+    a, b = np.array(real, float), np.array(park, float)
+    t = (w[:, 4] - a[4]) / (b[4] - a[4])                                  # 腕旋转动得最多：按它算走到了哪
+    assert (t >= -1e-9).all() and (t <= 1 + 1e-9).all() and (np.diff(t) >= -1e-9).all()
+    assert np.abs(w[:, :5] - (a + t[:, None] * (b - a))).max() <= 1
+    assert np.abs(np.diff(w[:, :5], axis=0)).max() <= 2 and len(w) >= int(314 / 100 * 50)
+    assert w[-1, :5].tolist() == park
+    assert be._cmd("rtstate")["pose_kind"] == "park"
+
+    # 3. 已经在停放位：plan 说不用走，move 不动、照样报到了
+    plan = be.near_park()
+    assert plan["ok"] and plan["would_move"] is False and plan["seconds"] == 0.0, plan
+    r = be._cmd("rtnearpark", "move", ",".join(map(str, park)))
+    assert r["ok"] and r["moved"] is False and r["park_distance"] == 0, r
+
+    # 4. 拒绝，都在动之前（读数前后不变）
+    pad1 = json.loads((ROOT / "agent/calibration/pad_points.jsonl").read_text().splitlines()[0])
+    cases = [
+        ([*park[:4], park[4] + NEAR_PARK_TOL + 1], 1199, "plan", None, "太远"),
+        ([2038, 1842, 1304, 1972, 2105], 1199, "plan", None, "软限位"),          # 真机 12-09 19:55 的姿态：肘 1304 在限位 1320 下面
+        (real, 1185, "plan", None, "夹爪 1185（软限位"),                          # 夹爪在限位外：不让项目二悄悄夹到 1190
+        (real, 1700, "plan", None, "没张开"),
+        ([int(v) for v in pad1["grasp"][:5]], 1199, "plan", None, "rt capture recover"),     # 放置垫的夹取位：离停放位不到 500，但要先抬高
+        ([int(v) for v in pad1["grasp"][:5]], 1199, "move", [int(v) for v in pad1["grasp"][:5]], "rt capture recover"),
+        (real, 1199, "move", [real[0], real[1] + NEAR_PARK_MOVED_TOL + 1, *real[2:]], "被动过"),
+        ([park[0], park[1], park[2], 3100, park[4]], 1199, "plan", None, "腕俯仰 3100（软限位"),    # 离停放位 276，但超过腕俯仰上限 3078
+        ([park[0], 2100, park[2], park[3], park[4]], 1199, "plan", None, "肩 2100（软限位"),       # 离停放位 420，但超过肩上限 2080
+        (real, 1199, "move", None, "先跑 plan"),
+        (real, 1199, "move", [1, 2, 3], "5 个整数"),
+        (real, 1199, "go", None, "plan"),
+    ]
+    for pose, grip, mode, seen, why in cases:
+        at(pose, grip)
+        words = ["rtnearpark", mode, *([",".join(map(str, seen))] if seen else [])]
+        r = be._cmd(*words)
+        assert not r["ok"] and why in r["error"] and r.get("would_move", False) is False, (words, r)
+        assert now() == [*pose, grip], words
+    at([*park[:4], park[4] + NEAR_PARK_TOL])                                # 正好 500：肯走
+    assert be.near_park()["would_move"]
+
+    # 5. 走不到（腕旋转往小走有 150 计数死区）：项目二的到位检查报故障，照实报；项目二的记录不改成 park
+    at(real)
+    state = be.out / "agent_runs" / "state.json"
+    state.write_text(json.dumps({"phase": "hover"}))
+    monkeypatch.setenv("RT_P2_FAKE_SERVO", "0:0,0:0,0:0,0:0,0:150@0,0,0,0,0")
+    r = be._cmd("rtnearpark", "move", ",".join(map(str, real)))
+    assert not r["ok"] and r["fault"] == "arrival" and r["miss"] == 150, r
+    monkeypatch.delenv("RT_P2_FAKE_SERVO")
+    assert json.loads(state.read_text())["phase"] == "hover"
+    assert be._cmd("rtstate")["pose_kind"] is None
+
+    # 6. 命令行：--dry-run 只读；问的时候说清路线，不同意不动，同意才走；真机上不带 --allow-motion 在碰硬件之前就拒绝，--dry-run 也要硬件开关
+    from nexarm_rt import cli
+
+    at(real)
+    out = rt("capture", "park", "--dry-run")
+    assert out["ok"] and out["dry_run"] and out["would_move"] and now()[:5] == real, out
+    asked = []
+    monkeypatch.setattr(cli, "_confirm", lambda q: asked.append(q) or False)
+    out = rt("capture", "park")
+    assert not out["ok"] and "没有同意" in out["error"] and now()[:5] == real, out
+    assert str(real) in asked[0] and str(park) in asked[0] and f"{314 / NEAR_PARK_V:.1f} 秒" in asked[0], asked
+    monkeypatch.setattr(cli, "_confirm", lambda _q: True)
+    out = rt("capture", "park")
+    assert out["ok"] and out["at"] == "park" and now()[:5] == park, out
+    asked.clear()
+    monkeypatch.setattr(cli, "_confirm", lambda q: asked.append(q) or True)
+    out = rt("capture", "park")                                         # 已经在停放位：不问、不走
+    assert out["ok"] and out["would_move"] is False and asked == [], out
+    at([real[0], real[1] + NEAR_PARK_MOVED_TOL, *real[2:]])              # 确认之后被挪了正好 30：还肯走
+    r = be._cmd("rtnearpark", "move", ",".join(map(str, real)))
+    assert r["ok"] and r["at"] == "park", r
+    for action in ("recover", "view", "touch"):                       # --dry-run 只有 park 认：别的动作加了也会动，所以不收
+        with pytest.raises(SystemExit, match="--dry-run"):
+            rt("capture", action, "--dry-run", "--region", "start")
+    monkeypatch.setenv("RT_BACKEND", "p2")
+    with pytest.raises(SystemExit, match="allow-motion"):
+        rt("capture", "park")
+    with pytest.raises(SystemExit, match="RT_ALLOW_HARDWARE"):
+        rt("capture", "park", "--dry-run")
+
+
+def test_near_park_tells_the_truth_when_the_read_back_disagrees_or_fails():
+    """假串口读数总是等于指令，走不到、读不到的分支在假模式里到不了：用一个替身 robot 模块直接调 rtnearpark。
+    走完读回来不在停放位 → 报失败、报读回来的数、不改项目二的记录；走了一半读不到 / 被打断 → 说"动过、现在停在哪不知道"；
+    还没走就读不到 → 说没动；成功时报的是读回来的数，不是目标。"""
+    import types
+
+    from nexarm_rt.backends.p2_launch import NEAR_PARK_V, rtnearpark
+
+    park = [1192, 1680, 2485, 2824, 1525]
+    real = [1211, 1834, 2267, 2762, 1839, 1199]
+
+    def stub(reads):
+        rec = dict(out=[], saved=[], moves=[])
+
+        class MotionFault(RuntimeError):
+            pass
+
+        class Arm:
+            def __init__(self):
+                self.cmd = list(real)
+
+            def read(self):
+                r = reads.pop(0)
+                if isinstance(r, BaseException):
+                    raise r
+                return list(r)
+
+            def move(self, target, v):
+                rec["moves"].append((list(target), v))
+                self.cmd = list(target)
+
+            def close(self):
+                pass
+
+        def classify_pose(p, st=None):
+            d = max(abs(p[i] - park[i]) for i in range(5))
+            return ("park" if d <= 100 else None), float(d), "PARK"
+
+        robot = types.SimpleNamespace(
+            PARK=[*park, 1198], PARK_TOL=100, MotionFault=MotionFault, Arm=Arm, classify_pose=classify_pose,
+            LIMITS=np.array([[1142, 2700], [1400, 2080], [1320, 2880], [1860, 3078], [1018, 3078], [1190, 2100]]),
+            load_state=lambda: {"phase": "hover"}, save_state=rec["saved"].append, out=lambda **kw: rec["out"].append(kw),
+            _gripper_closed=lambda p: p[5] > 1238)
+        return robot, rec
+
+    seen = ",".join(map(str, real[:5]))
+    short = [1192, 1680, 2485, 2824, 1680, 1199]                        # 腕旋转差 155：不算到了
+    robot, rec = stub([real, short])
+    rtnearpark(robot, "move", seen)
+    r = rec["out"][-1]
+    assert not r["ok"] and r["joints"] == short and r["park_distance"] == 155 and rec["saved"] == [], r
+    assert rec["moves"] == [([*park, 1199], NEAR_PARK_V)]
+
+    robot, rec = stub([real, RuntimeError("读不到可信的从臂位置（连续两次读数对不上）")])
+    rtnearpark(robot, "move", seen)
+    r = rec["out"][-1]
+    assert not r["ok"] and r["moved"] == "unknown" and "rt capture state" in r["error"] and rec["saved"] == [], r
+
+    robot, rec = stub([RuntimeError("读不到可信的从臂位置（连续两次读数对不上）")])
+    rtnearpark(robot, "move", seen)
+    r = rec["out"][-1]
+    assert not r["ok"] and r["moved"] is False and rec["moves"] == [] and rec["saved"] == [], r
+
+    robot, rec = stub([real, KeyboardInterrupt()])
+    with pytest.raises(KeyboardInterrupt):
+        rtnearpark(robot, "move", seen)
+    assert rec["out"][-1]["moved"] == "unknown" and rec["saved"] == []
+
+    close = [1194, 1678, 2483, 2826, 1527, 1199]
+    robot, rec = stub([real, close])
+    rtnearpark(robot, "move", seen)
+    r = rec["out"][-1]
+    assert r["ok"] and r["joints"] == close and r["park_distance"] == 2 and rec["saved"] == [{"phase": "park"}], r

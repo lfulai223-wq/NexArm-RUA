@@ -577,8 +577,11 @@ def fit_demo(scene: dict, oid: str) -> dict:
 
 # ---- 手腕参考画面（按手腕相机对正用的"对正时应该是什么样"）----
 WRISTREF_SHOTS = 3          # 本人摆瓶子拍几张：每张之间原地转一下瓶子（标签朝向不同），运行时取最像的那张。Claude 定的
-WRISTREF_DRIFT_PX = 6.0     # 标定挪完回到原处，瓶子在画面里离参考位置超过这么多像素：瓶子被碰动了，标定作废。Claude 定的
-WRISTREF_COND_MAX = 4.0     # 标定出的雅可比两个方向差得太多（条件数）就不用：说明有一个方向画面几乎不动。Claude 定的
+WRISTREF_DRIFT_PX = 6.0     # 标定里任何一下，瓶子在画面里离"按读数换算的实际位置应该在的地方"超过这么多像素：标定作废（原因先看机械臂读数）。Claude 定的
+WRISTREF_ARM_OFF = 6.0      # 读数和指令的差里平移解释不了的部分（例如肩关节单独往下沉）超过这么多计数：画面对不上先算机械臂的，不说瓶子被碰。Claude 定的
+WRISTREF_COND_MAX = 8.0     # 标定出的雅可比两个方向差得太多（条件数）就不用：说明有一个方向画面几乎不动。Claude 定的。
+                            # 原来是 4；12-08 真机三次 4.5–6.0（按读数拟合）：夹取高度上伸缩方向在手腕画面里每基准像素只动 1–2 px、左右 4–8 px，
+                            # 是相机顺着伸缩方向看决定的，不是噪声。12-09 放宽到 8（本人同意"两件都做"时一起改的）
 WRISTREF_PX_MIN = 1.0       # 挪 1 个基准像素，画面里至少要动这么多像素，否则看不出挪没挪。Claude 定的
 
 
@@ -609,6 +612,10 @@ def wrist_reference(scene: dict, oid: str, pose: str, confirm, shots: int = WRIS
     missing = [k for k in (*p2mod.WRIST_ALIGN_KEYS, "probe_ref_px") if cfg.get(k) is None]
     if missing or fields.get("grasp_k") is None:
         return dict(ok=False, error=f"物体库 {oid} 的 {pose} 少了 {missing or ['grasp.k_up']}，不替它补数")
+    try:
+        P2Backend.hover_extra_ok(fields)              # 和 pick 定位时同一个检查：写错的数不写进 adapter.json、不带给启动器
+    except ValueError as e:
+        return dict(ok=False, error=f"物体库 {oid} 的 {pose}：{e}")
     odir = _objdir(oid)
     loc = json.loads((odir / "demo.json").read_text()).get("located_px") if (odir / "demo.json").exists() else None
     if not loc:
@@ -689,7 +696,8 @@ def wrist_reference(scene: dict, oid: str, pose: str, confirm, shots: int = WRIS
         r, ref, ref_p = snap(f"ref_{i}")
         t = wristref.make_template(empty, ref) if ref is not None else dict(ok=False, reason="no_photo")
         row = dict(n=i, held=held, gripper=g["gripper"], command=g["command"], lead=lead, photo=str(ref_p),
-                   template={k: v for k, v in t.items() if k != "mask"})
+                   template={k: v for k, v in t.items() if k != "mask"},
+                   arm=dict(offset=z.get("offset"), target=z.get("target"), joints=z.get("joints")))
         log["shots"].append(row)
         if held and t.get("ok"):
             good.append((i, ref, ref_p, t))
@@ -704,30 +712,72 @@ def wrist_reference(scene: dict, oid: str, pose: str, confirm, shots: int = WRIS
     say("标定，机械臂会前后左右小幅挪动，瓶子别碰")
     if not confirm(f"标定：在夹取高度沿 x、y 各挪 ±{probe:g} 个基准像素（约 {probe * 1.5:.0f} mm）再回来，一共 6 下，瓶子别碰。可以动吗？"):
         return leave(dict(ok=False, stopped_at="probe_confirm", error="没有标定，参考没有存"))
-    rows = [([0.0, 0.0], [0.0, 0.0])]
+    # 标定的起点重拍一张（机械臂没动过，还在最后一张参考的位置）：画面的偏移量都相对这一张算。
+    # 12-08 23:19：语音提示"把瓶子转三分之一圈"之后本人按了回车（= 不拍），瓶子已经转过，标定却还拿第 1 张参考比，平白多出 7–12 px。
+    # 参考画面照样存拍的那张（合爪推正后的样子）；这里只记一下瓶子在拍完参考之后动了多少
+    r, start_img, start_p = snap("probe_0")
+    if start_img is None:
+        return leave(dict(ok=False, stopped_at="probe", error=r.get("error") or "手腕相机没拍到"))
+    m0 = wristref.match(start_img, ref_img, t_last["bbox"], t_last["mask"])
+    log["since_ref"] = dict(e=m0.get("e"), score=m0.get("score"), photo=str(start_p), last_shot=log["shots"][-1]["n"], ref_shot=n_last)
+    if not m0.get("ok") or m0["score"] < float(cfg["min_score"]):
+        # 最后一张没拍成（合爪没顶住、画面里看不出瓶子）时本人可能重新摆过瓶子：参考那张的模板框不一定还框着瓶子，标定会量成桌面
+        return leave(dict(ok=False, stopped_at="probe_start", shots=log["shots"], since_ref=log["since_ref"],
+                          error=f"标定起点那张和第 {n_last} 张参考对不上（分数 {m0.get('score')}，下限 {cfg['min_score']}）："
+                                "拍完参考之后瓶子被挪过或者不在两指之间了。参考没有存，请重拍"))
     flags = ("--shift-step-max", 2 * probe, "--shift-total-max", probe)
     for k, (dx, dy) in enumerate(((probe, 0), (-2 * probe, 0), (probe, 0), (0, probe), (0, -2 * probe), (0, probe)), 1):
         s_ = be._cmd("rtshift", dx, dy, flags=flags)
         if not s_.get("ok"):
             return leave(dict(ok=False, stopped_at="probe", error=s_.get("error"), detail=s_))
         r, img, pth = snap(f"probe_{k}")
-        m = wristref.match(img, ref_img, t_last["bbox"], t_last["mask"]) if img is not None else dict(ok=False)
-        log["probes"].append(dict(k=k, offset=s_.get("offset"), e=m.get("e"), score=m.get("score"), photo=str(pth)))
+        m = wristref.match(img, start_img, t_last["bbox"], t_last["mask"]) if img is not None else dict(ok=False)
+        log["probes"].append(dict(k=k, offset=s_.get("offset"), target=s_.get("target"), joints=s_.get("joints"), err=s_.get("err"),
+                                  e=m.get("e"), score=m.get("score"), photo=str(pth)))
         if not m.get("ok"):
             return leave(dict(ok=False, stopped_at="probe", error="标定时手腕照片没拍到", probes=log["probes"]))
-        rows.append((s_["offset"], m["e"]))
-    fit = wristref.fit_jacobian(rows)
-    centers = [p_ for p_ in log["probes"] if max(abs(v) for v in p_["offset"]) < 1e-6]
-    drift = max(float(np.hypot(*p_["e"])) for p_ in centers)
     scores = [p_["score"] for p_ in log["probes"]]
+    # 按读数算机械臂实际挪了多少（小幅平移时舵机常常走不到指令，见 wristref.actual_offsets），雅可比拟合在实际偏移量上
+    # 起点那一行的读数取最后一次真正去过的位置（最后一张的 rtshift 0 0，不管那张能不能用）：起点照片就是在那儿拍的
+    arm0 = log["shots"][-1]["arm"]
+    pts = [dict(arm0, e=[0.0, 0.0]), *log["probes"]]
+    act = wristref.actual_offsets([p_["offset"] for p_ in pts], [p_["target"] for p_ in pts], [p_["joints"] for p_ in pts])
+    fit = wristref.fit_jacobian([(o_, p_["e"]) for o_, p_ in zip(act["actual"], pts)])
+    fit_cmd = wristref.fit_jacobian([(p_["offset"], p_["e"]) for p_ in pts])          # 只留作对照：按指令算的
+    drift = max(fit["res_px"])
+    k_off, j_off, v_off = wristref.worst_joint(enumerate(act["off_plane"]))
+    k_err, j_err, v_err = wristref.worst_joint(enumerate(act["err"]))
+    arm = dict(actual_ref=act["actual"], err=act["err"], off_plane=act["off_plane"], counts_per_ref=act["M"],
+               worst_off_plane=dict(k=k_off, joint=wristref.JOINT_NAMES[j_off], counts=v_off),
+               worst_err=dict(k=k_err, joint=wristref.JOINT_NAMES[j_err], counts=v_err))
+
+    def at(k: int) -> str:
+        return "拍参考那一下" if k == 0 else f"第 {k} 下"
+
     why = None
-    if drift > WRISTREF_DRIFT_PX:
-        why = f"挪回原处时瓶子在画面里离参考位置 {drift:.1f} px（上限 {WRISTREF_DRIFT_PX:g}）：瓶子被碰动了"
-    elif min(scores) < float(cfg["min_score"]):
+    if min(scores) < float(cfg["min_score"]):
         why = f"标定时有一张匹配分数 {min(scores):.2f}，低于 {cfg['min_score']}"
+    elif drift > WRISTREF_DRIFT_PX:
+        # 先看机械臂：读数有没有走到指令。平移解释不了的偏差（例如肩关节单独往下沉、高度变了）大，画面对不上就不能算到瓶子头上
+        k_, p_ = k_off, pts[k_off]
+        if abs(v_off) > WRISTREF_ARM_OFF:
+            jj = j_off
+            why = (f"机械臂没走到指令的位置：{at(k_)}{wristref.JOINT_NAMES[jj]}读数 {p_['joints'][jj]}、指令 {p_['target'][jj]}"
+                   f"（{'低' if p_['joints'][jj] < p_['target'][jj] else '高'} {abs(p_['joints'][jj] - p_['target'][jj])} 计数）；"
+                   f"读数和指令的差里不是平移、换算不进标定的部分有 {abs(v_off):.0f} 计数（像肩关节单独往下沉，是高度变了）。"
+                   f"画面因此和预期差 {drift:.1f} px（上限 {WRISTREF_DRIFT_PX:g}），这种情况下分不出瓶子有没有被碰。标定作废")
+        else:
+            why = (f"机械臂按读数换算走到了（偏出平移的部分最多 {abs(v_off):.0f} 计数），瓶子在画面里却和预期差 {drift:.1f} px"
+                   f"（{at(int(np.argmax(fit['res_px'])))}，上限 {WRISTREF_DRIFT_PX:g}）：瓶子被碰动了，或者画面里认错了位置。标定作废")
     elif fit["cond"] > WRISTREF_COND_MAX or min(fit["px_per_ref"]) < WRISTREF_PX_MIN:
         why = f"标定结果不可用：条件数 {fit['cond']}、每基准像素 {fit['px_per_ref']} 画面像素"
-    out = leave(dict(ok=why is None, error=why, shots=log["shots"], jacobian=fit, center_drift_px=round(drift, 2), probe_scores=scores))
+    out = leave(dict(ok=why is None, error=why, shots=log["shots"], jacobian=fit, jacobian_commanded=fit_cmd, arm=arm,
+                     residual_max_px=round(drift, 2), probe_scores=scores, since_ref=log["since_ref"]))
+    if out.get("lifted"):
+        # 本人 2026-12-09 02:5x 要的：瓶子还在本人摆的地方（刚好在两指中间），机械臂回到停放位、本人拿走之前，用支架相机定位一次。
+        # 拍参考时机械臂瞄的点（x, y）相对这个瓶子轮廓在哪，就是该瞄的点的真值。只读：不动机械臂
+        out["stand"] = _stand_truth(be, oid, pose, [x, y], since_ref=log["since_ref"], calibrated=why is None)
+        _log("wristref_stand", object=oid, pose=pose, work=str(work), stand=out["stand"])
     if why is not None:
         say("标定不对，参考没有存，请回电脑看原因")
         return out
@@ -750,12 +800,46 @@ def wrist_reference(scene: dict, oid: str, pose: str, confirm, shots: int = WRIS
                 target_ref=[x, y], wrist_rel=fields["wrist_rel"], grasp_k=fields["grasp_k"], grip_cap=fields.get("grip_cap"),
                 joints=log.get("joints"), image_size=[int(empty.shape[1]), int(empty.shape[0])], shots=shots_meta,
                 rejected=[r_ for r_ in log["shots"] if r_["n"] not in {g_[0] for g_ in good}],
-                jacobian=dict(fit, probe_ref_px=probe, from_shot=n_last, probes=log["probes"], center_drift_px=round(drift, 2)),
+                jacobian=dict(fit, fit_on="actual", probe_ref_px=probe, from_shot=n_last, probes=log["probes"], residual_max_px=round(drift, 2),
+                              arm=arm, commanded_fit=fit_cmd, relative_to="probe_0", since_ref=log["since_ref"]),
+                stand=out.get("stand"),
                 work=str(work), note="本人手摆瓶子、合爪再张开后拍的；e = 画面里瓶子相对参考的位置（像素），J：挪 1 个基准像素 e 变多少")
     (dest / "ref.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1))
     say("参考画面存好了，请把瓶子拿走")
     return dict(out, saved=str(dest), shots_used=[g_[0] for g_ in good],
                 check="打开 ref_*.png 和 probe_*.png 看一眼：瓶子在两指之间、画面里能看清；J 的两列大小应该差不多")
+
+
+def _stand_truth(be, oid: str, pose: str, target: list[float], since_ref: dict | None = None, calibrated: bool = True) -> dict:
+    """拍完参考、回到停放位以后，瓶子还没拿走：支架相机定位一次，算出拍参考时瞄的点相对瓶子轮廓在哪（wristref.aim_fraction）。
+    定位不到、认成别的摆法、没有瓶底点时只记下原因，不影响参考存不存。
+    量的是瓶子现在的位置。拍完参考以后瓶子可能动过的两种情况（标定没过；拍完参考到标定起点之间手腕画面里瓶子差了超过 WRISTREF_DRIFT_PX）
+    照样算、数照样留，但 ok = False 并写明原因，不当真值。不拿 J 去修正：那点差也可能是瓶子原地转了、标签换了一面，支架相机看到的轮廓没变。"""
+    from . import wristref
+
+    e = (since_ref or {}).get("e")
+    seen = dict(since_ref_e=e, calibrated=bool(calibrated))
+    r = be.locate_registered(oid, "start")
+    keep = {k: r.get(k) for k in ("center_ref", "base_ref", "angle_deg", "pose", "length", "width", "image", "camera_check") if r.get(k) is not None}
+    keep.update(seen)
+    if not r.get("ok") or not r.get("found"):
+        return dict(ok=False, why=r.get("error") or r.get("reason") or "没找到", **keep)
+    if r.get("pose") != pose:
+        return dict(ok=False, why=f"支架相机认成了 {r.get('pose')}，不是 {pose}", **keep)
+    if not r.get("base_ref"):
+        return dict(ok=False, why="算不出瓶底点", **keep)
+    t = [round(float(v), 1) for v in target]
+    try:
+        fr = wristref.aim_fraction(t, r["center_ref"], r["base_ref"])
+    except ValueError as e:
+        return dict(ok=False, why=str(e), **keep)
+    doubt = []
+    if not calibrated:
+        doubt.append("标定没过，量的时候瓶子可能已经被碰过")
+    if e is not None and float(np.hypot(*e)) > WRISTREF_DRIFT_PX:
+        doubt.append(f"拍完参考到标定起点之间，手腕画面里瓶子差了 {float(np.hypot(*e)):.1f} px（上限 {WRISTREF_DRIFT_PX:g}）：瓶子可能被挪过或转过")
+    return dict(ok=not doubt, target_ref=t, **fr, **keep, **({"why": "；".join(doubt)} if doubt else {}),
+                note="k：拍参考时瞄的点在\"轮廓中心 → 瓶底点\"上的位置（0 = 中心，1 = 瓶底点）；side：偏出这条线多少基准像素")
 
 
 def _shift_step_hard() -> float:

@@ -159,7 +159,21 @@ def run_item(it: dict, backend: str, make_ctx, verify: bool, on_final=None, plan
                 phase="deferred" if deferred else ex["phase"], attempts=ex["attempt"],
                 reason=(ex.get("last") or {}).get("reason") if ex["phase"] not in ("succeeded", "done_unverified") else None,
                 verify=v.get("verdict"), along_mm=m.get("along_mm"), across_mm=m.get("across_mm"),
-                source_check=_last_source_check(log), seconds=round(time.monotonic() - t0, 1))
+                source_check=_last_source_check(log), why=_last_why(log, ex) if ex["phase"] not in ("succeeded", "done_unverified") else None,
+                seconds=round(time.monotonic() - t0, 1))
+
+
+def _last_why(log: RunLog, ex: dict) -> str | None:
+    """最后那次失败（汇总里打印的原因码那一次）技能自己给的说明，例如对正失败时机械臂走没走到。
+    只看最后一个没成功的技能结果，原因码还得对得上；那次没写说明、或者最后的失败不是技能报的（例如放完复查），就是 None，
+    不拿前一次尝试的说明顶上。"""
+    last = ex.get("last") or {}
+    if last.get("source") != "skill":
+        return None
+    got = [e["payload"] for e in log.read_events() if e["kind"] == "skill_result" and e["payload"].get("status") != "succeeded"]
+    if not got or got[-1].get("reason") != last.get("reason"):
+        return None
+    return (got[-1].get("detail") or {}).get("why")
 
 
 def _last_source_check(log: RunLog) -> str | None:
@@ -203,7 +217,8 @@ def run(names: list[str] | None, backend: str, make_ctx, verify: bool, confirm, 
         say(f"      {RESULT_TEXT.get(res['phase'], res['phase'])}" + (f"（{res['reason']}）" if res.get("reason") else "")
             + ({"left": "，复查：起点区已经没有它", "uncertain": "，复查没看清"}.get(res.get("source_check"), "")
                if res["phase"] == "done_unverified" else "")
-            + f"，试了 {res['attempts']} 次，{res['seconds']} 秒")
+            + f"，试了 {res['attempts']} 次，{res['seconds']} 秒"
+            + (f"\n      原因：{res['why']}" if res.get("why") else ""))
         if res["phase"] == "deferred":
             # 可能和旁边的东西连成了一块：先做别的，最后再找一次。用掉的次数带过去
             pending.append(dict(it, attempts_used=used + res["attempts"]))
