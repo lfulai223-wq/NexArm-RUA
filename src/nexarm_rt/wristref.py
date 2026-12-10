@@ -114,7 +114,50 @@ def fit_jacobian(rows: list[tuple[list[float], list[float]]]) -> dict:
     res = E - A @ sol
     return dict(J=[[round(float(v), 3) for v in row] for row in J], b=[round(float(v), 2) for v in b],
                 rms_px=round(float(np.sqrt((res ** 2).sum(1).mean())), 2), cond=round(float(np.linalg.cond(J)), 2),
-                px_per_ref=[round(float(np.linalg.norm(J[:, 0])), 2), round(float(np.linalg.norm(J[:, 1])), 2)])
+                px_per_ref=[round(float(np.linalg.norm(J[:, 0])), 2), round(float(np.linalg.norm(J[:, 1])), 2)],
+                res_px=[round(float(v), 2) for v in np.linalg.norm(res, axis=1)])
+
+
+# ---- 机械臂实际走到了哪 ----
+# 舵机只有位置控制，小幅平移时读数常常走不到指令（死区；肩关节扛着整条手臂，往上走不动、每条命令往下沉几个计数）。
+# 2026-12-08 真机：三次回到同一个指令，肩关节读数 1776 → 1764 → 1758。所以标定和对正都按读数算实际挪了多少，不把指令当成位置。
+JOINT_NAMES = ("底座", "肩关节", "肘关节", "腕俯仰", "腕旋转")
+
+
+def actual_offsets(offsets, targets, readings) -> dict:
+    """平移的指令和读数 → 机械臂实际挪了多少基准像素。
+
+    offsets：每一下指令的偏移量（基准像素）；targets：每一下发下去的关节指令；readings：走完的读数（都只看前 4 个关节，
+    腕旋转固定跟着底座）。M（每挪 1 个基准像素各关节变多少）由指令本身拟合（项目二的手教表在这一小片里近似线性）。
+    读数 − 指令 分成两部分：能用平移解释的那部分算进实际偏移量 actual；解释不了的（例如肩关节单独往下沉，是高度变了）是 off_plane。
+    """
+    O = np.asarray(offsets, float)
+    T = np.asarray(targets, float)[:, :4]
+    R = np.asarray(readings, float)[:, :4]
+    if len(O) < 3 or np.linalg.matrix_rank(O - O.mean(0), tol=1e-6) < 2:
+        raise ValueError("指令的偏移量要在两个方向上都有变化，才拟合得出每个基准像素对应多少计数")
+    A = np.hstack([O, np.ones((len(O), 1))])
+    sol, *_ = np.linalg.lstsq(A, T, rcond=None)
+    M = sol[:2].T                                           # 4 × 2：计数 / 基准像素
+    err = R - T
+    d = np.linalg.lstsq(M, err.T, rcond=None)[0].T          # 每一下：误差里能用平移解释的部分（基准像素）
+    off = err - d @ M.T
+    return dict(M=[[round(float(v), 3) for v in row] for row in M], actual=(O + d).round(3).tolist(),
+                err=err.astype(int).tolist(), off_plane=off.round(1).tolist())
+
+
+def worst_joint(rows) -> tuple[int, int, float]:
+    """[(第几下, 每个关节的数)] → 绝对值最大的那个：(第几下, 第几个关节, 数)。"""
+    k, j, v = max(((k, j, float(v)) for k, vals in rows for j, v in enumerate(vals)), key=lambda t: abs(t[2]))
+    return k, j, v
+
+
+def followed(before, target_before, target, reading) -> float | None:
+    """这一下指令要关节变 target − target_before，读数实际变了 reading − before：沿指令方向走了几成（前 4 个关节）。指令没变时是 None。"""
+    d = np.subtract(target[:4], target_before[:4]).astype(float)
+    m = np.subtract(reading[:4], before[:4]).astype(float)
+    n = float(d @ d)
+    return None if n == 0 else round(float(m @ d) / n, 2)
 
 
 def needed_shift(J, e) -> list[float]:
@@ -127,6 +170,14 @@ def limit_step(step, step_max: float) -> list[float]:
     s = np.asarray(step, float)
     n = float(np.linalg.norm(s))
     return [float(v) for v in (s if n <= step_max or n == 0 else s * (step_max / n))]
+
+
+def step_to_send(step, step_max: float) -> list[float]:
+    """要发给启动器的一步：先按 limit_step 限长，再往零的方向截到两位小数。每个分量只变小，长度就不会超过 step_max
+    （四舍五入会：2026-12-09 03:49 限到 12 的一步四舍五入成 (−11.1, 4.56)，长 12.0002，启动器按超过上限拒绝）。"""
+    import math
+
+    return [math.trunc(v * 100) / 100 for v in limit_step(step, step_max)]
 
 
 # ---- 库里的参考 ----
@@ -152,3 +203,17 @@ def load(d: Path) -> dict | None:
     if not shots or not meta.get("jacobian"):
         return None
     return dict(meta, shots=shots)
+
+
+def aim_fraction(target, center, base) -> dict:
+    """瓶子刚好在两指中间时（拍参考那一刻）机械臂瞄的点 target，换成相对这个瓶子轮廓的位置（都是支架相机基准像素）：
+    k = 沿"轮廓中心 → 瓶底点"走了几成（0 = 中心，1 = 瓶底点），side = 垂直这条线偏了多少（图像坐标 y 朝下：正 = 顺着中心 → 瓶底点看过去的右手边）。
+    以后瞄"中心 + k ×（瓶底点 − 中心）"，就是按这一次量的真值瞄。"""
+    t, c, b = (np.asarray(v, float) for v in (target, center, base))
+    d = b - c
+    n = float(np.linalg.norm(d))
+    if n < 1e-6:
+        raise ValueError("瓶底点和中心重合，量不出方向")
+    u = d / n
+    v = t - c
+    return dict(k=round(float(v @ u) / n, 3), side_ref_px=round(float(u[0] * v[1] - u[1] * v[0]), 2), base_minus_center_ref_px=round(n, 2))

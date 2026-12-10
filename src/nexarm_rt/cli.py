@@ -18,6 +18,7 @@
     rt capture touch                  量一个点"抓取位到桌面"的差量（会动，逐条确认，方向键往下点）
     rt capture demo --object OBJ      录一条遥操作示范（会动）
     rt capture view --region R        去能拍到这个区域的姿态（会动）；rt capture recover 抬高回停放位（会动）
+    rt capture park [--dry-run]       从停放位附近（五个关节都差 500 计数以内、项目二认不出的姿态）慢速走回停放位（会动；--dry-run 只说路线）
     rt capture wristref --object OBJ --pose P   拍手腕参考画面：到示范位置的夹取高度，本人摆瓶子，合爪推正后拍，再标定（会动，本人终端里跑）
 
 后端：RT_BACKEND=mock（默认）| p2fake | p2。p2 是真机，还要本人设 RT_ALLOW_HARDWARE=1，会动的命令还要带 --allow-motion。
@@ -302,7 +303,10 @@ def cmd_capture(a) -> None:
         _confirm = lambda q: (print(f"[--yes] {q}", file=sys.stderr), True)[1]       # noqa: E731
     sc = library.scene(a.scene)
     real = config.backend_name() in config.REAL_BACKENDS
-    if a.action in ("touch", "demo", "recover", "view", "register", "wristref") and real and not a.allow_motion:
+    if a.dry_run and a.action != "park":
+        raise SystemExit(f"--dry-run 现在只有 park 用得上：{a.action} 加了也照样会动，所以不收")
+    moving = a.action in ("touch", "demo", "recover", "view", "register", "wristref") or (a.action == "park" and not a.dry_run)
+    if moving and real and not a.allow_motion:
         raise SystemExit("真机上会动的采集命令要带 --allow-motion，并且在本人自己的终端里跑（每条动作都会再问一次）")
     if a.action == "wristref" and real and a.yes:
         raise SystemExit("wristref 要本人摆瓶子、摆好了再确认：真机上不接受 --yes，在自己的终端里跑")
@@ -363,6 +367,18 @@ def cmd_capture(a) -> None:
         if not _confirm("抬高再回停放位（项目二命令 recover）。可以动吗？"):
             return emit(dict(ok=False, error="没有同意，机械臂没动"))
         emit(capture.backend(sc)._cmd("recover"))
+    if a.action == "park":
+        # 本人 2026-12-10 要的：断电手扳回来、差一点没进停放位时，用命令走完最后一段（离停放位 500 计数以内，见 p2_launch.NEAR_PARK_TOL）。
+        # 先只读一次、说清路线，确认之后带着这次的读数去走：确认之后机械臂被动过，启动器拒绝
+        be = capture.backend(sc)
+        plan = be.near_park()
+        if a.dry_run or not plan.get("ok") or not plan.get("would_move"):
+            return emit(dict(plan, dry_run=bool(a.dry_run)))
+        q = (f"从 {plan['joints'][:5]} 按关节直线慢速走到停放位 {plan['park']}（不先抬高）：各关节要转 {plan['deg']} 度，"
+             f"最多 {plan['max_diff']} 计数，约 {plan['seconds']} 秒。可以动吗？")
+        if not _confirm(q):
+            return emit(dict(ok=False, error="没有同意，机械臂没动", plan=plan))
+        return emit(be.near_park(plan["joints"][:5]))
 
 
 def cmd_verify(a) -> None:
@@ -452,7 +468,7 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(fn=cmd_skill)
     sub.add_parser("verify").set_defaults(fn=cmd_verify)
     p = sub.add_parser("capture")
-    p.add_argument("action", choices=["status", "state", "fit", "label", "register", "empty", "photo", "touch", "demo", "view", "recover", "wristref"])
+    p.add_argument("action", choices=["status", "state", "fit", "label", "register", "empty", "photo", "touch", "demo", "view", "recover", "wristref", "park"])
     p.add_argument("--pose", help="wristref：物体的哪个摆法（物体库 poses 里的名字，例如 upright）")
     p.add_argument("--point", type=int, help="touch：自动量第几个点（1–5，位置来自场景库；桌面空着）。不给就是用方向键手动量")
     p.add_argument("--material", choices=sorted(library.MATERIALS), help="register / photo / label：物体的材质，写进物体库")
@@ -472,6 +488,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--shots", type=int, help="photo：连着拍几张，每张之间语音提示换位置（默认 1）；wristref：摆几次瓶子（默认 3）")
     p.add_argument("--delay", type=float, default=5.0, help="语音提示之后等几秒再拍")
     p.add_argument("--allow-motion", action="store_true")
+    p.add_argument("--dry-run", action="store_true", help="只用于 park：读一次关节、说能不能走和怎么走，不走（和 state 一样会上力矩）")
     p.set_defaults(fn=cmd_capture)
     p = sub.add_parser("log")
     p.add_argument("run_id", nargs="?")

@@ -234,3 +234,22 @@ def test_verified_runs_do_not_recheck_the_pickup_region(rt):
     out = rt("queue", "药盒", "--yes", "--verify")                 # 要验证：验证器去看放置垫，不另外复查起点区
     evs = events(out["items"][0]["run_id"])
     assert not [e for e in evs if e["kind"] == "source_check"] and out["items"][0]["source_check"] is None
+
+
+def test_queue_reason_line_only_explains_the_final_failure():
+    """汇总里"原因："那一行只说最后那次失败；最后那次没写说明、或者不是技能报的（放完复查），不拿前一次尝试的说明顶上。"""
+
+    class Log:
+        def __init__(self, ev):
+            self.ev = ev
+
+        def read_events(self):
+            return [dict(kind="skill_result", payload=p) for p in self.ev]
+
+    lag = dict(skill="pick", status="failed", reason="align_no_progress", detail=dict(why="机械臂没跟上：…"))
+    nf = dict(skill="locate", status="failed", reason="not_found", detail={})
+    ok = dict(skill="locate", status="succeeded", reason=None, detail={})
+    assert queue._last_why(Log([ok, lag]), dict(last=dict(reason="align_no_progress", source="skill"))) == "机械臂没跟上：…"
+    assert queue._last_why(Log([ok, lag, nf]), dict(last=dict(reason="not_found", source="skill"))) is None
+    assert queue._last_why(Log([ok, lag]), dict(last=dict(reason="still_at_source", source="verify"))) is None
+    assert queue._last_why(Log([]), dict(last=None)) is None

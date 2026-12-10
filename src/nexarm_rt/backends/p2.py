@@ -35,11 +35,13 @@ PARK_SKIP_TOL = 60
 # 项目二每开一次机械臂都把目标设成当前读数再上力矩，肩、肘每读一次往下沉 4–5 计数；一件开头原来连读 3 次（安全门、view、安全门），连着两件没找到时读了 8 次，
 # 肩沉到 −36、肘沉到 −61。READ_ONLY 里的命令不动机械臂，发了也不作废；别的命令一发就作废（不管成没成）。10 秒是 Claude 定的：
 # 一件里从读姿态到 pick 的门检查约 2.5–4 秒（中间是 rtlocate 1.75 秒或 look 3.4 秒），10 秒够用，再久就重读
-READ_ONLY = ("rtstate", "rtlocate", "look", "rtsnap", "rtsay")
+READ_ONLY = ("rtstate", "rtlocate", "look", "rtsnap", "rtsay", "rtaim")          # rtaim 只改项目二的目标，不开串口
 STATE_REUSE_S = 10.0
 HOLD_LEAD_MIN = 20          # 指令 − 读数超过这个数算顶住了。真机 2026-12-06：夹住时 30、40（示范），夹空时 14、10；项目二自己的门槛是 10（HOLD_MARGIN），分不开
 # 按手腕相机对正（align.mode: wrist_ref）时物体库要写的几项；少一项就拒绝，不替它补数
 WRIST_ALIGN_KEYS = ("wrist_rel", "tol_ref_px", "step_max_ref_px", "total_max_ref_px", "calls_max", "min_score")
+# 可以不写的：act（不写 = true，按手腕相机平移对正；false = 只看不动，本人 2026-12-09 03:5x 为立着的瓶子定）
+WRIST_ALIGN_OPTIONAL = ("act",)
 
 
 class P2Backend(Backend):
@@ -64,6 +66,10 @@ class P2Backend(Backend):
         self.out.mkdir(parents=True, exist_ok=True)
         argv = [str(self.python), str(LAUNCHER), "--p2-root", str(self.root), "--out", str(self.out),
                 "--shoulder-flipped", self.flipped, *[str(f) for f in flags]]
+        if not self.fake:
+            # 开串口时保持上一条指令（本人 2026-12-09 同意）：运行、采集各用各的 --out，真机的记录要所有命令共用一个。
+            # 假模式不给：启动器用 --out 里的那份，和假串口的位置文件同一个范围，测试也碰不到真机的记录
+            argv += ["--hold-file", str(config.runs_dir() / "arm_hold.json")]
         if self.park:
             argv += ["--park", ",".join(str(int(v)) for v in self.park["joints"])]
             if self.park.get("base_min") is not None:
@@ -74,15 +80,21 @@ class P2Backend(Backend):
                               ("--fake-front-after", "RT_P2_FAKE_FRONT_AFTER"),
                               ("--fake-wrist-after-grip", "RT_P2_FAKE_WRIST_AFTER_GRIP"),
                               ("--fake-wrist-shift", "RT_P2_FAKE_WRIST_SHIFT"),
+                              ("--fake-servo", "RT_P2_FAKE_SERVO"),
+                              ("--fake-wrist-bump", "RT_P2_FAKE_WRIST_BUMP"),
                               ("--fake-grip-stop", "RT_P2_FAKE_GRIP_STOP"),
                               ("--fake-shoulder-floor", "RT_P2_FAKE_SHOULDER_FLOOR")):
                 if os.environ.get(var):
                     argv.append(f"{flag}={os.environ[var]}")        # 写成 --x=值：值以负号开头（例如平移量）时 argparse 不会当成开关
+            if os.environ.get("RT_P2_FAKE_NO_HOLD"):
+                argv.append("--no-hold")              # 只在假模式：测试里重现项目二原来"开串口把目标设成读数"的样子
         cap = self._adapter().get("grip_cap")      # 当前目标物体的合爪方式；整个抓放过程每条命令都带同一个
         if cap is not None and "--grip-cap" not in argv:
             argv += ["--grip-cap", str(cap)]
         if self._adapter().get("hover_high") and "--hover-high" not in argv:
             argv.append("--hover-high")
+        if self._adapter().get("hover_extra") is not None and not any(str(x).startswith("--hover-extra") for x in argv):
+            argv.append(f"--hover-extra={self._adapter()['hover_extra']}")      # 没有 --hover-high、超范围、负数：启动器拒绝，不悄悄忽略
         if self._adapter().get("grasp_res") and "--grasp-res" not in argv:
             argv += ["--grasp-res", ",".join(str(int(v)) for v in self._adapter()["grasp_res"])]
         if self._adapter().get("place_at_hover") and "--place-k-hover" not in argv:
@@ -192,7 +204,7 @@ class P2Backend(Backend):
         al = od.get("align") or {}
         wref = al.get("mode") == "wrist_ref"
         return dict(pose=pose, grip_cap=cap, align=al.get("mode", "p2_native"),
-                    align_cfg={k: al.get(k) for k in WRIST_ALIGN_KEYS} if wref else None, wrist_rel=al.get("wrist_rel") if wref else None,
+                    align_cfg={k: al.get(k) for k in (*WRIST_ALIGN_KEYS, *WRIST_ALIGN_OPTIONAL)} if wref else None, wrist_rel=al.get("wrist_rel") if wref else None,
                     wrist_ref=None,
                     grasp_mode="guarded" if guarded else "table" if table else "hover" if at_hover else "fixed",
                     table_clearance=gr.get("clearance_k") if table else None,
@@ -201,9 +213,13 @@ class P2Backend(Backend):
                     # pin：夹住后把合爪指令定住（项目二搬运途中就不按读数判掉没掉）。12-08 三次限力夹瓶身，搬运时读数往指令那边滑 24 计数，
                     # 被项目二判成"掉了"、当场松开，搬运前那张手腕照片里瓶子还在爪里
                     grip_pin=bool(grip.get("pin")), hold_reading=gr.get("hold_reading"),
-                    grip_judge=grip.get("judge"), hover_high=od.get("hover") == "high", grasp_res=None if guarded else gr.get("res_counts"),
+                    grip_judge=grip.get("judge"), hover_high=od.get("hover") == "high",
+                    # hover_extra_k：抬高悬停再往上加几个 UP，到了正上方再一次竖直下去（本人 2026-12-09 04:2x，立着的瓶子）
+                    hover_extra=od.get("hover_extra_k"), grasp_res=None if guarded else gr.get("res_counts"),
                     grip_close="full" if full else "limited" if limited or at_hover else "p2",
-                    wrist_photo=bool(gr.get("wrist_photo")))
+                    wrist_photo=bool(gr.get("wrist_photo")),
+                    # aim：base = 瞄瓶底点（rtlocate 的 base_ref），不瞄轮廓中心（本人 2026-12-09 为立着的瓶子定）
+                    aim=od.get("aim", "center"))
 
     def _table_depth(self, fields: dict, center) -> dict:
         """grasp_mode 是 table 的抓法：定位之后，把抓取高度换成"这个位置的桌面 + 余量"。只会比示范的高度更深，不会更浅。
@@ -274,6 +290,13 @@ class P2Backend(Backend):
         self._state = (time.monotonic(), st)
         return st
 
+    def near_park(self, seen: list[int] | None = None) -> dict:
+        """rt capture park：seen 不给 = 读一次、说能不能走和怎么走（rtnearpark plan，不走；和 rtstate 一样会上力矩）；
+        给了 = 确认时读到的 5 个关节，重新检查后按关节直线慢速走到停放位（rtnearpark move，会动）。"""
+        if seen is None:
+            return self._cmd("rtnearpark", "plan")
+        return self._cmd("rtnearpark", "move", ",".join(str(int(v)) for v in seen[:5]))
+
     def view(self, region: str) -> Outcome:
         want = self.scene["regions"][region]["view_pose"]
         if want == "park":
@@ -292,6 +315,49 @@ class P2Backend(Backend):
         r, bad = self._step("start")
         return bad or Outcome.ok(claims={"region_visible": region}, detail={"at": r.get("at"), "joints": r.get("joints")})
 
+    def locate_registered(self, oid: str, region: str, whole_only: bool = False) -> dict:
+        """新登记的物体：用登记的外观在支架相机的做差结果里找（见 p2_launch.rtlocate）。只读：不开从臂串口。
+        返回 rtlocate 的结果；用不了时 {ok: False, code, error}（没登记外观 / 空桌面照片和记录对不上）。"""
+        odir = config.lib_dir() / "objects" / oid
+        empty = config.lib_dir() / "scenes" / self.scene["id"] / f"empty_{region}.png"
+        if not (odir / "appearance.npz").exists():
+            return dict(ok=False, code="unsupported_object", error=f"{oid} 没有登记外观")
+        # 空桌面照片不进 git：用之前和它的记录核对（哈希、拍照姿态、停靠姿态的设置），对不上就不做差，停下等人重拍
+        stale = library.empty_photo_problem(self.scene, region)
+        if stale:
+            return dict(ok=False, code="empty_photo_stale", error=stale)
+        from ..register import padded_box       # 只在找新物体时才需要 OpenCV
+
+        roi = padded_box(self.scene["regions"][region]["bounds_px"])
+        others = [str(p) for p in sorted((config.lib_dir() / "objects").glob("*/appearance.npz")) if p.parent.name != oid]
+        return self._cmd("rtlocate", odir / "appearance.npz", empty, json.dumps(roi), region, json.dumps(others), *(("0",) if whole_only else ()))
+
+    @staticmethod
+    def aim_k(value) -> float:
+        """物体库里的 aim：center = 轮廓中心（0），base = 瓶底点（1），或者 0–1 之间的数 = 从中心往瓶底点走这么多。别的值报错，不猜。"""
+        if value in (None, "center"):
+            return 0.0
+        if value == "base":
+            return 1.0
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and 0.0 <= float(value) <= 1.0:
+            return float(value)
+        raise ValueError(f"aim 只能是 center、base 或 0–1 之间的数，现在是 {value!r}")
+
+    @staticmethod
+    def hover_extra_ok(fields: dict) -> None:
+        """物体库里的 hover_extra_k：只能写在 hover: high 的摆法上，是 0 到启动器上限之间的数。别的写法报错，不猜、不丢掉。"""
+        import math
+
+        from .p2_launch import HOVER_EXTRA_MAX
+
+        v = fields.get("hover_extra")
+        if v is None:
+            return
+        if not fields.get("hover_high"):
+            raise ValueError(f"hover_extra_k 只能和 hover: high 一起写（现在是 {v!r}，没有抬高悬停）")
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0.0 <= float(v) <= HOVER_EXTRA_MAX:
+            raise ValueError(f"hover_extra_k 只能是 0 到 {HOVER_EXTRA_MAX} 之间的数（单位 UP），现在是 {v!r}")
+
     def observe(self, region: str, objects: list[str], whole_only: bool = False) -> Observation:
         known = self.scene.get("p2", {}).get("detects", [])
         oid = objects[0]
@@ -301,20 +367,9 @@ class P2Backend(Backend):
         if oid in known:
             r = self._cmd(*(("look", "--pad") if region == "pad" else ("look",)))
         else:
-            # 新登记的物体：用登记的外观在做差结果里找（见 p2_launch.rtlocate），其余沿用项目二
-            odir = config.lib_dir() / "objects" / oid
-            empty = config.lib_dir() / "scenes" / self.scene["id"] / f"empty_{region}.png"
-            if not (odir / "appearance.npz").exists():
-                return Observation(False, "unsupported_object", detail={"error": f"{oid} 没有登记外观"})
-            # 空桌面照片不进 git：用之前和它的记录核对（哈希、拍照姿态、停靠姿态的设置），对不上就不做差，停下等人重拍
-            stale = library.empty_photo_problem(self.scene, region)
-            if stale:
-                return Observation(False, "empty_photo_stale", detail={"error": stale})
-            from ..register import padded_box       # 只在找新物体时才需要 OpenCV
-
-            roi = padded_box(self.scene["regions"][region]["bounds_px"])
-            others = [str(p) for p in sorted((config.lib_dir() / "objects").glob("*/appearance.npz")) if p.parent.name != oid]
-            r = self._cmd("rtlocate", odir / "appearance.npz", empty, json.dumps(roi), region, json.dumps(others), *(("0",) if whole_only else ()))
+            r = self.locate_registered(oid, region, whole_only)
+            if r.get("code"):
+                return Observation(False, r["code"], detail={"error": r["error"]})
         cam, img = r.get("camera_check") or {}, r.get("image")
         if not r.get("ok"):
             err = str(r.get("error", ""))
@@ -344,10 +399,16 @@ class P2Backend(Backend):
         # retry：这个姿态夹空之后，同一次 pick 里再来一次用的抓法（物体库里写；本人 2026-12-08 为立着的瓶子定：回到正常悬停、降到开始高度、
         # 不往下探、直接合爪）。它是这个姿态自己的第二种抓法，不是换成别的姿态
         retry = (var or {}).get("retry")
+        try:                             # 写进 adapter.json 之前查：写错的数会跟着之后每一条命令带给启动器
+            for f in (fields, *((self._variant_fields(od, retry, pose),) if retry else ())):
+                self.hover_extra_ok(f)
+        except ValueError as e:
+            return Observation(False, "unsupported_object", image=img, camera=cam, detail={"error": f"物体库 {oid} 的 {pose}：{e}"})
         if retry and fields.get("hover_high") and self._variant_fields(od, retry, pose)["grasp_mode"] == "guarded":
             return Observation(False, "unsupported_object", image=img, camera=cam,
                                detail={"error": f"物体库 {oid} 的 {pose} 写错了：立着的高物体夹空后的 retry 不许往下探（本人 2026-12-08 定）"})
-        ad.update(look_seq=ad["look_seq"] + 1, look_region=region, pose_supported=bool(not variants or var is not None) if r.get("found") else None,
+        # aim_used 只说这一次定位瞄了哪（下面瞄了才写）：上一次定位留下的不带到这一次，和 depth 一样
+        ad.update(look_seq=ad["look_seq"] + 1, look_region=region, aim_used=None, pose_supported=bool(not variants or var is not None) if r.get("found") else None,
                   **fields, retry=self._variant_fields(od, retry, pose) if retry else None,
                   # 规则库对这次定位怎么说（只记录、不改执行：执行用的还是上面物体库里写的抓法）。pick 把它带进结果，证据从那里来
                   strategy=dict(strategy.explain(od, pose, r, fields), pose_read=r.get("pose"), ambiguous=bool(r.get("pose_rivals")),
@@ -362,12 +423,32 @@ class P2Backend(Backend):
             if not in_bounds(c, self.scene["regions"][region]["bounds_px"]):         # 找到了，但中心不在这个区域里：不算这个区域的
                 return Observation(True, image=img, camera=cam, detail={"reason": "outside_region", "center_ref": c})
         c = r["center_ref"]
-        det = Detection(oid, region, dict(x=float(c[0]), y=float(c[1]), yaw=float(r["angle_deg"])), bool(r.get("reachable")),
+        reachable, aim = bool(r.get("reachable")), None
+        try:
+            k = self.aim_k(fields.get("aim"))
+        except ValueError as e:
+            return Observation(False, "unsupported_object", image=img, camera=cam, detail={"error": f"物体库 {oid} 的 {pose}：{e}"})
+        if k > 0 and reachable:          # 够不着的（例如放置垫那边验证时找到的）不用瞄
+            # 立着的高物体不瞄轮廓中心（本人 2026-12-09 定）：支架相机斜着看，立着的瓶子轮廓中心在瓶身半高处、比瓶底偏上。
+            # 先试了瞄瓶底点（k = 1），12-09 02:23–02:25 真机 4 次降到夹取高度后都要往回挪 7.4–7.9 个基准像素（瓶底点比中心远约 15），
+            # 本人 02:5x 定改成中心和瓶底点的正中间（k = 0.5）。这个点 = 中心 + k ×（瓶底点 − 中心）
+            if r.get("base_ref"):
+                p = [round(c[i] + k * (r["base_ref"][i] - c[i]), 1) for i in range(2)]
+                a = self._cmd("rtaim", p[0], p[1], r["angle_deg"])
+                aim = dict(at="base" if k == 1.0 else "between", k=k, ref=p, ok=bool(a.get("ok")), error=a.get("error"))
+                reachable = reachable and bool(a.get("ok"))         # 瞄的点不在手教覆盖范围里：不能抓（门检查拒绝），不退回去瞄中心
+            else:
+                # 轮廓不够细长、算不出瓶底点（几乎是从上往下看）：这时中心离瓶底本来就近，瞄中心，并记下来
+                aim = dict(at="center", why="no_base_point")
+            ad["aim_used"] = aim
+            (self.out / "adapter.json").write_text(json.dumps(ad))
+        det = Detection(oid, region, dict(x=float(c[0]), y=float(c[1]), yaw=float(r["angle_deg"])), reachable,
                         mm_per_px=(r.get("error") or {}).get("mm_per_px"),
                         extra={"p2_seq": ad["look_seq"], "snapped": bool(r.get("snapped")), "method": r.get("method"),
                                "pose": pose, "pose_rivals": r.get("pose_rivals", []),
                                # 立着的细长物体：它的底在哪（验证"放在哪"用这个点，不用轮廓中心）
-                               **({"base_px": {"x": float(r["base_ref"][0]), "y": float(r["base_ref"][1])}} if r.get("base_ref") else {})})
+                               **({"base_px": {"x": float(r["base_ref"][0]), "y": float(r["base_ref"][1])}} if r.get("base_ref") else {}),
+                               **({"aim": aim} if aim else {})})
         return Observation(True, detections=[det], image=img, camera=cam)
 
     def pick(self, obs_row: dict) -> Outcome:
@@ -377,10 +458,11 @@ class P2Backend(Backend):
         if self._adapter().get("pose_supported") is False:       # 认出的姿态在物体库里没有抓法（或者认不出姿态）：不拿别的姿态的抓法去试
             return Outcome.refuse("pose_unsupported", detail={"pose": self._adapter().get("pose")})
         images: list[str] = []
+        aim = obs_row.get("extra", {}).get("aim")     # 这次定位瞄的是哪个点（立着的瓶子；别的物体没有），跟着这次 pick 的结果走
 
         def soft(reason: str, **detail) -> Outcome:
             _, bad = self._step("park")          # 软失败：回 park 让出画面，再报告
-            return bad or Outcome.fail(reason, evidence={"images": images}, detail={**detail, "strategy": self._adapter().get("strategy")})
+            return bad or Outcome.fail(reason, evidence={"images": images}, detail={**detail, "strategy": self._adapter().get("strategy"), "aim": aim})
 
         tried = []
         while True:
@@ -389,7 +471,7 @@ class P2Backend(Backend):
                 return got
             status, p, info = got
             ad = self._adapter()
-            tried.append(dict(pose=ad.get("pose"), mode=ad.get("grasp_mode"), grasp_k=ad.get("grasp_k"), close=ad.get("grip_close"),
+            tried.append(dict(pose=ad.get("pose"), mode=ad.get("grasp_mode"), grasp_k=ad.get("grasp_k"), close=ad.get("grip_close"), hover_extra=ad.get("hover_extra"),
                               retry=bool(tried), status=status, gripper=p.get("gripper"), command=p.get("command")))
             if status == "empty" and ad.get("retry"):
                 # 局部重试：这个姿态的第二种抓法（夹爪已经张开；项目二的 hover 从现在的位置直接过去）。只来一次，不往下探
@@ -403,7 +485,7 @@ class P2Backend(Backend):
         return Outcome.ok(claims={"object_in_gripper": p.get("holding")}, evidence={"images": images},
                           detail={**info, "gripper": p.get("gripper"), "command": p.get("command"), "judged": p.get("holding") is not None,
                                   "pose": self._adapter().get("pose"), "grasp_k": self._adapter().get("grasp_k"), "tried": tried,
-                                  "strategy": self._adapter().get("strategy"),
+                                  "strategy": self._adapter().get("strategy"), "aim": aim,
                                   # 和示范时夹住的读数差多少：只记录，不拿来判成败（差多少算不对还没有数据）
                                   "hold_vs_demo": None if self._adapter().get("hold_reading") is None or p.get("gripper") is None
                                   else int(p["gripper"] - self._adapter()["hold_reading"])})
@@ -422,9 +504,10 @@ class P2Backend(Backend):
         if mode not in ("p2_native", "none", "wrist_ref"):
             return Outcome.refuse("backend_refused", detail={"error": f"对正方式 {mode!r} 还没有实现"})
         if mode == "wrist_ref":
-            # 动之前先查：没有参考画面就不去夹（不退回"不对正直接夹"，那就是 12-08 一直夹空的做法）
+            # 动之前先查：没有参考画面就不去夹（不退回"不对正直接夹"，那就是 12-08 一直夹空的做法）。
+            # 只看不动（act: false，本人 2026-12-09 03:5x 取消了对正判定）时参考只用来留档，没有也照样夹
             wr = self._adapter().get("wrist_ref") or {}
-            if not wr.get("ok"):
+            if not wr.get("ok") and self._align_acts():
                 return Outcome.refuse("wrist_ref_missing", detail={"error": wr.get("why") or "没有手腕参考画面"})
             if self._adapter().get("grasp_mode") != "fixed" or self._adapter().get("grip_close") != "p2":
                 return Outcome.refuse("backend_refused", detail={"error": "按手腕相机对正只接了\"示范高度 + 合到示范指令\"这一种抓法"})
@@ -518,11 +601,16 @@ class P2Backend(Backend):
             return "empty", p, info
         return "held", p, info
 
+    def _align_acts(self) -> bool:
+        """物体库 align.act：true（默认）= 按手腕相机平移对正、对不正就不夹；false = 只看不动：拍一张、和参考比、记下来，不挪、不拒绝，直接合爪。"""
+        return (self._adapter().get("align_cfg") or {}).get("act") is not False
+
     def _wrist_align(self, images: list, soft):
         """在夹取高度按手腕相机平移对正。返回每一轮的记录（对正了），或者 Outcome（对不正：先竖直抬回悬停，再回 park 报告）。
 
         每一轮：手腕相机拍一张 → 和参考画面比，瓶子差几个像素 → 用标定的雅可比换成要挪几个基准像素 → 在容差以内就算对正；
         否则挪（一次最多 step_max，累计超过 total_max 启动器拒绝）。分数太低不挪；挪了反而更远就停。
+        只看不动（align.act: false）时只拍一张、比一次、记下来就返回，不挪、不报失败。
         """
         import cv2
         import numpy as np
@@ -531,8 +619,26 @@ class P2Backend(Backend):
 
         ad = self._adapter()
         cfg, seq = ad["align_cfg"], ad["look_seq"]
-        ref = wristref.load(Path(ad["wrist_ref"]["dir"]))
+        wr = ad.get("wrist_ref") or {}
+        ref = wristref.load(Path(wr["dir"])) if wr.get("ok") and wr.get("dir") else None
         rows: list[dict] = []
+        if not self._align_acts():
+            # 本人 2026-12-09 03:5x："删除或者取消这个对正判定，因为第一次就已经对正了"。03:49 那次两回到夹取高度瓶盖都在两指中间，
+            # 对正却算出要挪 13–16 个基准像素（大部分在手腕相机几乎看不出的伸缩方向），挪那一下又被启动器拒绝，没合爪就抬回去了
+            path = self.out / f"wrist_align_{seq}_{time.strftime('%H%M%S')}_0.png"
+            r = self._cmd("rtsnap", "wrist", path)
+            row = dict(n=0, acted=False, image=str(path) if r.get("ok") else None)
+            if not r.get("ok"):
+                row["error"] = r.get("error")
+            elif ref is None:
+                row["error"] = wr.get("why") or "没有手腕参考画面，只拍不比"
+            else:
+                images.append(str(path))
+                m = wristref.match_best(cv2.imread(str(path)), ref)
+                row.update(score=m.get("score"), second=m.get("second"), shot=m.get("shot"), e_px=m.get("e"))
+                if m.get("ok"):
+                    row["need_ref"] = [round(v, 2) for v in wristref.needed_shift(ref["jacobian"]["J"], m["e"])]
+            return [row]
 
         def fail(reason: str, **detail) -> Outcome:
             _, bad = self._step("hover")          # 竖直抬回悬停（和下来的路线一样），夹爪张着，不碰瓶子
@@ -560,18 +666,42 @@ class P2Backend(Backend):
                 row["aligned"] = True
                 return rows
             if len(rows) >= 2 and dist >= float(np.linalg.norm(rows[-2]["need_ref"])):
-                return fail("align_no_progress")          # 挪了反而没近：雅可比不对，或者瓶子被碰动了
+                # 挪了却没近：先看机械臂有没有按指令走（读数），再说是标定不对还是瓶子动了
+                return fail("align_no_progress", **self._align_why(rows[-2], dist))
             if n == int(cfg["calls_max"]):
-                return fail("align_limit", calls_max=cfg["calls_max"])
-            step = wristref.limit_step(need, float(cfg["step_max_ref_px"]))
-            s = self._cmd("rtshift", round(step[0], 2), round(step[1], 2), flags=flags)
+                return fail("align_limit", calls_max=cfg["calls_max"], **self._align_why(rows[-2] if len(rows) >= 2 else None, dist))
+            # 限到 step_max 以后往零的方向截到两位小数：四舍五入可能让长度比上限多一点点，启动器会拒绝（03:49 两次 12.0 > 12）
+            step = wristref.step_to_send(need, float(cfg["step_max_ref_px"]))
+            s = self._cmd("rtshift", step[0], step[1], flags=flags)
             bad = self._bad(s)
             if bad:
                 return bad
             if not s.get("ok"):
                 return fail("align_limit" if s.get("refused") == "total" else "align_refused", error=s.get("error"))
-            row.update(step_ref=[round(v, 2) for v in step], offset=s.get("offset"))
+            row.update(step_ref=[round(v, 2) for v in step], offset=s.get("offset"), target=s.get("target"), joints=s.get("joints"),
+                       err=s.get("err"))
+            if s.get("before") and s.get("target_before") and s.get("target") and s.get("joints"):
+                row["followed"] = wristref.followed(s["before"], s["target_before"], s["target"], s["joints"])
         return fail("align_limit")
+
+    ALIGN_FOLLOW_MIN = 0.5      # 一下平移，读数沿指令方向走了不到这么多成：算机械臂没跟上（舵机死区、肩关节下沉）。Claude 定的
+
+    @classmethod
+    def _align_why(cls, last: dict | None, dist: float) -> dict:
+        """对正失败时的原因说明：先看上一下平移机械臂走了几成（读数），再说画面。"""
+        from .. import wristref
+
+        if not last or last.get("followed") is None:
+            return dict(why=f"还差 {dist:.1f} 个基准像素")
+        f = last["followed"]
+        err = last.get("err") or []
+        worst = wristref.worst_joint([(0, err)]) if err else None
+        tail = f"；走完{wristref.JOINT_NAMES[worst[1]]}读数比指令{'低' if worst[2] < 0 else '高'} {abs(int(worst[2]))} 计数" if worst and worst[2] else ""
+        if f < cls.ALIGN_FOLLOW_MIN:
+            return dict(cause="arm_lag", followed=f,
+                        why=f"机械臂没跟上：上一下平移读数只沿指令方向走了 {f:.0%}{tail}；还差 {dist:.1f} 个基准像素")
+        return dict(cause="image", followed=f,
+                    why=f"机械臂按指令走了（{f:.0%}{tail}），瓶子在画面里却没有更近：标定的雅可比不对，或者瓶子被碰动了；还差 {dist:.1f} 个基准像素")
 
     def place(self, slot: str, picked_from: str | None, rest_at: str | None = None) -> Outcome:
         s = self.scene["slots"][slot]
