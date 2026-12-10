@@ -40,11 +40,8 @@ def background(images: list[np.ndarray]) -> np.ndarray:
     return np.median(np.stack([small(i) for i in images]), axis=0).astype(np.uint8)
 
 
-def candidates(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None) -> list[dict]:
-    """和空桌面做差，返回范围内每一块变化（大的在前）。roi 是一个多边形（像素），只在里面找。
-
-    不只返回最大的一块：机械臂姿态稍有不同、手的影子都会各成一块，哪一块是物体要靠外观去挑（见 locate）。
-    """
+def change_mask(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None) -> np.ndarray:
+    """和空桌面做差得到的"变了的地方"（0 / 255，640×360）。roi 是一个多边形（像素），只留里面的。"""
     img, empty = small(img), small(empty)
     diff = cv2.absdiff(cv2.GaussianBlur(img, (5, 5), 0), cv2.GaussianBlur(empty, (5, 5), 0)).max(axis=2)
     mask = (diff > DIFF_T).astype(np.uint8) * 255
@@ -53,7 +50,31 @@ def candidates(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None
         cv2.fillPoly(keep, [np.asarray(roi, np.int32)], 255)
         mask &= keep
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    mask = cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k, iterations=2)
+    return cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k, iterations=2)
+
+
+def changed(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None, min_area: float = AREA[0]) -> dict:
+    """这个范围里有没有东西（"区域是不是空的"用）：和空桌面做差后，面积到 min_area 的每一块都算，不设上限——
+    手、手臂、几件连成的一大块都是"有东西"（candidates 会把太大的丢掉，那是为了挑物体）。不认是什么，只说有没有。
+    返回 {area_px: 这些块的面积和, blobs: [{area, center}]（大的在前）}。"""
+    cs, _ = cv2.findContours(change_mask(img, empty, roi), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    blobs = []
+    for c in sorted(cs, key=cv2.contourArea, reverse=True):
+        a = float(cv2.contourArea(c))
+        if a < min_area:
+            continue
+        m = cv2.moments(c)
+        blobs.append(dict(area=round(a, 1), center=[round(m["m10"] / m["m00"], 1), round(m["m01"] / m["m00"], 1)]))
+    return dict(area_px=round(sum(b["area"] for b in blobs), 1), blobs=blobs)
+
+
+def candidates(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None) -> list[dict]:
+    """和空桌面做差，返回范围内每一块变化（大的在前）。roi 是一个多边形（像素），只在里面找。
+
+    不只返回最大的一块：机械臂姿态稍有不同、手的影子都会各成一块，哪一块是物体要靠外观去挑（见 locate）。
+    """
+    img, empty = small(img), small(empty)
+    mask = change_mask(img, empty, roi)
     cs, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     out = []

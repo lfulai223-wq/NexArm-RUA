@@ -53,6 +53,15 @@ class Backend(ABC):
     def place(self, slot: str, picked_from: str | None, rest_at: str | None = None) -> Outcome:
         """rest_at：放完停在不挡这个区域的拍照姿态（场景库 regions.<区域>.view_pose）；None = 槽位的 leaves_arm_at。"""
 
+    def region_clear(self, region: str) -> dict:
+        """这个区域是不是空的（和空桌面比，不认是什么物体）。只拍照，不动机械臂；机械臂挡着画面由调用方先查。
+        {ok: True, clear: bool, …} 或做不了时 {ok: False, error: 原因码}。后端没有这个能力就是 unsupported。"""
+        return dict(ok=False, error="unsupported")
+
+    def say(self, text: str) -> bool:
+        """语音提示（给操作的人听）。后端没有语音就什么都不做，返回 False；说不出来不算错。"""
+        return False
+
     @abstractmethod
     def park(self) -> Outcome: ...
 

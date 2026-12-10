@@ -1,0 +1,133 @@
+{
+ "spec_version": 1,
+ "id": "t1_warm_1212",
+ "task": "T1-warmup",
+ "generator": "trial-spec-v1",
+ "seed": 20261211,
+ "scene": "desk_v1",
+ "objects": [
+  "cup",
+  "medbox_a",
+  "plush",
+  "toner"
+ ],
+ "cells": [
+  "A",
+  "B",
+  "C",
+  "D"
+ ],
+ "pose_object": "toner",
+ "poses": [
+  "upright",
+  "lying"
+ ],
+ "types": [
+  "D0",
+  "D2",
+  "D3"
+ ],
+ "verify": true,
+ "keep_order": true,
+ "attempts_per_item": 2,
+ "sweep_rounds": 1,
+ "planner": "keyword",
+ "budget": {
+  "machine_s": 600,
+  "skill_calls": 80
+ },
+ "trials": [
+  {
+   "id": "t01",
+   "order": [
+    "plush",
+    "toner",
+    "cup",
+    "medbox_a"
+   ],
+   "instruction": "先放毛绒挂件，再放爽肤水，然后放杯子，最后放药盒",
+   "start": {
+    "cup": "D",
+    "medbox_a": "C",
+    "plush": "B",
+    "toner": "A"
+   },
+   "poses": {
+    "toner": "upright"
+   },
+   "disturbance": {
+    "type": "D3",
+    "object": "toner",
+    "hook": "after_item",
+    "pos": 3,
+    "to_cell": "A"
+   },
+   "expect": {
+    "cup": "placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "placed"
+   }
+  },
+  {
+   "id": "t02",
+   "order": [
+    "toner",
+    "medbox_a",
+    "plush",
+    "cup"
+   ],
+   "instruction": "先放爽肤水，再放药盒，然后放毛绒挂件，最后放杯子",
+   "start": {
+    "cup": "C",
+    "medbox_a": "D",
+    "plush": "A",
+    "toner": "B"
+   },
+   "poses": {
+    "toner": "lying"
+   },
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "cup": "placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "placed"
+   }
+  },
+  {
+   "id": "t03",
+   "order": [
+    "plush",
+    "medbox_a",
+    "toner",
+    "cup"
+   ],
+   "instruction": "先放毛绒挂件，再放药盒，然后放爽肤水，最后放杯子",
+   "start": {
+    "cup": "C",
+    "medbox_a": "B",
+    "plush": "D",
+    "toner": "A"
+   },
+   "poses": {
+    "toner": "upright"
+   },
+   "disturbance": {
+    "type": "D2",
+    "object": "toner",
+    "hook": "after_locate",
+    "pos": 3,
+    "to_cell": "D"
+   },
+   "expect": {
+    "cup": "placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "placed"
+   }
+  }
+ ]
+}

@@ -7,6 +7,9 @@
     rt run next | all | status | decide OPTION | stop | resume ACTION
     rt queue 名字 名字 …               按顺序抓放几个物体（确认一次）
     rt ask "一句话" [--plan-only]      任务层（大模型）把一句话排成配方顺序，再按 rt queue 执行
+    rt bridge open|close|status|stop|clear   A 组评测的桥接，本人这一侧：开 / 关评测时段、放 / 撤停止文件（agent 那一侧是 python -m nexarm_rt.bridge）
+    rt trial make|card|status|run|void|look   评测试验：由种子生成规格、看试验卡、看进度、跑一次（验证打开，到点提示人做干扰和打标）、
+                                      把被打断的一次标作废、不动机械臂看一眼起点区里每件认不认得出（定格子用）
     rt skill NAME [--key value …]     在当前运行里单独调一个技能
     rt verify                         对当前运行的配方目标单独验证一次
     rt log [RUN_ID]                   一次运行的统计
@@ -30,6 +33,7 @@ import argparse
 import json
 import os
 import sys
+from datetime import datetime
 
 import yaml
 
@@ -271,6 +275,136 @@ def cmd_ask(a) -> None:
     emit(queue.run(None, name, items=queue.items_for_recipes(rec["out"]["recipes"]), plan=rec, decider=decider, **_queue_hooks(a, name, real)))
 
 
+def cmd_trial(a) -> None:
+    """评测试验（docs/eval-plan.md）。make / card / status 不碰硬件；run 在真机上和 rt queue 一样只由本人在自己的终端里跑。"""
+    from . import trial
+
+    if a.action == "make":
+        if not (a.id and a.seed is not None and a.objects and a.cells and a.out):
+            raise SystemExit("make 要给 --id、--seed、--objects、--cells、--out")
+        types = [t for t in a.types.split(",") for _ in range(a.per_type)]
+        try:
+            runner = None
+            if a.external or a.external_cwd:
+                if not (a.external and a.external_cwd):
+                    raise SystemExit("外部运行器要 --external（命令）和 --external-cwd（在哪个目录里跑）一起给")
+                runner = dict(kind="external", command=a.external.split(), cwd=a.external_cwd, timeout_s=a.external_timeout)
+            spec = trial.make_spec(a.id, a.seed, a.objects, a.cells, types, pose_object=a.pose_object, task=a.task, runner=runner)
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
+        errs = trial.check_spec(spec)
+        if errs:
+            raise SystemExit("生成的规格没通过检查：\n  " + "\n  ".join(errs))
+        out = config.REPO / a.out if not os.path.isabs(a.out) else type(config.REPO)(a.out)
+        if out.exists() and not a.replace:
+            raise SystemExit(f"{out} 已经有了。规格是预先登记的一部分，不随手重生成；确实要换，加 --replace")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(spec, ensure_ascii=False, indent=1) + "\n")
+        return emit(dict(ok=True, file=str(out), id=spec["id"], seed=spec["seed"], trials=[(t["id"], t["disturbance"]["type"]) for t in spec["trials"]]))
+    if not a.spec:
+        raise SystemExit(f"{a.action} 要给 --spec 规格文件")
+    spec = trial.load_spec(a.spec)
+    if a.action == "card":
+        rows = [trial.trial_row(spec, a.trial)] if a.trial else spec["trials"]
+        for row in rows:
+            print(trial.card(spec, row) + "\n", file=sys.stderr)
+        return emit(dict(ok=True, spec=spec["id"], trials=[r["id"] for r in rows]))
+    if a.action == "status":
+        # 只看一个后端的记录（默认真机 p2，和汇总脚本一样）：在模拟后端上排练过的记录在同一个目录里，不能算成"跑过了"
+        done, every = trial.done_trials(spec, a.backend), trial.done_trials(spec)
+        keys = ("started", "strict", "void", "stopped", "placed", "expected_placed")
+        rows = []
+        for t in spec["trials"]:
+            sums = [json.loads((trial.record_dir(spec["id"]) / n).read_text())["summary"] for n in done[t["id"]]]
+            counted = next((s for s in sums if s.get("started") and not s.get("void")), None)     # 算数的那一条：第一条开始了、没作废的
+            rows.append(dict(trial=t["id"], disturbance=t["disturbance"]["type"], records=len(sums),
+                             other_backends=len(every[t["id"]]) - len(sums),
+                             counted=counted and {k: counted.get(k) for k in keys}, last=sums[-1] and {k: sums[-1].get(k) for k in keys} if sums else None))
+        return emit(dict(spec=spec["id"], backend=a.backend, done=sum(bool(r["counted"]) for r in rows), of=len(rows), trials=rows))
+    if a.action == "look":
+        # 只拍照、读姿态，不动机械臂。真机上照样要本人放行（硬规则 1），不要 --allow-motion
+        name = config.backend_name()
+        if name == "mock":
+            trial.mock_env(a.trial or "look", spec.get("mock_scenario"))
+        d = trial.record_dir(spec["id"]) / "backend"
+        d.mkdir(parents=True, exist_ok=True)
+        sc = library.scene(spec["scene"])
+        out = trial.look(spec, trial.trial_row(spec, a.trial) if a.trial else None, get_backend(name, d, sc), sc)
+        for r in out.get("objects") or []:
+            print(f"  {(r['cell'] or '-') + ' 格':<5} {r['name']:<6} " + (f"没找到（{r['why_not']}）" if not r["found"] else
+                  f"中心 {r['center']}" + ("" if r["reachable"] else "，够不着") + (f"，认成 {r['pose']}" if r["pose"] else "")
+                  + ("，和试验卡不一样" if r["pose_ok"] is False else "")), file=sys.stderr)
+        return emit(out)
+    if not a.trial:
+        raise SystemExit(f"{a.action} 要给 --trial 试验编号")
+    if a.action == "void":
+        return emit(dict(ok=True, backend=a.backend, **trial.mark_void(spec, a.trial, a.why or "", a.backend)))
+    name = config.backend_name()
+    real = config.is_real(name)
+    if real and not a.allow_motion:
+        raise SystemExit("真机上跑试验要带 --allow-motion，并且在本人自己的终端里跑")
+    if real and not sys.stdin.isatty():
+        raise SystemExit("真机上的试验必须有人在终端里：要摆物体、打标、做干扰")
+    if a.allow_dirty and real:
+        raise SystemExit("真机试验不接受 --allow-dirty：要从干净的提交跑")
+    if a.speed is not None:
+        if not 0.3 <= a.speed <= 1.0:
+            raise SystemExit(f"--speed {a.speed} 不在 0.3–1.0 之间（1.0 是项目二的原速，不能更快）")
+        os.environ["AGENT_SPEED_K"] = str(a.speed)
+    if name == "mock":
+        trial.mock_env(a.trial, spec.get("mock_scenario"))
+    hooks = _queue_hooks(argparse.Namespace(allow_motion=a.allow_motion, verify=True, yes=False, keep_order=True), name, real)
+    d = trial.record_dir(spec["id"]) / "backend"
+    d.mkdir(parents=True, exist_ok=True)
+    be = get_backend(name, d, library.scene(spec["scene"]))
+    def piped(kind, text, info) -> str:
+        """假硬件上从管道里读答案（测试、排练）。读完了就停：readline 在文件尾返回空串，和"直接回车"分不开，带选项的问题会一直问下去。"""
+        line = sys.stdin.readline()
+        if line == "":
+            raise SystemExit(f"答案用完了（问到：{kind}）")
+        return line
+
+    human = trial.Human(reader=None if real or sys.stdin.isatty() else piped, say=be.say)
+    out = trial.run_trial(spec, a.trial, name, hooks["make_ctx"], human, be, on_final=hooks["on_final"], preflight=hooks["preflight"],
+                          allow_dirty=a.allow_dirty)
+    sm = out["summary"]
+    if out.get("closed") is False:
+        print(f"试验 {a.trial} 被打断了，记成一次没成的试验。确实是设备故障的话：rt trial void --spec {a.spec} --trial {a.trial} --why \"…\"\n"
+              "机械臂可能停在半路：先 rt capture state 看姿态。", file=sys.stderr)
+    print(f"试验 {a.trial}：" + ("没开始" if not sm.get("started") else ("作废" if sm["void"] else "成功（严格）" if sm["strict"] else "没成")
+                               + f"，放好 {sm['placed']}/{sm['expected_placed']}，没过的检查 {[k for k, v in sm['checks'].items() if not v]}")
+          + f"；记录 {out['file']}", file=sys.stderr)
+    emit(dict(ok=True, trial=a.trial, file=out["file"], stopped=out.get("stopped"), summary={k: v for k, v in sm.items() if k != "objects"}))
+
+
+def cmd_bridge(a) -> None:
+    """A 组评测的桥接，本人这一侧：开 / 关评测时段、放 / 撤停止文件、看状态。agent 那一侧是 python -m nexarm_rt.bridge，不在这里。"""
+    from . import bridge
+
+    if a.action in ("open", "clear") and not sys.stdin.isatty():
+        raise SystemExit(f"rt bridge {a.action} 只由本人在自己的终端里跑（开评测时段、撤停止文件都是本人的决定）")
+    if a.action == "open":
+        if a.minutes is None:
+            raise SystemExit("open 要给 --minutes（这个时段开多久）")
+        lim = bridge.limits(real=True)
+        if lim["max_delta"] is None and not lim["unlimited"]:
+            raise SystemExit("machine.yaml 的 bridge.max_delta_counts 还是 null：每条命令的关节变化量上限没定，桥接在真机上什么都不会动。先定这个数")
+        s = bridge.open_session(a.minutes, a.note or "")
+        return emit(dict(ok=True, session=s["id"], until=s["until_text"], speed=lim["speed"], max_delta="unlimited" if lim["unlimited"] else lim["max_delta"], stop_file=str(bridge.stop_file()),
+                         repo=str(config.REPO), note="A 组目录的 ./nxb 要是从这份检出建的（它的 MANIFEST.json 里的 repo），不然它看不到这个时段"))
+    if a.action == "close":
+        return emit(dict(ok=True, **bridge.close_session()))
+    if a.action == "stop":
+        bridge.bridge_dir().mkdir(parents=True, exist_ok=True)
+        bridge.stop_file().write_text(datetime.now().isoformat(timespec="seconds"))
+        return emit(dict(ok=True, stop_file=str(bridge.stop_file()), note="桥接不再发会动的命令；正在走的一条会停在当前读数。撤掉：rt bridge clear"))
+    if a.action == "clear":
+        bridge.stop_file().unlink(missing_ok=True)
+        return emit(dict(ok=True, stop_file=None))
+    emit(dict(ok=True, session=bridge.session_state(), stop_file=bridge.stop_file().exists(), limits=bridge.limits(real=True), repo=str(config.REPO),
+              log=str(bridge.bridge_dir() / "commands.jsonl")))
+
+
 def cmd_skill(a) -> None:
     log = RunLog.current()
     ctx = _ctx(log, allow_motion=a.allow_motion)
@@ -310,6 +444,12 @@ def cmd_capture(a) -> None:
         raise SystemExit("真机上会动的采集命令要带 --allow-motion，并且在本人自己的终端里跑（每条动作都会再问一次）")
     if a.action == "wristref" and real and a.yes:
         raise SystemExit("wristref 要本人摆瓶子、摆好了再确认：真机上不接受 --yes，在自己的终端里跑")
+    if real and a.yes:
+        from . import bridge
+
+        if bridge.session_state()["open"]:
+            # A 组（裸 agent）的会话里带着硬件开关：--yes 是"调用方已经确认过"，评测时段里没有这样的调用方。它只该走 ./nxb
+            raise SystemExit("A 组的评测时段开着（rt bridge status）：这个仓库的命令在真机上不接受 --yes，要动由本人在终端里逐条确认；时段关了再用")
     ask = _confirm if (not real or a.allow_motion) else None      # 拍照前要不要先挪机械臂：真机上没带 --allow-motion 就不许挪
     if a.action == "status":
         return emit(capture.status(sc))
@@ -375,10 +515,15 @@ def cmd_capture(a) -> None:
         if a.dry_run or not plan.get("ok") or not plan.get("would_move"):
             return emit(dict(plan, dry_run=bool(a.dry_run)))
         q = (f"从 {plan['joints'][:5]} 按关节直线慢速走到停放位 {plan['park']}（不先抬高）：各关节要转 {plan['deg']} 度，"
-             f"最多 {plan['max_diff']} 计数，约 {plan['seconds']} 秒。可以动吗？")
+             f"最多 {plan['max_diff']} 计数，约 {plan['seconds']} 秒。" + (plan["gripper_note"] + "。" if plan.get("gripper_note") else "") + "可以动吗？")
         if not _confirm(q):
             return emit(dict(ok=False, error="没有同意，机械臂没动", plan=plan))
-        return emit(be.near_park(plan["joints"][:5]))
+        try:
+            return emit(be.near_park(plan["joints"][:5]))
+        except KeyboardInterrupt:
+            # 走到一半被 Ctrl-C 打断：启动器那边已经停下、保持力矩。这里说清楚可能动过，不留一屏回溯
+            emit(dict(ok=False, moved="unknown", error="被 Ctrl-C 打断。机械臂可能已经动过、停在半路：先 rt capture state 看姿态", plan=plan))
+            raise SystemExit(130) from None
 
 
 def cmd_verify(a) -> None:
@@ -461,6 +606,34 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--keep-order", action="store_true", help="没找到的、放完复查还在原处的不挪到队尾，当场重来一次")
     p.add_argument("--allow-motion", action="store_true")
     p.set_defaults(fn=cmd_ask)
+    p = sub.add_parser("trial", help="评测试验：rt trial run --spec evals/…/spec.json --trial t01")
+    p.add_argument("action", choices=["make", "card", "status", "run", "void", "look"])
+    p.add_argument("--spec", help="规格文件（rt trial make 生成的）")
+    p.add_argument("--trial", help="试验编号，例如 t01")
+    p.add_argument("--id", help="make：规格的名字")
+    p.add_argument("--seed", type=int, help="make：随机种子")
+    p.add_argument("--objects", nargs="+", help="make：物体库里的 id")
+    p.add_argument("--cells", nargs="+", help="make：起点区格子的名字（位置另记在预先登记文件里）")
+    p.add_argument("--types", default="D0,D1,D2,D3,D4", help="make：干扰类型，逗号隔开")
+    p.add_argument("--per-type", type=int, default=2, help="make：每种干扰几次试验")
+    p.add_argument("--pose-object", help="make：摆法随机的那件物体（D1 换的也是它）")
+    p.add_argument("--task", default="T1", help="make：任务的名字（只是记录）")
+    p.add_argument("--external", help="make：不走这个仓库的任务层和队列，每次试验跑这条命令（A 组冻结的脚本，例如 ./run_task.sh）")
+    p.add_argument("--external-cwd", help="make：那条命令在哪个目录里跑（A 组的工作目录）")
+    p.add_argument("--external-timeout", type=float, default=300.0, help="make：那条命令每次最多跑几秒（方案里 T0 每次限时 5 分钟）")
+    p.add_argument("--out", help="make：写到哪（相对仓库根目录）")
+    p.add_argument("--replace", action="store_true", help="make：覆盖已有的规格文件")
+    p.add_argument("--why", help="void：作废的原因（什么设备故障）")
+    p.add_argument("--backend", default="p2", help="status / void：看哪个后端的记录（默认真机 p2；排练的记录用 mock 或 p2fake）")
+    p.add_argument("--speed", type=float, help="run：运送动作的速度倍率 0.3–1.0（不给 = 项目二的默认 0.7）")
+    p.add_argument("--allow-dirty", action="store_true", help="run：代码有没提交的改动也跑（真机不接受）")
+    p.add_argument("--allow-motion", action="store_true")
+    p.set_defaults(fn=cmd_trial)
+    p = sub.add_parser("bridge", help="A 组评测的桥接（本人这一侧）：rt bridge open --minutes 90")
+    p.add_argument("action", choices=["open", "close", "status", "stop", "clear"])
+    p.add_argument("--minutes", type=float, help="open：评测时段开多久")
+    p.add_argument("--note", help="open：这个时段做什么（记进日志）")
+    p.set_defaults(fn=cmd_bridge)
     p = sub.add_parser("skill")
     p.add_argument("name")
     p.add_argument("--allow-motion", action="store_true")

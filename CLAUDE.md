@@ -74,7 +74,16 @@ RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt capture park --allow-motion   # �
 .venv/bin/rt queue 药盒 药盒 --yes                # 按顺序抓放几个物体（这里是模拟后端）；真机用法见下面"真机操作"
 .venv/bin/rt ask "先放挂件再放药盒" --planner keyword --plan-only   # 任务层把一句话排成配方顺序（不执行）；--planner claude 要凭据、花钱
 .venv/bin/python scripts/eval_task_layer.py --planner keyword       # 任务层离线评测（evals/task_layer_v1.yaml）；claude 规划器要加 --yes
+.venv/bin/rt trial card --spec evals/t1_1212/spec.json              # 评测试验卡（不碰硬件）；rt trial status 看每次试验跑了没有（默认只看真机 p2 的记录，排练的用 --backend mock）
+.venv/bin/python scripts/analyze_trials.py --spec evals/t1_1212/spec.json   # 评测汇总（默认只算真机记录；口径见 evals/t1_1212/prereg.md）
+RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt trial look --spec evals/t1_1212/warmup_spec.json --trial t01   # 不动机械臂（要先在停放位）：四件各找一遍，定格子用；算数的试验摆好后不先看
+RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt trial run --spec evals/t1_1212/spec.json --trial t01 --allow-motion   # 跑一次评测试验：只由本人在自己的终端里跑，见下面"真机操作"
+.venv/bin/python scripts/setup_agent_a.py --dest ~/nexarm-agentA    # 建 A 组（裸 agent）的工作目录：任务说明、手教表、入口 ./nxb、权限配置（不碰硬件；--venv 另建它自己的 Python，要联网）
+.venv/bin/rt bridge status                                          # A 组桥接：评测时段开没开、停止文件在不在（不碰硬件）；open / close / stop / clear 见下面"真机操作"
 ```
+
+A 组那边的入口是 `python -m nexarm_rt.bridge state | move | park | grip | photo`（工作目录里包成 `./nxb`），不是 `rt`：它只认关节目标，不经过任务层、技能、验证器。
+这个仓库里的 Claude 会话不调它上真机（硬规则 1）；假硬件上测试用 `RT_BACKEND=p2fake`。
 
 `rt capture` 除了 `status` 都是硬件命令，受硬规则 1 约束。本人在终端里跑时每条动作问 `[y/N]`；Claude 代跑时带 `--yes`（由权限确认代替终端里的那一问），要键盘的 `touch` 仍由本人跑。拍照（`empty`、`photo`）的固定流程（本人 2026-12-06 定）：
 先到这个区域的拍照姿态（起点区是停放位；要动就先问一次，真机上还要 `--allow-motion`），语音提示摆物体，等几秒再拍。真机日的顺序见 `docs/hardware-day.md`。
@@ -104,6 +113,8 @@ RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt capture park --allow-motion   # �
 - 数字写进文档时带测量条件和来源文件。没测过的不写成结论。
 - 实测记录按天追加到 `docs/roadmap.md`。
 - 提交信息用英文，一句话说清做了什么；只在本人要求时提交和推送。
+- 在 git 工作树（`.claude/worktrees/…`）里跑测试要写成 `PYTHONPATH=src <主工作区>/.venv/bin/python -m pytest`：`.venv` 是按主工作区的 `src` 装的，
+  直接跑 pytest 测到的是主工作区的代码（`tests/conftest.py` 会拦下来）。
 
 ## 真机操作（本人明确允许之后才适用）
 
@@ -117,6 +128,28 @@ RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt capture park --allow-motion   # �
   开头打印计划、在终端里确认一次，之后整个队列不再问；一件最多试 2 次，不行就跳过；没找到的先挪到队尾、最后再试（本人 2026-12-07 定，`--keep-order` 关掉）；默认不验证（结果是 `done_unverified`，不是成功），`--verify` 打开；不验证时放完停在 park（起点区拍照姿态），不回起始姿势，并在原地复查起点区（不动机械臂）：物体还在就算失败（`still_at_source`），和没找到一样挪到队尾再试（本人 2026-12-07 要的复查；挪到队尾是 Claude 加的）。已经在 park 时 `view` 不再发 `park`（离 park 60 计数以内）。
   只由本人在自己的终端里跑：真机上它不接受 `--yes`，Claude 不代跑。要人处理的情况照旧停下整个队列；上一次运行还停在 `needs_operator` 时不开始。
 
+- **`rt trial run` 和 `rt queue` 同一个例外（方案本人 2026-12-10 确认，`docs/eval-plan.md` 第 7 节）**：一次评测试验 = 摆物体、确认一次、之后整次试验不再问能不能动；
+  到点语音提示本人做干扰、打标、拿走垫子上的东西，都在机械臂停着的时候。只由本人在自己的终端里跑（真机上必须是终端，没有 `--yes`），Claude 不代跑。
+  真机上只从干净的提交跑（代码、库、`machine.yaml` 有没提交的改动就拒绝），所以评测代码要先提交、并且在本人跑命令的那个工作区里。
+  被打断的试验留一条"没成"的记录；确实是设备故障的由本人 `rt trial void --spec … --trial … --why "…"` 标作废（默认只在真机 p2 的记录里找；那次试验的进程还在跑时拒绝）。规矩见 `evals/t1_1212/prereg.md`。
+  结尾的插手、作废两问先只答有没有（回车或 n = 没有，y = 有），答了 y 再写原因；每一问打出来之前会丢掉终端里已经敲进去的键（2026-12-10 第二轮审查后改）。
+  D4 那件"系统报没放好就对"只在干扰真的做了的时候成立，没做成时它和别的物体一样要放好才算。
+
 - **A 组评测是另一个例外（本人 2026-12-10 定："A 组做"）**：对比实验里的 A 组（裸 agent）是另开的一个 Claude Code 会话，在单独的目录里工作，只通过桥接命令行 `nxb` 驱动机械臂，评测时段里每条命令不逐条确认。条件，缺一条就不跑：
-  安全全部由桥接代码强制（关节软限位超了就拒绝、速度上限 100 计数/秒（本人 2026-12-10 定）、每条命令的关节变化量上限【待本人定，没定之前桥接拒绝上真机】、跟踪滞后急停、串口独占锁、停止文件）；本人在场守着电源；只在本人说开始的评测时段里。
-  这个仓库里的 Claude 会话不适用这一条：硬规则 1 和上面的逐条确认照旧，也不替 A 组发命令。桥接还没写，设计和流程见 `docs/eval-plan.md` 第 4 节。
+  安全全部由桥接代码强制（关节软限位超了就拒绝、速度上限 100 计数/秒（本人 2026-12-10 定）、每条命令的关节变化量（本人 2026-12-10 定：**不设上限**，`machine.yaml` 的 `bridge.max_delta_counts: unlimited`；这一项写成 null 时桥接拒绝上真机）、跟踪滞后急停、串口独占锁、停止文件）；本人在场守着电源；只在本人说开始的评测时段里。
+  **"由桥接代码强制"说的是通过 `./nxb` 发的命令**（2026-12-10 审查后写明）：A 组的会话里带着硬件开关、又能跑任意程序，它存心绕过 `./nxb`（直接调启动器、项目二、串口）这个仓库的代码拦不住。
+  那一层靠 A 组目录的权限配置、事后查它的会话记录、本人在场；查出绕过，整组作废（`evals/t0_1212/prereg.md` 4.1）。
+  这个仓库里的 Claude 会话不适用这一条：硬规则 1 和上面的逐条确认照旧，也不替 A 组发命令。设计和流程见 `docs/eval-plan.md` 第 4 节。
+  桥接 2026-12-10 写了（`src/nexarm_rt/bridge.py`，关节走法在启动器的 `rtjmove`），**只在假硬件上测过，没上过真机**。本人这一侧：`rt bridge open --minutes N` 开评测时段、`rt bridge stop` 放停止文件（哪个终端都能放）、
+  `rt bridge clear` 撤掉、`rt bridge close` 关时段；`open` 和 `clear` 只在本人的终端里跑。两个数在 `machine.yaml` 的 `bridge`；`max_delta_counts` 是 null 时 `open` 拒绝、桥接在真机上不动。
+  每条命令（包括被拒绝的）记在 `runs/bridge/commands.jsonl`。A 组冻结的脚本由 `rt trial run` 起（规格里带 `runner`，`rt trial make --external …`），和 B 组一样只由本人在终端里跑。
+  桥接没有防碰撞（软限位以内照样能撞桌面），A 组的目录隔离靠 Claude Code 的权限配置加事后查会话记录，不是沙箱：这两条都靠本人在场。
+  停止文件在的时候桥接连读状态都拒绝（开串口会上力矩），只许拍照。
+  A 组的试验里，脚本结束或被停下以后到这次试验问完，`rt trial run` 自己放着停止文件（本人这时要伸手），问完撤掉它自己放的那一个；本人放的它不碰。
+  到点或 Ctrl-C 时停的是脚本那个会话里的所有进程（`timeout` 另开的进程组也算）；`rt trial run` 自己收到 SIGHUP / SIGTERM / SIGQUIT 也走同一条路。
+  它被 SIGKILL 的话脚本收到 SIGTERM、不再发新命令，停止文件不会有人放：这时由本人 `rt bridge stop`。
+  桥接结果里的 `fault` 包括读不到从臂、命令没给出结果、超时被杀（B 组那边这几种是"结果不明 → 停下等人"）。评测时段开着的时候这个仓库的 `rt capture … --yes` 在真机上拒绝（不让 A 组的会话借它动）。
+  真机上桥接不认 `RT_RUNS_DIR`。A 组目录要从本人跑 `rt` 的那份检出建（`MANIFEST.json` 里记着 `repo`，对不上 `rt trial run` 不开始）；从工作树建的只能在假硬件上试。
+  A 组用的 Python：系统的 `python3` 没有 numpy 和 OpenCV；本人 2026-12-10 定给它单独建一个：`scripts/setup_agent_a.py --venv`（在它自己目录里，只装 numpy 和 OpenCV，要联网），包成 `./py`。
+- **从臂串口独占锁（2026-12-10 加，没上过真机）**：适配器发给启动器的每条会开串口的命令都先占 `runs/follower_port.lock`（只拍照的命令不占），占不到就拒绝（另一个命令正开着串口）。
+  B 组的 `rt queue`、`rt trial run`、`rt capture …` 也都经过它；12-11 冒烟测试时第一条 `rt capture state` 就能看出它在真机上有没有问题。

@@ -1552,9 +1552,10 @@ def test_near_park_walks_the_last_stretch_slowly_and_refuses_everything_else(rt,
     确认之后被动过、move 不带确认时的读数，都在动之前拒绝；项目二认得的桌面附近的姿态（例如放置垫的夹取位）交给 recover（它先抬高）；
     走不到就照实报，不记成 park。"""
     from nexarm_rt import capture, library
-    from nexarm_rt.backends.p2_launch import NEAR_PARK_MOVED_TOL, NEAR_PARK_TOL, NEAR_PARK_V
+    from nexarm_rt.backends.p2_launch import NEAR_PARK_GRIP_BELOW, NEAR_PARK_MOVED_TOL, NEAR_PARK_TOL, NEAR_PARK_V
 
     assert NEAR_PARK_TOL == 500 and NEAR_PARK_V == 100.0          # 500 是本人定的；100 计数/秒是第一次上真机的慢速，要改先说
+    assert NEAR_PARK_GRIP_BELOW == 250
     monkeypatch.setenv("RT_BACKEND", "p2fake")
     be = capture.backend(library.scene("desk_v1"))
     be.out.mkdir(parents=True, exist_ok=True)
@@ -1607,7 +1608,8 @@ def test_near_park_walks_the_last_stretch_slowly_and_refuses_everything_else(rt,
     cases = [
         ([*park[:4], park[4] + NEAR_PARK_TOL + 1], 1199, "plan", None, "太远"),
         ([2038, 1842, 1304, 1972, 2105], 1199, "plan", None, "软限位"),          # 真机 12-09 19:55 的姿态：肘 1304 在限位 1320 下面
-        (real, 1185, "plan", None, "夹爪 1185（软限位"),                          # 夹爪在限位外：不让项目二悄悄夹到 1190
+        (real, 1190 - NEAR_PARK_GRIP_BELOW - 1, "plan", None, "夹爪 939（软限位"),   # 夹爪比张开那头的限位低太多（多半是坏读数）：不带回去，拒绝
+        (real, 2150, "plan", None, "夹爪 2150（软限位"),                          # 夹爪超过合爪那头的限位
         (real, 1700, "plan", None, "没张开"),
         ([int(v) for v in pad1["grasp"][:5]], 1199, "plan", None, "rt capture recover"),     # 放置垫的夹取位：离停放位不到 500，但要先抬高
         ([int(v) for v in pad1["grasp"][:5]], 1199, "move", [int(v) for v in pad1["grasp"][:5]], "rt capture recover"),
@@ -1626,6 +1628,26 @@ def test_near_park_walks_the_last_stretch_slowly_and_refuses_everything_else(rt,
         assert now() == [*pose, grip], words
     at([*park[:4], park[4] + NEAR_PARK_TOL])                                # 正好 500：肯走
     assert be.near_park()["would_move"]
+
+    # 4b. 夹爪比张开那头的软限位低一点（上电后读到过 1033）：不拒绝，说出来，走的时候一起慢慢带回 1190；已经在停放位、只有夹爪低，也走这一下
+    at(real, 1033)
+    plan = be.near_park()
+    assert plan["ok"] and plan["would_move"] and plan["gripper"] == 1033 and plan["gripper_to"] == 1190 and "1033" in plan["gripper_note"], plan
+    assert plan["seconds"] == round(314 / NEAR_PARK_V, 1) and now() == [*real, 1033]
+    low_log = sandbox / "near_low.log"
+    r = be._cmd("rtnearpark", "move", ",".join(map(str, real)), env={"AGENT_JOINT_LOG": str(low_log)})
+    assert r["ok"] and r["at"] == "park" and now() == [*park, 1190], r
+    g = _joint_writes(low_log)[:, 5]
+    assert g[0] >= 1033 and g[-1] == 1190 and (np.diff(g) >= 0).all() and np.diff(g).max() <= 2          # 夹爪也是每周期最多 2 计数
+    at(park, 1100)
+    plan = be.near_park()
+    # 手臂不用动、只有夹爪要带回去：项目二的 move 只按前 5 个关节算时间（最少 0.4 秒），夹爪这 90 计数就是 0.4 秒走完的。
+    # 原来这里报 0.9 秒（按 100 计数/秒算的），和实际不符（2026-12-10 审查）；动作没改，报的数改成实际的
+    assert plan["ok"] and plan["would_move"] and plan["max_diff"] == 0 and plan["seconds"] == 0.4 and "0.4 秒" in plan["gripper_note"], plan
+    r = be._cmd("rtnearpark", "move", ",".join(map(str, park)))
+    assert r["ok"] and r["moved"] and now() == [*park, 1190], r
+    at([*park[:4], park[4] + NEAR_PARK_TOL], 1190 - NEAR_PARK_GRIP_BELOW)   # 正好低 250：还肯带；时间按动得最多的那个算
+    assert be.near_park()["seconds"] == round(NEAR_PARK_TOL / NEAR_PARK_V, 1)
 
     # 5. 走不到（腕旋转往小走有 150 计数死区）：项目二的到位检查报故障，照实报；项目二的记录不改成 park
     at(real)
@@ -1667,6 +1689,30 @@ def test_near_park_walks_the_last_stretch_slowly_and_refuses_everything_else(rt,
         rt("capture", "park")
     with pytest.raises(SystemExit, match="RT_ALLOW_HARDWARE"):
         rt("capture", "park", "--dry-run")
+
+
+def test_near_park_cli_says_it_may_have_moved_when_interrupted(monkeypatch, capsys):
+    """走到一半被 Ctrl-C 打断：命令行打印一行"可能动过，先看姿态"，退出码 130，不是一屏回溯。问的那句话里带上夹爪要被带回去的说明。"""
+    from nexarm_rt import cli
+    from nexarm_rt.backends.p2 import P2Backend
+
+    plan = dict(ok=True, would_move=True, joints=[1211, 1834, 2267, 2762, 1839, 1033], park=[1192, 1680, 2485, 2824, 1525], deg=[0.0] * 5, max_diff=314,
+                seconds=3.1, gripper_note="夹爪读数 1033 比张开那头的软限位 1190 低 157 计数，走的时候一起带回 1190")
+
+    def near_park(self, seen=None):
+        if seen is None:
+            return plan
+        raise KeyboardInterrupt
+
+    asked = []
+    monkeypatch.setenv("RT_BACKEND", "p2fake")
+    monkeypatch.setattr(P2Backend, "near_park", near_park)
+    monkeypatch.setattr(cli, "_confirm", lambda q: asked.append(q) or True)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["capture", "park"])
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert e.value.code == 130 and out["ok"] is False and out["moved"] == "unknown" and "rt capture state" in out["error"], out
+    assert "带回 1190" in asked[0] and asked[0].endswith("可以动吗？")
 
 
 def test_near_park_tells_the_truth_when_the_read_back_disagrees_or_fails():

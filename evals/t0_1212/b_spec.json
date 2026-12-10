@@ -1,0 +1,215 @@
+{
+ "spec_version": 1,
+ "id": "t0b_1212",
+ "task": "T0",
+ "generator": "trial-spec-v1",
+ "seed": 20261213,
+ "scene": "desk_v1",
+ "objects": [
+  "medbox_a"
+ ],
+ "cells": [
+  "A",
+  "B",
+  "C",
+  "D"
+ ],
+ "pose_object": null,
+ "poses": [
+  "upright",
+  "lying"
+ ],
+ "types": [
+  "D0",
+  "D0",
+  "D0",
+  "D0",
+  "D0",
+  "D0",
+  "D0",
+  "D0",
+  "D0",
+  "D0"
+ ],
+ "verify": true,
+ "keep_order": true,
+ "attempts_per_item": 2,
+ "sweep_rounds": 1,
+ "planner": "keyword",
+ "budget": {
+  "machine_s": 600,
+  "skill_calls": 80
+ },
+ "trials": [
+  {
+   "id": "t01",
+   "order": [
+    "medbox_a"
+   ],
+   "instruction": "把药盒放到垫子上",
+   "start": {
+    "medbox_a": "A"
+   },
+   "poses": {},
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "medbox_a": "placed"
+   }
+  },
+  {
+   "id": "t02",
+   "order": [
+    "medbox_a"
+   ],
+   "instruction": "把药盒放到垫子上",
+   "start": {
+    "medbox_a": "C"
+   },
+   "poses": {},
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "medbox_a": "placed"
+   }
+  },
+  {
+   "id": "t03",
+   "order": [
+    "medbox_a"
+   ],
+   "instruction": "把药盒放到垫子上",
+   "start": {
+    "medbox_a": "B"
+   },
+   "poses": {},
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "medbox_a": "placed"
+   }
+  },
+  {
+   "id": "t04",
+   "order": [
+    "medbox_a"
+   ],
+   "instruction": "把药盒放到垫子上",
+   "start": {
+    "medbox_a": "C"
+   },
+   "poses": {},
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "medbox_a": "placed"
+   }
+  },
+  {
+   "id": "t05",
+   "order": [
+    "medbox_a"
+   ],
+   "instruction": "把药盒放到垫子上",
+   "start": {
+    "medbox_a": "A"
+   },
+   "poses": {},
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "medbox_a": "placed"
+   }
+  },
+  {
+   "id": "t06",
+   "order": [
+    "medbox_a"
+   ],
+   "instruction": "把药盒放到垫子上",
+   "start": {
+    "medbox_a": "A"
+   },
+   "poses": {},
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "medbox_a": "placed"
+   }
+  },
+  {
+   "id": "t07",
+   "order": [
+    "medbox_a"
+   ],
+   "instruction": "把药盒放到垫子上",
+   "start": {
+    "medbox_a": "A"
+   },
+   "poses": {},
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "medbox_a": "placed"
+   }
+  },
+  {
+   "id": "t08",
+   "order": [
+    "medbox_a"
+   ],
+   "instruction": "把药盒放到垫子上",
+   "start": {
+    "medbox_a": "A"
+   },
+   "poses": {},
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "medbox_a": "placed"
+   }
+  },
+  {
+   "id": "t09",
+   "order": [
+    "medbox_a"
+   ],
+   "instruction": "把药盒放到垫子上",
+   "start": {
+    "medbox_a": "A"
+   },
+   "poses": {},
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "medbox_a": "placed"
+   }
+  },
+  {
+   "id": "t10",
+   "order": [
+    "medbox_a"
+   ],
+   "instruction": "把药盒放到垫子上",
+   "start": {
+    "medbox_a": "B"
+   },
+   "poses": {},
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "medbox_a": "placed"
+   }
+  }
+ ]
+}

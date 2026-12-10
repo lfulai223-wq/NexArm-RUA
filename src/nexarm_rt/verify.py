@@ -1,6 +1,7 @@
 """验证器：只吃配方里的 goal、自己拍的一次观测、场景库。不 import skills，不读技能返回值，不读任务层的文字。
 
-verify_goal 看放好没有（要去看放置垫）；check_left_source 是不验证的运行放完之后的复查：物体还在不在原来拿它的区域（不动机械臂）。
+verify_goal 看放好没有（要去看放置垫）；check_left_source 是不验证的运行放完之后的复查：物体还在不在原来拿它的区域（不动机械臂）；
+check_region_clear 看一个区域是不是空的（下一件放上去之前垫子上不能有东西，见 verify_goal 认不出"垫子上已有别的东西时新放的那件"）。
 
 判断是确定性的几何比较；看不清（挡住、相机动过）就说 uncertain，不猜。
 """
@@ -81,3 +82,25 @@ def check_left_source(goal: dict, region: str, backend: Backend, scene: dict) ->
     if det is None:
         return dict(base, verdict="left", reason=None, found_px=None, evidence=evidence, camera=ob.camera)
     return dict(base, verdict="still_there", reason="still_at_source", found_px=dict(det.pose_px), evidence=evidence, camera=ob.camera)
+
+
+CLEAR_CHECK_VERSION = 1
+
+
+def check_region_clear(region: str, backend: Backend, scene: dict) -> dict:
+    """这个区域是不是空的。机械臂要已经在不挡它的拍照姿态；不动机械臂，只拍一张，和空桌面比（不认是什么物体）。
+
+    verdict：clear / occupied / uncertain（机械臂挡着、相机被碰、后端做不了：看不清，不猜）。
+    为什么要它：验证器是拿放置垫的照片和空垫子做差再找目标物体。垫子上还留着上一件时，两件连成一块、谁都对不上
+    （真机 2026-12-06 21:52），放上去的那件会被判成没找到。所以同一个槽位连着放几件时，每放一件之前垫子要是空的。
+    """
+    base = dict(check="region_clear", region=region, method=f"{backend.name}_diff", version=CLEAR_CHECK_VERSION)
+    arm = backend.arm_state()
+    if not arm.get("ok") or arm.get("pose") != scene["regions"][region]["view_pose"]:
+        return dict(base, verdict="uncertain", reason="view_blocked" if arm.get("ok") else "arm_unreadable", evidence=[], arm_pose=arm.get("pose"))
+    got = backend.region_clear(region)
+    evidence = [got["image"]] if got.get("image") else []
+    if not got.get("ok"):
+        return dict(base, verdict="uncertain", reason=got.get("error") or "unsupported", evidence=evidence, detail=got.get("detail"))
+    return dict(base, verdict="clear" if got["clear"] else "occupied", reason=None if got["clear"] else "region_occupied", evidence=evidence,
+                measured={k: got[k] for k in ("area_px", "blobs", "objects") if k in got})

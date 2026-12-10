@@ -1120,6 +1120,10 @@ def rtgrip(robot) -> None:
 NEAR_PARK_TOL = 500        # 计数（约 44°），本人 2026-12-10 定
 NEAR_PARK_V = 100.0        # 计数/秒，按动得最多的关节（约 9°/秒，项目二的慢速 VSLOW 是 200）。Claude 定的：走 500 计数要 5 秒，人看得清、来得及断电
 NEAR_PARK_MOVED_TOL = 30   # move 带着确认前读到的姿态：现在的读数和它差得比这多 = 确认之后机械臂被人动过，不走
+# 夹爪读数比"张开"那头的软限位低、但低得不超过这么多：不拒绝，走的时候一起带回软限位，并且说出来。上电后夹爪读到过 1033
+# （项目二 12-01 的记录；软限位下限 1190，低 157）：这时别的关节手扳得回来，夹爪上着力矩扳不动，拒绝就卡死了。
+# 比这还低的照样拒绝（多半是坏读数，例如特征值 544）。Claude 定的：只有 1033 这一个实测数，留了约 90 计数的余量
+NEAR_PARK_GRIP_BELOW = 250
 
 
 def rtnearpark(robot, mode: str = "", expect: str = "") -> None:
@@ -1129,8 +1133,8 @@ def rtnearpark(robot, mode: str = "", expect: str = "") -> None:
     路线是关节直线，不先抬高：没有运动学模型，说不出哪边是"上"（项目二的 UP 只在手教点附近量过）。所以项目二认得的桌面附近的姿态
     （手教点、放置垫点的上方 / 夹取位，classify_pose 的 table）不归它管：那里 recover 会先按量过的"往上"抬起来再走（审查指出：
     放置垫的 5 个夹取位离停放位都不到 500，直线走过去会贴着垫子横着扫）。
-    拒绝（都在动之前）：读数超出软限位（含夹爪）、夹爪没张开、项目二认得是桌面附近、有关节离停放位超过 NEAR_PARK_TOL、
-    move 时读数和确认时差超过 NEAR_PARK_MOVED_TOL。"""
+    拒绝（都在动之前）：读数超出软限位（含夹爪；夹爪只比张开那头的限位低一点的不算，见 NEAR_PARK_GRIP_BELOW）、夹爪没张开、
+    项目二认得是桌面附近、有关节离停放位超过 NEAR_PARK_TOL、move 时读数和确认时差超过 NEAR_PARK_MOVED_TOL。"""
     if mode not in ("plan", "move"):
         return robot.out(ok=False, error="rtnearpark 后面要跟 plan（读一次、说路线，不走）或 move（走）")
     seen = None
@@ -1151,7 +1155,14 @@ def rtnearpark(robot, mode: str = "", expect: str = "") -> None:
         diff = [park[j] - p[j] for j in range(5)]
         far = max(abs(d) for d in diff)
         info = dict(joints=p, park=park, diff=diff, deg=[round(d * 360 / 4096, 1) for d in diff], max_diff=far, tol=NEAR_PARK_TOL)
-        out_lim = [j for j in range(6) if not robot.LIMITS[j, 0] <= p[j] <= robot.LIMITS[j, 1]]
+        grip_lo = int(robot.LIMITS[5, 0])
+        grip_low = grip_lo - NEAR_PARK_GRIP_BELOW <= p[5] < grip_lo        # 夹爪比张开那头的软限位还开一点：一起带回限位
+        grip_to = grip_lo if grip_low else p[5]
+        if grip_low:
+            info.update(gripper=p[5], gripper_to=grip_to,
+                        gripper_note=f"夹爪读数 {p[5]} 比张开那头的软限位 {grip_lo} 低 {grip_lo - p[5]} 计数，走的时候一起带回 {grip_lo}"
+                                     "（夹爪和手臂同时到；手臂不用动时夹爪约 0.4 秒走完，比手臂的限速快）")
+        out_lim = [j for j in range(6) if not robot.LIMITS[j, 0] <= p[j] <= robot.LIMITS[j, 1] and not (j == 5 and grip_low)]
         if out_lim:
             names = ["底座", "肩", "肘", "腕俯仰", "腕旋转", "夹爪"]
             return robot.out(ok=False, would_move=False, **info, error="读数 " + "、".join(
@@ -1172,13 +1183,14 @@ def rtnearpark(robot, mode: str = "", expect: str = "") -> None:
             if moved > NEAR_PARK_MOVED_TOL:
                 return robot.out(ok=False, would_move=False, **info, seen=seen,
                                  error=f"现在的读数和确认时差了 {moved} 计数（确认时 {seen}）：确认之后机械臂被动过，重新跑一遍")
-        need = far > 3
+        need = far > 3 or grip_low
+        # 项目二的 Arm.move 只按前 5 个关节算时间（最少 0.4 秒），夹爪在同一段时间里一起到：手臂基本不用动时，夹爪那 100 多计数是 0.4 秒走完的
         secs = round(max(0.4, far / NEAR_PARK_V), 1) if need else 0.0
         if mode == "plan":
             return robot.out(ok=True, would_move=need, seconds=secs, speed=NEAR_PARK_V, **info)
         if need:
             started = True
-            arm.move([*park, p[5]], NEAR_PARK_V)       # 夹爪保持当前读数（上面已经确认在限位内、是张开的）
+            arm.move([*park, grip_to], NEAR_PARK_V)    # 夹爪保持当前读数（上面已经确认是张开的）；比软限位低一点的带回软限位
         p2 = [int(v) for v in arm.read()]
         left = max(abs(p2[j] - park[j]) for j in range(5))
         if robot.classify_pose(p2)[0] != "park":
@@ -1200,6 +1212,247 @@ def rtnearpark(robot, mode: str = "", expect: str = "") -> None:
             raise
     finally:
         arm.close()
+
+
+# 桥接（A 组评测，docs/eval-plan.md 第 4 节）用的关节直线运动。和 rtnearpark 一样走关节直线、按读数报结果、出故障不补救；
+# 不一样的是目标由调用方给，所以所有限制都在这里用代码拦，超了就拒绝，不夹到限位、不悄悄改目标。
+JMOVE_V_HARD = 100.0       # 计数/秒，按动得最多的关节。本人 2026-12-10 定的上限；--jmove-speed 只许更慢
+JMOVE_V_MIN = 10.0         # 再慢就走不完了（500 计数要 50 秒）
+JMOVE_DELTA_HARD = 1000    # --jmove-max-delta 本身的上限（约 88°）：给的数比这还大多半是写错了。Claude 定的；实际用的数由本人定，写在 machine.yaml
+NAMES6 = ["底座", "肩", "肘", "腕俯仰", "腕旋转", "夹爪"]
+
+
+def rtjstate(robot, stop_file: Path | None) -> None:
+    """桥接的 state：读一次关节，连同软限位、停放位一起报（数都是这个进程里生效的：machine.yaml 覆盖过的停放位和底座下限）。
+    和 rtstate 一样，开串口会上力矩。不归类姿态：那是技能层的知识，不给裸 agent。"""
+    arm = None
+    try:
+        arm = robot.Arm()
+        p = [int(v) for v in arm.read()]
+    except OSError as e:
+        return robot.out(ok=False, fault="connection", error=f"串口断了（{e}）。要人处理")
+    except RuntimeError as e:
+        return robot.out(ok=False, fault=unreadable_kind(e), error=f"{e}。机械臂现在什么样不知道，要人处理")
+    finally:
+        if arm is not None:
+            arm.close()
+    lim = robot.LIMITS
+    robot.out(ok=True, joints=p[:5], gripper=p[5], gripper_open=bool(p[5] < robot.GRIP_OPEN + 40),
+              limits=[[int(lim[j, 0]), int(lim[j, 1])] for j in range(5)], gripper_limits=[int(lim[5, 0]), int(lim[5, 1])],
+              park=[int(v) for v in robot.PARK[:5]], in_limits=all(lim[j, 0] <= p[j] <= lim[j, 1] for j in range(5)),
+              stop_file=stop_requested(stop_file))
+
+
+def stop_requested(stop_file: Path | None) -> bool:
+    return stop_file is not None and stop_file.exists()
+
+
+def unreadable_kind(e: Exception) -> str:
+    """桥接命令里没被项目二归成运动故障的 RuntimeError（开串口时、动之前、到位以后读不到从臂）也要带 fault：
+    试验运行器只认 fault 来决定这次试验要不要停下等人，A 组的说明也是让它看 fault。读不到的归 read，别的归 error。"""
+    return getattr(e, "kind", None) or ("read" if "读不到" in str(e) else "error")
+
+
+def paced_writes(port, period: float):
+    """把 port.write_positions 换成"两次写之间至少隔 period 秒"的，返回还原用的函数。
+    限速放在写这一步：项目二的 follow 只在读数可信的周期才叫 monitor，原来放在 monitor 里的等待在坏读的周期里不起作用
+    （审查复现过：卡一下再连着几次坏读，几行指令 6 ms 一条地发出去）。停下、保持的那一次写也会被它拖最多一个周期。"""
+    import time
+
+    write, last = port.write_positions, [None]
+
+    def paced(c):
+        wait = pace_wait(last[0], time.perf_counter(), period)
+        if wait > 0:
+            time.sleep(wait)
+        last[0] = time.perf_counter()
+        return write(c)
+
+    port.write_positions = paced
+
+    def restore() -> None:
+        port.write_positions = write
+
+    return restore
+
+
+def pace_wait(last: float | None, now: float, period: float) -> float:
+    """rtjmove 的两行指令之间至少隔一个周期：还要等几秒。项目二的 follow 按"第 i 行该在 t0 + i/RATE 发"排时间，
+    进程卡了一下（调度、串口写堵住）之后它一行接一行不等地追，那一小段会比限速快好几倍；这里在每行之后补上不够的那一点。"""
+    return 0.0 if last is None else max(0.0, period - (now - last))
+
+
+def jmove_rows(far: float, speed: float, rate: float) -> int:
+    """走 far 计数、不超过 speed 计数/秒要几行（往上取整：往下取整会比限速快一点）。最少 0.4 秒。"""
+    import math
+
+    return max(int(round(0.4 * rate)), math.ceil(far / speed * rate - 1e-9))
+
+
+def die_with_parent(parent_pid: int | None = None) -> bool:
+    """发这条命令的进程（桥接）没了，这个进程就收到 SIGINT：项目二的 follow 接住它，停在当前读数。只有桥接发的命令带
+    （--die-with-parent）：裸 agent 自己给命令套了超时、或者试验到点被杀的时候，机械臂不该接着把这一条走完。
+    先把 SIGINT 恢复成默认处理：不带作业控制的 shell 里后台起的命令（脚本里 ./nxb … &）SIGINT 是被忽略的，这个设置一路传到这里，
+    那样信号来了也白来（审查复现过）。parent_pid 给了就在设好以后核对一遍：对不上说明桥接在这之前已经没了，返回 False，调用方拒绝。"""
+    import ctypes
+    import signal
+
+    try:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, int(signal.SIGINT), 0, 0, 0)       # 1 = PR_SET_PDEATHSIG
+    except (OSError, AttributeError, ValueError):
+        pass
+    return parent_pid is None or os.getppid() == parent_pid
+
+
+def rtjopen(robot) -> None:
+    """桥接的张开：只有夹爪走到张开，手臂五个关节保持现在的指令，一个计数都不动。
+    不用项目二的 grip open：它用 Arm.move（目标先夹到软限位），手臂读数在软限位外时会把那个关节以最高 800 计数/秒拉到限位上
+    （2026-12-10 审查在假硬件上复现：肩 2600 → 2080）。夹爪的速度照项目二（800 计数/秒），桥接的限速管的是手臂关节。"""
+    import time
+
+    import numpy as np
+
+    arm = None
+    try:
+        arm = robot.Arm()
+        arm.read()
+        hold = [float(v) for v in arm.cmd[:5]]
+        g0, g1 = float(arm.cmd[5]), float(robot.GRIP_OPEN)
+        n = jmove_rows(abs(g1 - g0), 800.0, robot.traj.RATE)
+        rows = np.array([[*hold, g0 + (g1 - g0) * k / n] for k in range(1, n + 1)], float)
+        arm.follow(rows, clip=False)
+        time.sleep(0.4)
+        p = [int(v) for v in arm.read()]
+        st = robot.load_state()
+        st.pop("grip_cmd", None)
+        robot.save_state(st)
+        robot.out(ok=True, gripper=p[5], joints=p[:5], gripper_open=bool(p[5] < robot.GRIP_OPEN + 40))
+    except robot.MotionFault as e:
+        robot.out(ok=False, error=f"{e}。已停下、保持力矩，没有做任何补救动作", fault=e.kind, **e.info)
+    except OSError as e:
+        robot.out(ok=False, fault="connection", error=f"串口断了（{e}）。夹爪张没张开不知道，要人处理")
+    except RuntimeError as e:
+        robot.out(ok=False, fault=unreadable_kind(e), error=f"{e}。夹爪张没张开不知道，要人处理")
+    finally:
+        if arm is not None:
+            arm.close()
+
+
+def rtjmove(robot, mode: str, target: str, max_delta: int | None, speed: float, stop_file: Path | None, no_delta_limit: bool = False) -> None:
+    """plan TARGET：读一次关节，说清能不能走、每个关节转多少、要几秒，不走（和 rtstate 一样，开串口会上力矩）。
+    move TARGET：重新读一次、检查一遍，五个关节按关节直线走到 TARGET，夹爪保持现在的指令，走完按读数报。
+    TARGET 是 5 个整数（底座、肩、肘、腕俯仰、腕旋转；拆装前编号），逗号分隔。
+    拒绝（都在动之前）：每条命令的变化量上限既没给数、也没明说不设（no_delta_limit = 本人定了不设上限）；停止文件在；
+    目标或现在的读数在软限位外；有关节要转的比上限多。
+    走的时候每个周期看一眼停止文件，在了就停在当前读数。跟不上、读不到、没到位：项目二的保护照样管（MotionFault），停下、不补救。"""
+    if mode not in ("plan", "move"):
+        return robot.out(ok=False, error="rtjmove 后面要跟 plan（读一次、说路线，不走）或 move（走）")
+    import time
+    if max_delta is None and not no_delta_limit:
+        return robot.out(ok=False, refused="no_delta_limit",
+                         error="每条命令的关节变化量上限没定：要么给一个数（--jmove-max-delta），要么明说不设（--jmove-no-delta-limit）。这要本人定，没定不走")
+    try:
+        goal = [int(v) for v in target.split(",")]
+    except ValueError:
+        goal = []
+    if len(goal) != 5:
+        return robot.out(ok=False, refused="bad_target", error=f"目标要 5 个整数（底座、肩、肘、腕俯仰、腕旋转），收到的是 {target!r}")
+    lim = robot.LIMITS
+    out_goal = [j for j in range(5) if not lim[j, 0] <= goal[j] <= lim[j, 1]]
+    if out_goal:
+        return robot.out(ok=False, refused="target_out_of_limits", target=goal, limits=lim[:5].tolist(), error="目标 " + "、".join(
+            f"{NAMES6[j]} {goal[j]}（软限位 {lim[j].tolist()}）" for j in out_goal) + " 在软限位外：拒绝，不夹到限位")
+    if stop_requested(stop_file):
+        return robot.out(ok=False, refused="stop_file", error=f"停止文件在（{stop_file}）：不走。由本人删掉它才能继续")
+    started = False
+    arm = None
+    try:
+        arm = robot.Arm()
+        p = [int(v) for v in arm.read()]
+        diff = [goal[j] - p[j] for j in range(5)]
+        far = max(abs(d) for d in diff)
+        info = dict(joints=p[:5], gripper=p[5], target=goal, diff=diff, max_diff=far, max_delta=max_delta, speed=speed)
+        out_now = [j for j in range(5) if not lim[j, 0] <= p[j] <= lim[j, 1]]
+        if out_now:
+            return robot.out(ok=False, refused="reading_out_of_limits", would_move=False, **info, error="读数 " + "、".join(
+                f"{NAMES6[j]} {p[j]}（软限位 {lim[j].tolist()}）" for j in out_now) + " 在软限位外：不从限位外起步，要人处理")
+        if max_delta is not None and far > max_delta:
+            j = max(range(5), key=lambda i: abs(diff[i]))
+            return robot.out(ok=False, refused="delta_too_large", would_move=False, **info,
+                             error=f"{NAMES6[j]}要转 {abs(diff[j])} 计数，超过每条命令的上限 {max_delta}：拒绝。分成几段走")
+        need = far > 0
+        secs = round(jmove_rows(far, speed, robot.traj.RATE) / robot.traj.RATE, 1) if need else 0.0
+        if mode == "plan":
+            return robot.out(ok=True, would_move=need, seconds=secs, **info)
+        stopped_at = None
+        if need:
+            import numpy as np
+
+            started = True
+            start = np.array([*p[:5], arm.cmd[5]], float)          # 从读数出发；夹爪保持现在的指令（夹着东西时不松）
+            end = np.array([*goal, arm.cmd[5]], float)
+            n = jmove_rows(far, speed, robot.traj.RATE)
+            rows = start + (end - start) * (np.arange(1, n + 1)[:, None] / n)
+
+            def monitor(_i, _reading) -> bool:
+                return stop_requested(stop_file)
+
+            restore = paced_writes(arm.port, 1.0 / robot.traj.RATE)      # 限速在写这一步，坏读的周期也管得到
+            try:
+                _, stopped_at = arm.follow(rows, monitor=monitor, clip=False)
+            finally:
+                restore()
+            time.sleep(0.2)
+        p2 = [int(v) for v in arm.read()]
+        miss = [p2[j] - goal[j] for j in range(5)]
+        if stopped_at is not None:
+            return robot.out(ok=False, moved="partly", stopped="stop_file", row=int(stopped_at), before=p[:5], joints=p2[:5], gripper=p2[5], target=goal,
+                             error=f"走到一半看到停止文件（{stop_file}），停在当前读数、保持力矩。由本人删掉它才能继续")
+        robot.out(ok=True, moved=need, seconds=secs, before=p[:5], joints=p2[:5], gripper=p2[5], target=goal, miss=miss,
+                  max_lag=int(getattr(arm, "max_lag", 0)))
+    except robot.MotionFault as e:
+        robot.out(ok=False, moved="partly", error=f"{e}。已停下、保持力矩，没有做任何补救动作", fault=e.kind, **e.info)
+    except OSError as e:
+        # 串口没了（USB 掉线、控制板掉电）：项目一的驱动抛 ConnectionLost（OSError）。照样留一个带 fault 的结果，试验才会停下等人
+        robot.out(ok=False, moved="unknown" if started else False, fault="connection", last_command=None if arm is None else [int(v) for v in arm.cmd],
+                  error=f"串口断了（{e}）。" + ("已经开始走，现在停在哪不知道，要人处理" if started else "还没开始走"))
+    except (RuntimeError, KeyboardInterrupt) as e:
+        cut = isinstance(e, KeyboardInterrupt)
+        # 读不到从臂（开串口时、动之前、到位以后）：带 fault，试验才会停下等人。被打断（发命令的进程没了、Ctrl-C）不是故障，不带
+        robot.out(ok=False, moved="unknown" if started else False, last_command=None if arm is None else [int(v) for v in arm.cmd],
+                  **({} if cut else {"fault": unreadable_kind(e)}),
+                  error=("被打断" if cut else str(e)) + "。" + ("已经开始走，现在停在哪不知道：要人处理" if started else "还没开始走"))
+        if cut:
+            raise
+    finally:
+        if arm is not None:
+            arm.close()
+
+
+_PORT_LOCK = []            # 锁文件的句柄要活到进程结束（一条命令一个进程）
+
+
+def take_port_lock(path: Path, refuse) -> None:
+    """从臂串口的独占锁：一条命令从头到尾占着，别的命令这时来就拒绝（Linux 上同一个串口可以被两个进程同时打开，谁也不报错，
+    两边的指令会搅在一起）。评测时 B 组的启动器和 A 组的桥接共用这一把。进程退出（包括被杀）锁自己就放了，不会留下死锁。"""
+    import fcntl
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        f = open(path, "a+")
+    except OSError as e:
+        refuse(f"串口锁文件 {path} 打不开（{e}）：不敢在没有锁的情况下动")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.seek(0)
+        refuse(f"从臂串口正被另一条命令占着（{f.read().strip() or '不知道是谁'}）：等它结束再发", "port_busy")
+    f.seek(0)
+    f.truncate()
+    f.write(f"pid {os.getpid()}，命令 {' '.join(sys.argv[-3:])}")
+    f.flush()
+    _PORT_LOCK.append(f)
 
 
 def lead_probe(robot, pose_file: Path) -> None:
@@ -1279,13 +1532,21 @@ def main() -> None:
     ap.add_argument("--guard-lift", type=float, default=0.04, help="rtguard --guard-stay：碰到后再抬起多少个 UP 才停（免得指尖贴着桌面合爪）")
     ap.add_argument("--park", help="覆盖项目二的停靠姿态 PARK：底座,肩,肘,腕俯仰,腕旋转（计数；machine.yaml 的 p2.park.joints，本人给的数）")
     ap.add_argument("--base-min", type=int, help="把底座软限位的下限放宽到这个数（machine.yaml 的 p2.park.base_min，本人定的）；只许放宽，不许收紧")
+    ap.add_argument("--jmove-max-delta", type=int, help="rtjmove：每条命令每个关节最多转多少计数（本人定的数，machine.yaml 的 bridge.max_delta_counts）")
+    ap.add_argument("--jmove-no-delta-limit", action="store_true",
+                    help="rtjmove：每条命令的变化量不设上限（本人 2026-12-10 定；machine.yaml 的 bridge.max_delta_counts: unlimited）。和 --jmove-max-delta 只能给一个")
+    ap.add_argument("--jmove-speed", type=float, default=JMOVE_V_HARD, help=f"rtjmove：速度（计数/秒，按动得最多的关节），不超过 {JMOVE_V_HARD}")
+    ap.add_argument("--stop-file", help="这个文件在就不走（rtjmove、桥接发的合爪张爪）；走到一半出现就停在当前读数")
+    ap.add_argument("--port-lock", help="从臂串口的独占锁文件：给了就先占锁，占不到就拒绝")
+    ap.add_argument("--die-with-parent", action="store_true", help="发命令的进程没了就停在当前读数（桥接发的命令带）")
+    ap.add_argument("--parent-pid", type=int, help="和 --die-with-parent 一起：发命令的进程号。设好以后父进程已经不是它了就拒绝")
     ap.add_argument("words", nargs=argparse.REMAINDER)
     a = ap.parse_args()
     words = a.words[1:] if a.words[:1] == ["--"] else a.words
     root, out = Path(a.p2_root).expanduser().resolve(), Path(a.out).resolve()
 
-    def refuse(msg: str) -> None:
-        print(json.dumps(dict(ok=False, error=msg, refused_by="rt_launcher"), ensure_ascii=False))
+    def refuse(msg: str, code: str | None = None) -> None:
+        print(json.dumps(dict(ok=False, error=msg, refused_by="rt_launcher", **({"refused": code} if code else {})), ensure_ascii=False))
         raise SystemExit(3)
 
     if not words:
@@ -1313,6 +1574,18 @@ def main() -> None:
             refuse(f"--grasp-res 要 4 个数（底座、肩、肘、腕俯仰），每个不超过 ±{RES_MAX} 计数")
     if words[0] == "rtleadprobe" and not a.fake:
         refuse("rtleadprobe 只在假模式下用")
+    if not JMOVE_V_MIN <= a.jmove_speed <= JMOVE_V_HARD:
+        refuse(f"--jmove-speed {a.jmove_speed} 不在 [{JMOVE_V_MIN}, {JMOVE_V_HARD}] 计数/秒里（上限是本人 2026-12-10 定的）")
+    if a.jmove_max_delta is not None and not 0 < a.jmove_max_delta <= JMOVE_DELTA_HARD:
+        refuse(f"--jmove-max-delta {a.jmove_max_delta} 不在 (0, {JMOVE_DELTA_HARD}] 计数里")
+    if a.jmove_max_delta is not None and a.jmove_no_delta_limit:
+        refuse("--jmove-max-delta 和 --jmove-no-delta-limit 只能给一个")
+    stop_file = Path(a.stop_file).resolve() if a.stop_file else None
+    if stop_file is not None and stop_file.exists() and words[0] in ("grip", "rtgrip", "rtjopen", "rtjstate"):
+        # 连读状态也不行：开串口会上力矩，还可能把上一条指令重发一遍（install_hold，最多挪 30 计数），停止文件在的时候本人可能正扶着机械臂
+        refuse(f"停止文件在（{stop_file}）：不动、不开串口。由本人删掉它才能继续", "stop_file")
+    if a.die_with_parent and not die_with_parent(a.parent_pid):
+        refuse("发这条命令的进程已经不在了：不走", "parent_gone")
     if out == root or str(out).startswith(str(root) + os.sep):
         refuse("--out 不能在项目二目录里")
     camera_only = words[0] in ("rtsnap", "rtsay", "rtdemofit", "rtaim", "rtcamwatch")     # 只拍照 / 只说话：不开串口，所以不需要肩关节那一项确认；硬件开关照样要
@@ -1320,6 +1593,9 @@ def main() -> None:
         refuse("machine.yaml 里 p2.follower_shoulder_flipped 还没确认（肩关节舵机现在是不是装反的）")
     if not a.fake and os.environ.get("RT_ALLOW_HARDWARE") != "1":
         refuse("真机模式需要本人设 RT_ALLOW_HARDWARE=1")
+
+    if a.port_lock and not camera_only:
+        take_port_lock(Path(a.port_lock), refuse)
 
     cal = out / "calibration"
     cal.mkdir(parents=True, exist_ok=True)
@@ -1421,6 +1697,12 @@ def main() -> None:
         return rtlocate(robot, vision, *words[1:7])
     if words[0] == "rtnearpark":
         return rtnearpark(robot, *words[1:3])
+    if words[0] == "rtjstate":
+        return rtjstate(robot, stop_file)
+    if words[0] == "rtjopen":
+        return rtjopen(robot)
+    if words[0] == "rtjmove":
+        return rtjmove(robot, *(words[1:3] + ["", ""])[:2], a.jmove_max_delta, a.jmove_speed, stop_file, a.jmove_no_delta_limit)
     robot.main()
     if a.fake and words[0] == "carry" and robot.load_state().get("phase") in ("park", "start", "lookpose"):
         (out / FAKE_RELEASED).write_text("1")
