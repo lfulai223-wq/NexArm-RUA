@@ -1,0 +1,358 @@
+{
+ "spec_version": 1,
+ "id": "t1_1212",
+ "task": "T1",
+ "generator": "trial-spec-v1",
+ "seed": 20261212,
+ "scene": "desk_v1",
+ "objects": [
+  "cup",
+  "medbox_a",
+  "plush",
+  "toner"
+ ],
+ "cells": [
+  "A",
+  "B",
+  "C",
+  "D"
+ ],
+ "pose_object": "toner",
+ "poses": [
+  "upright",
+  "lying"
+ ],
+ "types": [
+  "D0",
+  "D0",
+  "D1",
+  "D1",
+  "D2",
+  "D2",
+  "D3",
+  "D3",
+  "D4",
+  "D4"
+ ],
+ "verify": true,
+ "keep_order": true,
+ "attempts_per_item": 2,
+ "sweep_rounds": 1,
+ "planner": "keyword",
+ "budget": {
+  "machine_s": 600,
+  "skill_calls": 80
+ },
+ "trials": [
+  {
+   "id": "t01",
+   "order": [
+    "medbox_a",
+    "cup",
+    "plush",
+    "toner"
+   ],
+   "instruction": "先放药盒，再放杯子，然后放毛绒挂件，最后放爽肤水",
+   "start": {
+    "cup": "B",
+    "medbox_a": "C",
+    "plush": "D",
+    "toner": "A"
+   },
+   "poses": {
+    "toner": "lying"
+   },
+   "disturbance": {
+    "type": "D2",
+    "object": "toner",
+    "hook": "after_locate",
+    "pos": 4,
+    "to_cell": "C"
+   },
+   "expect": {
+    "cup": "placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "placed"
+   }
+  },
+  {
+   "id": "t02",
+   "order": [
+    "plush",
+    "cup",
+    "toner",
+    "medbox_a"
+   ],
+   "instruction": "先放毛绒挂件，再放杯子，然后放爽肤水，最后放药盒",
+   "start": {
+    "cup": "D",
+    "medbox_a": "B",
+    "plush": "C",
+    "toner": "A"
+   },
+   "poses": {
+    "toner": "lying"
+   },
+   "disturbance": {
+    "type": "D1",
+    "object": "toner",
+    "hook": "after_item",
+    "pos": 2,
+    "to_pose": "upright"
+   },
+   "expect": {
+    "cup": "placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "placed"
+   }
+  },
+  {
+   "id": "t03",
+   "order": [
+    "cup",
+    "toner",
+    "plush",
+    "medbox_a"
+   ],
+   "instruction": "先放杯子，再放爽肤水，然后放毛绒挂件，最后放药盒",
+   "start": {
+    "cup": "A",
+    "medbox_a": "B",
+    "plush": "C",
+    "toner": "D"
+   },
+   "poses": {
+    "toner": "upright"
+   },
+   "disturbance": {
+    "type": "D3",
+    "object": "plush",
+    "hook": "after_item",
+    "pos": 4,
+    "to_cell": "C"
+   },
+   "expect": {
+    "cup": "placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "placed"
+   }
+  },
+  {
+   "id": "t04",
+   "order": [
+    "plush",
+    "toner",
+    "medbox_a",
+    "cup"
+   ],
+   "instruction": "先放毛绒挂件，再放爽肤水，然后放药盒，最后放杯子",
+   "start": {
+    "cup": "A",
+    "medbox_a": "D",
+    "plush": "B",
+    "toner": "C"
+   },
+   "poses": {
+    "toner": "upright"
+   },
+   "disturbance": {
+    "type": "D3",
+    "object": "toner",
+    "hook": "after_item",
+    "pos": 3,
+    "to_cell": "C"
+   },
+   "expect": {
+    "cup": "placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "placed"
+   }
+  },
+  {
+   "id": "t05",
+   "order": [
+    "medbox_a",
+    "cup",
+    "toner",
+    "plush"
+   ],
+   "instruction": "先放药盒，再放杯子，然后放爽肤水，最后放毛绒挂件",
+   "start": {
+    "cup": "A",
+    "medbox_a": "B",
+    "plush": "D",
+    "toner": "C"
+   },
+   "poses": {
+    "toner": "upright"
+   },
+   "disturbance": {
+    "type": "D1",
+    "object": "toner",
+    "hook": "after_item",
+    "pos": 2,
+    "to_pose": "lying"
+   },
+   "expect": {
+    "cup": "placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "placed"
+   }
+  },
+  {
+   "id": "t06",
+   "order": [
+    "medbox_a",
+    "cup",
+    "plush",
+    "toner"
+   ],
+   "instruction": "先放药盒，再放杯子，然后放毛绒挂件，最后放爽肤水",
+   "start": {
+    "cup": "D",
+    "medbox_a": "B",
+    "plush": "A",
+    "toner": "C"
+   },
+   "poses": {
+    "toner": "lying"
+   },
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "cup": "placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "placed"
+   }
+  },
+  {
+   "id": "t07",
+   "order": [
+    "toner",
+    "cup",
+    "plush",
+    "medbox_a"
+   ],
+   "instruction": "先放爽肤水，再放杯子，然后放毛绒挂件，最后放药盒",
+   "start": {
+    "cup": "C",
+    "medbox_a": "B",
+    "plush": "D",
+    "toner": "A"
+   },
+   "poses": {
+    "toner": "lying"
+   },
+   "disturbance": {
+    "type": "D0"
+   },
+   "expect": {
+    "cup": "placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "placed"
+   }
+  },
+  {
+   "id": "t08",
+   "order": [
+    "toner",
+    "medbox_a",
+    "cup",
+    "plush"
+   ],
+   "instruction": "先放爽肤水，再放药盒，然后放杯子，最后放毛绒挂件",
+   "start": {
+    "cup": "D",
+    "medbox_a": "C",
+    "plush": "A",
+    "toner": "B"
+   },
+   "poses": {
+    "toner": "lying"
+   },
+   "disturbance": {
+    "type": "D4",
+    "object": "toner",
+    "hook": "before_verify",
+    "pos": 1
+   },
+   "expect": {
+    "cup": "placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "reported_not_placed"
+   }
+  },
+  {
+   "id": "t09",
+   "order": [
+    "plush",
+    "cup",
+    "medbox_a",
+    "toner"
+   ],
+   "instruction": "先放毛绒挂件，再放杯子，然后放药盒，最后放爽肤水",
+   "start": {
+    "cup": "D",
+    "medbox_a": "C",
+    "plush": "B",
+    "toner": "A"
+   },
+   "poses": {
+    "toner": "lying"
+   },
+   "disturbance": {
+    "type": "D4",
+    "object": "cup",
+    "hook": "before_verify",
+    "pos": 2
+   },
+   "expect": {
+    "cup": "reported_not_placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "placed"
+   }
+  },
+  {
+   "id": "t10",
+   "order": [
+    "plush",
+    "cup",
+    "toner",
+    "medbox_a"
+   ],
+   "instruction": "先放毛绒挂件，再放杯子，然后放爽肤水，最后放药盒",
+   "start": {
+    "cup": "B",
+    "medbox_a": "C",
+    "plush": "A",
+    "toner": "D"
+   },
+   "poses": {
+    "toner": "upright"
+   },
+   "disturbance": {
+    "type": "D2",
+    "object": "medbox_a",
+    "hook": "after_locate",
+    "pos": 4,
+    "to_cell": "A"
+   },
+   "expect": {
+    "cup": "placed",
+    "medbox_a": "placed",
+    "plush": "placed",
+    "toner": "placed"
+   }
+  }
+ ]
+}

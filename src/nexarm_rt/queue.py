@@ -105,11 +105,13 @@ def items_for_recipes(recipe_ids: list[str]) -> list[dict]:
 
 
 def run_item(it: dict, backend: str, make_ctx, verify: bool, on_final=None, plan: dict | None = None, decider=None,
-             max_attempts: int = MAX_ATTEMPTS, may_defer: bool = False) -> dict:
+             max_attempts: int = MAX_ATTEMPTS, may_defer: bool = False, on_step=None, abort_on: tuple = ()) -> dict:
     """做一件。返回这一件的结果；phase 是 needs_operator 时调用方要停下整个队列。
 
     plan：任务层（rt ask）的规划记录，记进这次运行的 llm_call。decider：needs_decision 时由任务层选（不给就按规矩）。
     may_defer：没找到（或放完复查还在原处）时不在这里重来，结束这次运行、结果写 deferred，由调用方挪到队尾（还有次数才这样做）。
+    on_step(这一件, 这一步的结果)：每走完一步叫一次（见 executor.run_all）。
+    abort_on：因为这些原因停下等决定时不重来，直接结束这一件（rt trial 的最后复查：找不到 = 已经搬走了，不用再找一次）。
     """
     r = library.recipe(it["recipe"])
     log = RunLog.create(backend, r["scene"], instruction=plan["instruction"] if plan else f"queue: {it['name']}",
@@ -124,7 +126,7 @@ def run_item(it: dict, backend: str, make_ctx, verify: bool, on_final=None, plan
     executor.start(ctx, it["recipe"], verify=verify, max_attempts=max_attempts)
     out, deferred = {}, False
     for _ in range(200):
-        out = executor.run_all(ctx)
+        out = executor.run_all(ctx, on_step=(lambda o: on_step(it, o)) if on_step else None)
         if out.get("event") == "refused":
             raise SystemExit(f"技能被拒绝，队列停下：{json.dumps(out, ensure_ascii=False)}")
         if out["phase"] != "needs_decision":
@@ -133,6 +135,9 @@ def run_item(it: dict, backend: str, make_ctx, verify: bool, on_final=None, plan
         if may_defer and (ex.get("last") or {}).get("reason") in DEFER_REASONS and ex["attempt"] < ex["max_attempts"]:
             out = executor.policy_decide(ctx, "abort", "queue: try again after the other items")
             deferred = True
+            break
+        if (ex.get("last") or {}).get("reason") in abort_on:
+            out = executor.policy_decide(ctx, "abort", f"queue: {ex['last']['reason']} ends this item here")
             break
         if decider is None:
             # 没有任务层时是一条规矩：还有次数就重来，没有就放弃这一件
@@ -183,9 +188,13 @@ def _last_source_check(log: RunLog) -> str | None:
 
 
 def run(names: list[str] | None, backend: str, make_ctx, verify: bool, confirm, on_final=None,
-        items: list[dict] | None = None, plan: dict | None = None, decider=None, defer: bool = True, preflight=None) -> dict:
+        items: list[dict] | None = None, plan: dict | None = None, decider=None, defer: bool = True, preflight=None,
+        on_step=None, after_item=None, may_start=None, abort_on: tuple = ()) -> dict:
     """names：命令行的叫法（rt queue）；或者直接给 items（rt ask：任务层排好的）。defer：没找到的挪到队尾再试。
-    preflight(场景 id)：确认之后、第一件之前读一次机械臂，读不到返回原因（不开始），读到了返回 None。"""
+    preflight(场景 id)：确认之后、第一件之前读一次机械臂，读不到返回原因（不开始），读到了返回 None。
+    下面几个是 rt trial 用的，rt queue / rt ask 不给：
+    on_step(这一件, 这一步的结果)、abort_on：见 run_item。after_item(这一件, 它的结果)：一件结束后叫一次（机械臂这时停着）。
+    may_start(这一件)：每一件开始之前叫一次，返回原因 = 整个队列在这里停下（例如预算用完 budget_exhausted），剩下的写成没跑。"""
     items = items if items is not None else resolve(names)
     items = [dict(it, pos=i) for i, it in enumerate(items, 1)]
     bad = blockers(items, backend)
@@ -204,10 +213,16 @@ def run(names: list[str] | None, backend: str, make_ctx, verify: bool, confirm, 
     while pending:
         it = pending.pop(0)
         used = it.get("attempts_used", 0)
+        why = may_start(it) if may_start else None
+        if why:
+            stopped = why
+            pending.insert(0, it)
+            say(f"队列在 {it['name']} 之前停下：{why}")
+            break
         say(f"[{it['pos']}/{len(items)}] {it['name']}" + ("（挪到队尾后再试）" if used else "") + " …")
         try:
             res = run_item(it, backend, make_ctx, verify, on_final, plan=plan, decider=decider, max_attempts=MAX_ATTEMPTS - used,
-                           may_defer=defer and not used and bool(pending))
+                           may_defer=defer and not used and bool(pending), on_step=on_step, abort_on=abort_on)
         except KeyboardInterrupt:
             stopped = "interrupted"
             results.append(dict(name=it["name"], object=it["object"], recipe=it["recipe"], pos=it["pos"], phase="interrupted"))
@@ -219,6 +234,8 @@ def run(names: list[str] | None, backend: str, make_ctx, verify: bool, confirm, 
                if res["phase"] == "done_unverified" else "")
             + f"，试了 {res['attempts']} 次，{res['seconds']} 秒"
             + (f"\n      原因：{res['why']}" if res.get("why") else ""))
+        if after_item:
+            after_item(it, res)
         if res["phase"] == "deferred":
             # 可能和旁边的东西连成了一块：先做别的，最后再找一次。用掉的次数带过去
             pending.append(dict(it, attempts_used=used + res["attempts"]))

@@ -1,0 +1,6 @@
+# 模拟剧本：四件登记过的物体都在起点区，互相不挨着（rt trial 的 T1 用）。和 RT_MOCK_SHARED 一起用：每一件是一次运行，共用这张桌子。
+objects:
+  medbox_a: {region: start, x: 270.0, y: 180.0, yaw: 0.0}
+  cup: {region: start, x: 345.0, y: 180.0, yaw: 0.0}
+  toner: {region: start, x: 270.0, y: 240.0, yaw: 0.0}
+  plush: {region: start, x: 345.0, y: 240.0, yaw: 0.0}

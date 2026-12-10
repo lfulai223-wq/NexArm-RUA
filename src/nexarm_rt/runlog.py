@@ -54,9 +54,14 @@ class RunLog:
     @classmethod
     def create(cls, backend: str, scene: str, instruction: str | None = None, extra: dict | None = None) -> "RunLog":
         runs = config.runs_dir()
-        run_id = f"r_{datetime.now():%Y%m%d_%H%M%S}_{secrets.token_hex(2)}"
-        d = runs / run_id
-        (d / "img").mkdir(parents=True)
+        while True:                       # 同一秒里开了很多次运行时（模拟后端上的评测）四位随机数会撞：撞了就换一个，不报错
+            run_id = f"r_{datetime.now():%Y%m%d_%H%M%S}_{secrets.token_hex(2)}"
+            d = runs / run_id
+            try:
+                (d / "img").mkdir(parents=True)
+                break
+            except FileExistsError:
+                continue
         log = cls(d)
         meta = dict(schema_version=SCHEMA_V, run_id=run_id, created=_now(), backend=backend, scene=scene,
                     instruction=instruction, code=_git_sha(), libraries_hash=tree_hash(config.lib_dir()),

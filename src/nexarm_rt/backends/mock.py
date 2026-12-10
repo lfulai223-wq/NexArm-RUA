@@ -33,6 +33,7 @@ class MockBackend(Backend):
         shared = os.environ.get("RT_MOCK_SHARED")
         self.path = config.runs_dir() / f"mock_world_shared_{shared}.json" if shared else Path(run_dir) / "mock_world.json"
         if not self.path.exists():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             name = os.environ.get("RT_MOCK_SCENARIO", "nominal")
             f = config.lib_dir() / "scenes" / scene["id"] / "mock" / f"{name}.yaml"
             w = yaml.safe_load(f.read_text())
@@ -89,6 +90,11 @@ class MockBackend(Backend):
             reach = b["x"][0] <= o["x"] <= b["x"][1] and b["y"][0] <= o["y"] <= b["y"][1]
             dets.append(Detection(oid, region, dict(x=o["x"], y=o["y"], yaw=o["yaw"]), reach))
         return Observation(True, detections=dets, camera={"status": "ok", "shift_px": 0.0})
+
+    def region_clear(self, region: str) -> dict:
+        w = self._load()
+        there = sorted(oid for oid, o in w["objects"].items() if o["region"] == region)
+        return dict(ok=True, clear=not there, objects=there)
 
     def pick(self, obs_row: dict) -> Outcome:
         w = self._load()

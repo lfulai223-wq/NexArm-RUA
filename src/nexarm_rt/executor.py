@@ -139,10 +139,14 @@ def _next_name(ex: dict, steps: list) -> str:
     return steps[ex["cursor"]]["skill"] if ex["cursor"] < len(steps) else "verify"
 
 
-def run_all(ctx: Ctx, max_steps: int = 60) -> dict:
+def run_all(ctx: Ctx, max_steps: int = 60, on_step=None) -> dict:
+    """on_step(这一步的结果)：每走完一步叫一次（rt trial 用它在两步之间停下等人：做干扰、给验证之前的现场打标）。
+    它只能看，不能改执行器的状态；下一步是验证时结果里 next = "verify"，验证那一步的结果里带 verify。"""
     out = {}
     for _ in range(max_steps):
         out = step(ctx)
+        if on_step:
+            on_step(out)
         if out["phase"] != "running" or out["event"] == "refused":
             break
     return out

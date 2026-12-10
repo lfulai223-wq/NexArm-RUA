@@ -14,6 +14,9 @@ regions:
     view_pose: start
     mm_per_px: 1.84                 # 近似：145 mm ÷ 79.0 px（P2 agent/calibration/pad.json 的 target.length）
     bounds_px: {x: [302, 501], y: [37, 168]}    # P2 pad.json 的 polygon_ref 外接矩形，只给模拟后端用
+    # 布垫的四边形（P2 agent/calibration/pad.json 的 polygon_ref，2026-12-03 按实拍画的，比布垫略大）。"垫子是不是空的"只看它里面：
+    # 外接矩形的左下角伸进了起点区，起点区靠垫子那边的物体会被算进来（存档照片 2026-12-07 02:06：挂件的头在矩形里、在四边形外）
+    polygon_px: [[302.0, 40.5], [497.7, 37.2], [500.8, 167.8], [304.2, 135.9]]
 slots:
   pad_1:
     summary: 放置垫上的目标位置

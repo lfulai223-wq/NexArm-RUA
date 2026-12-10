@@ -35,8 +35,13 @@ PARK_SKIP_TOL = 60
 # 项目二每开一次机械臂都把目标设成当前读数再上力矩，肩、肘每读一次往下沉 4–5 计数；一件开头原来连读 3 次（安全门、view、安全门），连着两件没找到时读了 8 次，
 # 肩沉到 −36、肘沉到 −61。READ_ONLY 里的命令不动机械臂，发了也不作废；别的命令一发就作废（不管成没成）。10 秒是 Claude 定的：
 # 一件里从读姿态到 pick 的门检查约 2.5–4 秒（中间是 rtlocate 1.75 秒或 look 3.4 秒），10 秒够用，再久就重读
-READ_ONLY = ("rtstate", "rtlocate", "look", "rtsnap", "rtsay", "rtaim")          # rtaim 只改项目二的目标，不开串口
+READ_ONLY = ("rtstate", "rtlocate", "look", "rtsnap", "rtsay", "rtaim", "rtjstate")          # rtaim 只改项目二的目标，不开串口
 STATE_REUSE_S = 10.0
+# "区域是不是空的"（region_clear）只看区域范围往中心收到这个比例以内。Claude 定的，按存档的 32 张放置垫验证照片离线算的（2026-12-06/07 的真机运行，
+# 相机对齐当成没偏）：不收时有 3 张在垫子左边缘多出 200–820 像素的一块（机械臂停在起始姿势、它的线，或者起点区靠垫子那边的挂件）；
+# 收到 0.85 以后 21 张有块（最小 355 像素，是立着的杯子）、11 张是 0。这 11 张里 7 张验证器当时判的就是没找到物体，另 4 张判的是放偏，
+# 其中 2 张看了图：垫子确实是空的（一张是把起点区的挂件当成了垫子上的，一张是把机械臂的线认成了药盒）。真相机上没试过，12-11 冒烟测试时对
+CLEAR_SHRINK = 0.85
 HOLD_LEAD_MIN = 20          # 指令 − 读数超过这个数算顶住了。真机 2026-12-06：夹住时 30、40（示范），夹空时 14、10；项目二自己的门槛是 10（HOLD_MARGIN），分不开
 # 按手腕相机对正（align.mode: wrist_ref）时物体库要写的几项；少一项就拒绝，不替它补数
 WRIST_ALIGN_KEYS = ("wrist_rel", "tol_ref_px", "step_max_ref_px", "total_max_ref_px", "calls_max", "min_score")
@@ -53,7 +58,7 @@ class P2Backend(Backend):
         self.python = Path(m["python"]).expanduser()
         self.timeout = float(m.get("command_timeout_s", 120))
         self.flipped = {True: "true", False: "false", None: "null"}[m.get("follower_shoulder_flipped")]
-        self.park = m.get("park")                      # 停靠姿态覆盖（machine.yaml，本人给的数）；None = 用项目二的
+        self.park_cfg = m.get("park")                  # 停靠姿态覆盖（machine.yaml，本人给的数）；None = 用项目二的。不叫 park：那是下面的方法
         self.out = Path(run_dir) / "p2"
         self._state: tuple[float, dict] | None = None      # (读的时刻, arm_state 的结果)
         if not self.root.exists() or not self.python.exists():
@@ -70,10 +75,12 @@ class P2Backend(Backend):
             # 开串口时保持上一条指令（本人 2026-12-09 同意）：运行、采集各用各的 --out，真机的记录要所有命令共用一个。
             # 假模式不给：启动器用 --out 里的那份，和假串口的位置文件同一个范围，测试也碰不到真机的记录
             argv += ["--hold-file", str(config.runs_dir() / "arm_hold.json")]
-        if self.park:
-            argv += ["--park", ",".join(str(int(v)) for v in self.park["joints"])]
-            if self.park.get("base_min") is not None:
-                argv += ["--base-min", str(int(self.park["base_min"]))]
+        # 从臂串口的独占锁：真机上所有命令（各次运行、采集、桥接）共用 runs/ 里的一把；假模式各用各的 --out 里的
+        argv += ["--port-lock", str((self.out if self.fake else config.runs_dir()) / "follower_port.lock")]
+        if self.park_cfg:
+            argv += ["--park", ",".join(str(int(v)) for v in self.park_cfg["joints"])]
+            if self.park_cfg.get("base_min") is not None:
+                argv += ["--base-min", str(int(self.park_cfg["base_min"]))]
         if self.fake:
             argv.append("--fake")
             for flag, var in (("--fake-front", "RT_P2_FAKE_FRONT"), ("--fake-wrist", "RT_P2_FAKE_WRIST"),
@@ -729,6 +736,41 @@ class P2Backend(Backend):
         # placed 只表示路线走完了（项目二 12-04 起途中不再看夹爪读数），东西在不在槽位要验证器看
         return Outcome.ok(claims={"object_at_slot": "route_completed"}, evidence=ev,
                           detail={"at": r.get("at"), "seconds": r.get("seconds")}, motion={"max_lag_counts": r.get("max_lag")})
+
+    def say(self, text: str) -> bool:
+        return bool(self._cmd("rtsay", text).get("ok"))
+
+    def region_clear(self, region: str) -> dict:
+        """支架相机拍一张，和这个区域的空桌面照片做差：区域范围里（不放宽）有面积够大的变化就是"有东西"。只拍照，不开从臂串口。
+        不认是什么：垫子空不空不能靠"找某个物体"来问——项目二的检测在空垫子上会把垫子边的细线认成药盒（真机 2026-12-07 01:23）。"""
+        stale = library.empty_photo_problem(self.scene, region)
+        if stale:
+            return dict(ok=False, error="empty_photo_stale", detail=stale)
+        img_dir = self.out / "img"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        path = img_dir / f"clear_{region}_{time.strftime('%H%M%S')}_{time.monotonic_ns() % 1000:03d}.png"
+        r = self._cmd("rtsnap", "front", path)
+        cam = r.get("camera_check") or {}
+        if not r.get("ok"):
+            return dict(ok=False, error="camera_error", detail=str(r.get("error", "")))
+        if r.get("affine") is None:
+            return dict(ok=False, error="camera_error", detail="没有相机对齐", image=str(path), camera=cam)
+        if r.get("align_source") == "cache" and cam.get("status") != "ok":
+            return dict(ok=False, error="camera_moved" if cam.get("status") == "moved" else "camera_error", image=str(path), camera=cam)
+        import cv2                              # 只在这里才需要 OpenCV
+        import numpy as np
+
+        from ..register import changed
+
+        reg = self.scene["regions"][region]
+        b = reg["bounds_px"]
+        poly = np.array(reg.get("polygon_px") or [[b["x"][0], b["y"][0]], [b["x"][1], b["y"][0]], [b["x"][1], b["y"][1]], [b["x"][0], b["y"][1]]], float)
+        poly = poly.mean(axis=0) + CLEAR_SHRINK * (poly - poly.mean(axis=0))
+        inv = cv2.invertAffineTransform(np.array(r["affine"], float))          # 基准画面 → 这张照片
+        roi = [inv[:, :2] @ pt + inv[:, 2] for pt in poly]
+        empty = config.lib_dir() / "scenes" / self.scene["id"] / f"empty_{region}.png"
+        got = changed(cv2.imread(str(path)), cv2.imread(str(empty)), np.array(roi))
+        return dict(ok=True, clear=not got["blobs"], area_px=got["area_px"], blobs=got["blobs"][:5], image=str(path), camera=cam)
 
     def park(self) -> Outcome:
         r, bad = self._step("park")
