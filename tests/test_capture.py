@@ -79,11 +79,12 @@ def test_photos_register_an_object_that_the_recipe_then_finds(rt, fake, monkeypa
     st = rt("capture", "status")
     assert st["objects"]["probecase"] == dict(photos=3, appearance=True, demo=False, detect="register_diff") and st["empty"] == dict(start=True, pad=True)
     sent = words(capture.backend(fake))
-    assert sent.count("rtsnap") == 5 and sent.count("rtsay") == 10 and set(sent) == {"rtstate", "rtsay", "rtsnap", "park", "start"}
+    # 两个区域都在 park 拍（2026-12-12 起放置垫也是）：假臂一开始就在 park，从头到尾不动
+    assert sent.count("rtsnap") == 5 and sent.count("rtsay") == 10 and set(sent) == {"rtstate", "rtsay", "rtsnap"}
     # 每一张都是：读姿态 →（不在拍照姿态就先过去）→ 语音提示 → 拍 → 语音报结果
     assert sent[:4] == ["rtstate", "rtsay", "rtsnap", "rtsay"]                          # 空的起点区：已经在停放位，没动
-    assert sent[4:10] == ["rtstate", "park", "start", "rtsay", "rtsnap", "rtsay"]   # 空的垫子：停放位 → 起始姿势（姿态只读一次，view 用同一个读数）
-    assert sent[10:15] == ["rtstate", "park", "rtsay", "rtsnap", "rtsay"]               # 物体照片在起点区：先回停放位
+    assert sent[4:8] == ["rtstate", "rtsay", "rtsnap", "rtsay"]                         # 空的垫子：也在停放位拍，没动
+    assert sent[8:12] == ["rtstate", "rtsay", "rtsnap", "rtsay"]                        # 物体照片在起点区：还在停放位
 
     # 接上自动流程：照配方草稿，在一张没参加登记的照片上找到它并按力道夹
     got = rt("recipe", "clone", "medbox_to_pad", "--object", "probecase")
@@ -107,7 +108,8 @@ def test_photo_goes_to_the_view_pose_first_and_never_moves_without_consent(fake,
     library.record_empty_photo(fake, "start", None, by="test")
     monkeypatch.setenv("RT_P2_FAKE_FRONT", str(files[0]))
     be = capture.backend(fake)
-    assert be.view("pad").status.value == "succeeded" and be.arm_state()["pose"] == "start"     # 像今天真机那样：停在起始姿势，夹爪在起点区上方
+    be._cmd("start")                                                                            # 停在起始姿势，夹爪在起点区上方（录示范以后就是这样）
+    assert be.arm_state()["pose"] == "start"
     n = len(words(be))
     got = capture.capture_photo(fake, "probecase", "start", confirm=None)                       # 真机上没带 --allow-motion
     assert not got["ok"] and "--allow-motion" in got["error"]
@@ -139,9 +141,9 @@ def test_register_runs_both_regions_in_one_go_and_reports_what_it_could_not_get(
     monkeypatch.setenv("RT_P2_FAKE_FRONT", str(empty))            # 桌上什么都没有：认不出，重试两次后如实报，不硬收
     got = capture.register_object(fake, "probecase", None, YES, shots={"start": 1, "pad": 1}, keep_empty=True)
     assert not got["ok"] and got["regions"]["start"]["accepted"] == 0 and got["regions"]["start"]["tries"] == 3
-    assert got["regions"]["pad"]["accepted"] == 0 and got["photos"] == 2 and got["arm_left_at"] == "start"
+    assert got["regions"]["pad"]["accepted"] == 0 and got["photos"] == 2 and got["arm_left_at"] == "park"
     sent = words(capture.backend(fake))
-    assert sent.count("rtsnap") == 8 and "start" in sent
+    assert sent.count("rtsnap") == 8 and "start" not in sent          # 两个区域都在 park 拍（2026-12-12 起放置垫也是）
 
 
 def test_capture_needs_a_camera_backend(rt):

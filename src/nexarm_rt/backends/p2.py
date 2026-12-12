@@ -35,7 +35,7 @@ PARK_SKIP_TOL = 60
 # 项目二每开一次机械臂都把目标设成当前读数再上力矩，肩、肘每读一次往下沉 4–5 计数；一件开头原来连读 3 次（安全门、view、安全门），连着两件没找到时读了 8 次，
 # 肩沉到 −36、肘沉到 −61。READ_ONLY 里的命令不动机械臂，发了也不作废；别的命令一发就作废（不管成没成）。10 秒是 Claude 定的：
 # 一件里从读姿态到 pick 的门检查约 2.5–4 秒（中间是 rtlocate 1.75 秒或 look 3.4 秒），10 秒够用，再久就重读
-READ_ONLY = ("rtstate", "rtlocate", "look", "rtsnap", "rtsay", "rtaim", "rtjstate")          # rtaim 只改项目二的目标，不开串口
+READ_ONLY = ("rtstate", "rtlocate", "look", "rtsnap", "rtsay", "rtaim", "rtjstate", "rtlookpad")    # rtaim 只改项目二的目标；rtlookpad 只拍照（2026-12-12），都不开串口
 STATE_REUSE_S = 10.0
 # "区域是不是空的"（region_clear）只看区域范围往中心收到这个比例以内。Claude 定的，按存档的 32 张放置垫验证照片离线算的（2026-12-06/07 的真机运行，
 # 相机对齐当成没偏）：不收时有 3 张在垫子左边缘多出 200–820 像素的一块（机械臂停在起始姿势、它的线，或者起点区靠垫子那边的挂件）；
@@ -374,7 +374,14 @@ class P2Backend(Backend):
         if len(objects) != 1:
             return Observation(False, "unsupported_object", detail={"error": "项目二适配器一次只找一个物体"})
         od = library.obj(oid)
-        if oid in known:
+        if oid in known and region == "pad" and self.scene["regions"]["pad"]["view_pose"] != "start":
+            # 放置垫不在起始姿势拍（2026-12-12 起在 park 拍）：项目二的 look --pad 只认起始姿势、用它自己在起始姿势拍的空垫照片，
+            # 换成 rtlookpad：同一套找药盒的代码，空垫照片用场景库的（先和它的记录核对，对不上就停下等人重拍）
+            stale = library.empty_photo_problem(self.scene, "pad")
+            if stale:
+                return Observation(False, "empty_photo_stale", detail={"error": stale})
+            r = self._cmd("rtlookpad", config.lib_dir() / "scenes" / self.scene["id"] / "empty_pad.png")
+        elif oid in known:
             r = self._cmd(*(("look", "--pad") if region == "pad" else ("look",)))
         else:
             r = self.locate_registered(oid, region, whole_only)

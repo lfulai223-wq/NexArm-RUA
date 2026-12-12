@@ -148,7 +148,7 @@ def test_round_object_is_not_judged_on_angle(sandbox, rt):
         name = "fake"
 
         def arm_state(self):
-            return dict(ok=True, pose="start")
+            return dict(ok=True, pose=library.scene("desk_v1")["regions"]["pad"]["view_pose"])     # 在放置垫的拍照姿态（2026-12-12 起是 park）
 
         def observe(self, region, objects):
             return Observation(True, detections=[Detection(objects[0], region, dict(x=391.8, y=98.0, yaw=80.0), True)])
@@ -174,7 +174,7 @@ def test_upright_tall_object_is_judged_at_its_base(sandbox, rt):
         extra: dict = {}
 
         def arm_state(self):
-            return dict(ok=True, pose="start")
+            return dict(ok=True, pose=library.scene("desk_v1")["regions"]["pad"]["view_pose"])     # 在放置垫的拍照姿态（2026-12-12 起是 park）
 
         def observe(self, region, objects):
             return Observation(True, detections=[Detection(objects[0], region, dict(x=387.7, y=86.3, yaw=16.3), True, extra=dict(self.extra))])

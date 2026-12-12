@@ -64,10 +64,59 @@ def test_real_mode_refused_without_confirmation_and_switch(tmp_path):
     assert code == 3 and "RT_ALLOW_HARDWARE" in res["error"]         # 只拍照不需要肩关节那一项，但硬件开关照样要
 
 
+PAD_PHOTO = ROOT / "outputs/agent_teach/img/pad01_20261203_014852.jpg"     # 项目二放置垫手教点 1：药盒在目标位置（12-03，起始姿势拍的）
+PAD_EMPTY = ROOT / "agent/calibration/pad_empty.png"                            # 项目二同一时期的空垫照片（同一个姿态）
+
+
+def _pad_empty(sandbox, photo):
+    """沙盒库里放一张放置垫的空桌面照片并记下来（库拷贝不带照片）。"""
+    import cv2
+
+    from nexarm_rt import library, register
+
+    cv2.imwrite(str(sandbox / "lib/scenes/desk_v1/empty_pad.png"), register.small(cv2.imread(str(photo))))
+    library.record_empty_photo(library.scene("desk_v1"), "pad", None, by="test")
+
+
+@pytest.mark.skipif(not (PAD_PHOTO.exists() and PAD_EMPTY.exists()), reason="没有项目二放置垫的存档照片")
+def test_medbox_on_the_pad_is_checked_at_park_with_the_scene_library_photo(sandbox, monkeypatch, tmp_path):
+    """2026-12-12 起放置垫在 park 拍：项目二的 look --pad 只认起始姿势、用它自己的空垫照片，药盒改走 rtlookpad——
+    同一套找药盒的代码，空垫照片用场景库的那张，只拍照、不开串口。空垫照片和记录对不上就停下（不发命令）；场景库要是还在起始姿势拍，照旧走 look --pad。"""
+    from nexarm_rt import library
+    from nexarm_rt.backends.p2 import P2Backend
+
+    def sent(be):
+        f = be.out / "commands.jsonl"
+        return [json.loads(line)["words"] for line in f.read_text().splitlines()] if f.exists() else []
+
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", str(PAD_PHOTO))
+    sc = library.scene("desk_v1")
+    assert sc["regions"]["pad"]["view_pose"] == "park" and sc["slots"]["pad_1"]["p2"]["carry"] == ["--to", "pad"]
+    be = P2Backend(tmp_path / "a", sc, fake=True)
+    ob = be.observe("pad", ["medbox_a"])
+    assert not ob.ok and ob.error == "empty_photo_stale" and sent(be) == []          # 沙盒里还没有空垫照片：不发命令
+    _pad_empty(sandbox, PAD_EMPTY)
+    ob = be.observe("pad", ["medbox_a"])
+    det = ob.detections[0]
+    assert ob.ok and abs(det.pose_px["x"] - 401.7) < 3 and abs(det.pose_px["y"] - 99.7) < 3, ob   # 手教记录里药盒中心 (401.7, 99.7)
+    assert [w[0] for w in sent(be)] == ["rtlookpad"] and sent(be)[0][1] == str(sandbox / "lib/scenes/desk_v1/empty_pad.png")
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", str(PAD_EMPTY))                          # 垫子空着：没找到
+    ob = be.observe("pad", ["medbox_a"])
+    assert ob.ok and not ob.detections
+    old = {**sc, "regions": {**sc["regions"], "pad": {**sc["regions"]["pad"], "view_pose": "start"}}}
+    be2 = P2Backend(tmp_path / "b", old, fake=True)
+    be2.observe("pad", ["medbox_a"])
+    assert sent(be2)[0][:2] == ["look", "--pad"]                                     # 还在起始姿势拍：项目二原来的命令
+    # 只拍照：真机模式下不要肩关节那一项确认（和 rtsnap 一样），硬件开关照样要
+    code, res = launch(tmp_path / "out", "rtlookpad", str(PAD_EMPTY), fake=False, flipped="null")
+    assert code == 3 and "RT_ALLOW_HARDWARE" in res["error"]
+
+
 def test_recipe_through_p2_commands_leaves_p2_untouched(rt, monkeypatch, sandbox):
     monkeypatch.setenv("RT_BACKEND", "p2fake")
     monkeypatch.setenv("RT_P2_FAKE_FRONT", str(FRONT))
     monkeypatch.setenv("RT_P2_FAKE_WRIST", str(WRIST))
+    _pad_empty(sandbox, FRONT)                      # 空垫照片就是假相机那一张：验证时垫子上"没有变化"
     before = tree(ROOT)
     rt("run", "start", "--recipe", "medbox_to_pad", "--instruction", "把药盒放到垫子上")
     outs = [rt("run", "next") for _ in range(6)]
@@ -79,7 +128,8 @@ def test_recipe_through_p2_commands_leaves_p2_untouched(rt, monkeypatch, sandbox
     words = [json.loads(line)["words"] for line in (run_dir / "p2" / "commands.jsonl").read_text().splitlines()]
     sent = [" ".join(w).replace(" --quiet", "") for w in words if w[0] != "rtstate"]
     assert sent[:2] == ["look", "hover"] and sent[2] == "wrist" and sent[3].startswith("align --strict ")   # 假臂一开始就停在 park：不再发 park
-    assert sent[-3:] == ["pick", "carry --to pad --to-start", "look --pad"]
+    # 放完停在 park，垫子也在 park 拍（2026-12-12 起）：不去起始姿势；药盒在垫子上用 rtlookpad 找，空垫照片是场景库的
+    assert sent[-3:-1] == ["pick", "carry --to pad"] and sent[-1] == f"rtlookpad {sandbox / 'lib/scenes/desk_v1/empty_pad.png'}", sent
     # 验证器自己拍了一张（假相机还是那张起点区的照片，垫子上当然没有药盒）：判失败，按配方重来
     assert outs[5]["verify"]["verdict"] == "fail" and outs[5]["verify"]["reason"] == "object_missing"
     assert outs[5]["event"] == "restart" and outs[5]["attempt"] == 2

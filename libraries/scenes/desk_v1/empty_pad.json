@@ -1,18 +1,28 @@
 {
  "image": "empty_pad.png",
- "sha256": "163be4a8535882f35ec598949a10d6f60393067e642c1b276c16b030b96e3b80",
- "recorded": "2026-12-12T03:30:45",
+ "sha256": "1f8a9b3e47fa11ebcdeb2499be3a3f0c90bcf9637b443a2aee44e7286a37c4c2",
+ "recorded": "2026-12-12T04:03:02",
  "region": "pad",
- "view_pose": "start",
+ "view_pose": "park",
  "arm_joints": [
-  2054,
-  1747,
-  1522,
-  2213,
-  2062,
-  1204
+  1193,
+  1678,
+  2458,
+  2822,
+  1526,
+  1205
  ],
- "park": null,
- "by": "rt capture empty",
- "source_photo": "/home/tyler/nexarm-retasking/runs/capture/20261212/img/033044_empty_pad.png"
+ "park": {
+  "joints": [
+   1192,
+   1680,
+   2485,
+   2824,
+   1525
+  ],
+  "base_min": 1142
+ },
+ "by": "rt capture empty（03:43 被改回起始姿势那张，04:0x 按 03:38 的采集记录装回）",
+ "captured": "2026-12-12T03:38:03",
+ "source_photo": "runs/capture/20261212/img/033801_empty_pad.png"
 }

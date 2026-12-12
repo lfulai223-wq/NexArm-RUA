@@ -341,6 +341,31 @@ def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: 
               align_source=source, method="register_diff", camera_check=check, image=img, raw=raw, base_ref=base_ref)
 
 
+def rtlookpad(robot, vision, empty: str = "") -> None:
+    """放置垫上找药盒、量放置偏差（项目二自己检测的药盒用）：原样跑项目二的 look --pad（robot._look_pad），只换两样（2026-12-12 本人定放置垫改在 park 拍）：
+
+    - 空垫照片用场景库的那张（empty 参数；在 park 拍的，机械臂的影子在照片里），不用项目二在起始姿势拍的 calibration/pad_empty.png；
+    - 不读从臂、不查"在起始姿势"（项目二那一句检查只为了确认手臂不挡垫子、和空垫照片同一个姿态）。机械臂在哪由调用方按实测姿态查：
+      验证器（verify.verify_goal）和安全门都要求机械臂在场景库里放置垫的拍照姿态，适配器只在拍照姿态不是起始姿势时才用这条。
+    只拍照，不开串口（在 camera_only 里；真机上串口被换成直接报错）。找药盒、量偏差、记下放置垫上的抓取目标都是项目二原来的代码。
+    """
+    if not empty or not Path(empty).exists():
+        return robot.out(ok=False, error=f"没有空垫照片：{empty or '（没给）'}")
+    vision.PAD_EMPTY = Path(empty)
+
+    class _NoArm:
+        """robot._look_pad 开头读一次关节只为查"在起始姿势"；这里不开串口，报起始姿势让那一句检查放行（姿态由调用方查过）。"""
+
+        def read(self):
+            return list(robot.START)
+
+        def close(self):
+            pass
+
+    robot.Arm = _NoArm
+    return robot._look_pad()
+
+
 def _front(robot, vision):
     """支架相机拍一张，做相机对齐和"相机有没有被碰"的检查（都是项目二自己的函数）。返回 (原图, 640×360 小图, 对齐矩阵或 None, 来源, 检查结果)。"""
     import cv2
@@ -1670,7 +1695,7 @@ def main() -> None:
         refuse("发这条命令的进程已经不在了：不走", "parent_gone")
     if out == root or str(out).startswith(str(root) + os.sep):
         refuse("--out 不能在项目二目录里")
-    camera_only = words[0] in ("rtsnap", "rtsay", "rtdemofit", "rtaim", "rtcamwatch")     # 只拍照 / 只说话：不开串口，所以不需要肩关节那一项确认；硬件开关照样要
+    camera_only = words[0] in ("rtsnap", "rtsay", "rtdemofit", "rtaim", "rtcamwatch", "rtlookpad")     # 只拍照 / 只说话：不开串口，所以不需要肩关节那一项确认；硬件开关照样要
     if not a.fake and a.shoulder_flipped == "null" and not camera_only:
         refuse("machine.yaml 里 p2.follower_shoulder_flipped 还没确认（肩关节舵机现在是不是装反的）")
     if not a.fake and os.environ.get("RT_ALLOW_HARDWARE") != "1":
@@ -1775,6 +1800,8 @@ def main() -> None:
         return rtshift(robot, *words[1:3], a.shift_step_max, a.shift_total_max)
     if words[0] == "rtleadprobe":
         return lead_probe(robot, out / "fake_pose.json")
+    if words[0] == "rtlookpad":
+        return rtlookpad(robot, vision, *words[1:2])
     if words[0] == "rtlocate":
         return rtlocate(robot, vision, *words[1:8])
     if words[0] == "rtnearpark":
