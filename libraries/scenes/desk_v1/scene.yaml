@@ -34,6 +34,13 @@ slots:
     tol_deg: 10
     leaves_arm_at: park
     p2: {carry_to_pose: true, only_from_region: pad}   # P2 的 carry --to-pose 只支持"从放置垫夹起后放回起点区"
+cameras:
+  stand:
+    # 支架相机画面里竖直线的消失点（基准画面像素，在画面下方）。立着的东西在画面里的长轴指向它：相机从高处斜着往下拍，
+    # 画面两边立着的东西往中间歪（D 格在画面左边，立着的瓶子歪约 28°）。认"立着"按这一点算（register._pose_by_axis）。
+    # 2026-12-12 拟合的，不是标定：12-07 到 12-12 认成立着的爽肤水读数，加 02:17 在 D 格被认成躺着的那条立着的，
+    # 去掉长过 75 px 的（从连成一块里拆出来的）共 37 条，均方根 5.3°（runs/capture/20261212/vp/）。相机被碰动后和手教表一样要重来。
+    vertical_vp_px: [347.1, 449.0]
 wrist:                              # 手腕相机画面里的标尺和两指内沿（640×480）。来自 P2 agent/robot.py:111–120，11-28 从 31 张照片量的
   ruler_y: 330
   finger_left: 204

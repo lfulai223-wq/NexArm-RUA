@@ -134,6 +134,19 @@ def testbox(sandbox, monkeypatch):
     return pts[4]
 
 
+def _vertical_along(sandbox, seen):
+    """平放的药盒硬说是"立着"时，它在画面里的"竖直方向"只能是它自己的长轴：把沙盒场景库里竖直线的消失点（2026-12-12 加）放在这条轴上。
+    不然按真相机拟合的那一点，它在这个位置会被认成躺着。用它的测试测的是立着的抓法，不是认姿态（认姿态见 test_axis_rule_*）。"""
+    import yaml
+
+    u = np.array([np.cos(np.radians(seen["angle"])), np.sin(np.radians(seen["angle"]))])
+    u = u if u[1] > 0 else -u
+    sc = sandbox / "lib/scenes/desk_v1/scene.yaml"
+    s = yaml.safe_load(sc.read_text())
+    s.setdefault("cameras", {}).setdefault("stand", {})["vertical_vp_px"] = (np.asarray(seen["center"], float) + 400 * u).round(1).tolist()
+    sc.write_text(yaml.safe_dump(s, allow_unicode=True, sort_keys=False))
+
+
 def p2_words(run_dir):
     rows = [json.loads(line) for line in (run_dir / "p2" / "commands.jsonl").read_text().splitlines()]
     return rows, [r["words"][0] for r in rows if r["words"][0] != "rtstate"]
@@ -147,6 +160,11 @@ def test_new_object_located_by_registered_appearance_and_gripped_by_force(rt, mo
     run_dir = RunLog.current().dir
     rows, sent = p2_words(run_dir)
     assert sent == ["rtlocate", "hover", "pick", "carry"]                         # 没有 wrist / align：直接下降（已经在 park，不再发 park）
+    from nexarm_rt import library
+
+    words = next(r["words"] for r in rows if r["words"][0] == "rtlocate")
+    # 场景库里支架相机竖直线的消失点交给启动器，认"立着"按位置算（2026-12-12）；启动器真的用它跑完了这一条
+    assert words[6] == "1" and json.loads(words[7]) == library.scene("desk_v1")["cameras"]["stand"]["vertical_vp_px"], words
     loc = next(r["result"] for r in rows if r["words"][0] == "rtlocate")
     ref = testbox["box"]["center_ref"]
     assert loc["found"] and loc["reachable"] and abs(loc["center_ref"][0] - ref[0]) < 25 and abs(loc["center_ref"][1] - ref[1]) < 25
@@ -526,6 +544,7 @@ def test_an_upright_tall_object_is_grasped_once_and_never_probed_downward(rt, mo
     seen = register.locate(cv2.imread(os.environ["RT_P2_FAKE_FRONT"]), cv2.imread(str(sandbox / "lib/scenes/desk_v1/empty_start.png")), app)
     app.update(poses=np.array(["upright", "upright", "lying"]), elong=np.array([0.7, 0.7, 0.7]), angles=np.array([seen["angle"], seen["angle"], 0.0]))
     np.savez(od.with_name("appearance.npz"), **app)
+    _vertical_along(sandbox, seen)
     y = yaml.safe_load(od.read_text())
     y["poses"] = {"upright": {"hover": "high", "grasp": {"k_up": 1.0, "res_counts": [20, 0, 0, 0]}, "grip": {"mode": "width", "cap": 1840, "judge": "lead"}},
                   "lying": {"grasp": {"mode": "guarded", "start_k": 0.3}}}
@@ -542,6 +561,43 @@ def test_an_upright_tall_object_is_grasped_once_and_never_probed_downward(rt, mo
     assert ad["pose"] == "upright" and ad["grasp_mode"] == "fixed" and ad["hover_high"]
 
 
+def test_launcher_reads_upright_by_the_scene_vanishing_point(rt, monkeypatch, testbox, sandbox):
+    """启动器那一层真的用场景库里竖直线的消失点认"立着"（2026-12-12 审查后加）。登记照片的竖直方向和这一块的长轴差 40°，消失点却正好在它的长轴上：
+    场景库里有这一点就认成立着，去掉就认成躺着。只查适配器发了什么的测试拦不住启动器或 register.locate 把这一点丢掉（D 格立着的瓶子又会被认成躺着）。"""
+    import cv2
+    import yaml
+
+    from nexarm_rt import register
+
+    od = next(sandbox.rglob("objects/testbox/object.yaml"))
+    app = dict(np.load(od.with_name("appearance.npz")))
+    seen = register.locate(cv2.imread(os.environ["RT_P2_FAKE_FRONT"]), cv2.imread(str(sandbox / "lib/scenes/desk_v1/empty_start.png")), app)
+    tilted = seen["angle"] + 40.0
+    app.update(poses=np.array(["upright", "upright", "lying"]), elong=np.array([0.7, 0.7, 0.7]), angles=np.array([tilted, tilted, 0.0]))
+    np.savez(od.with_name("appearance.npz"), **app)
+    y = yaml.safe_load(od.read_text())
+    y["poses"] = {"upright": {"hover": "high", "grasp": {"k_up": 1.0}}, "lying": {"grasp": {"mode": "guarded", "start_k": 0.3}}}
+    od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+
+    def located():
+        rt("run", "start", "--recipe", "testbox_to_pad")
+        for _ in range(2):                                            # 第 2 步是找物体
+            rt("run", "next")
+        rows, _ = p2_words(RunLog.current().dir)
+        return next(r for r in rows if r["words"][0] == "rtlocate")
+
+    _vertical_along(sandbox, seen)
+    row = located()
+    assert len(row["words"]) == 8 and row["result"]["found"], row
+    assert (row["result"]["pose"], row["result"]["pose_rivals"]) == ("upright", ["lying"]), row["result"]
+    sc = sandbox / "lib/scenes/desk_v1/scene.yaml"
+    s = yaml.safe_load(sc.read_text())
+    del s["cameras"]["stand"]["vertical_vp_px"]
+    sc.write_text(yaml.safe_dump(s, allow_unicode=True, sort_keys=False))
+    row = located()
+    assert len(row["words"]) == 6 and row["result"]["found"] and row["result"]["pose"] == "lying", row      # 不带消失点：照旧用登记照片的方向
+
+
 def test_an_empty_upright_grasp_closes_again_at_the_hover_without_going_lower(rt, monkeypatch, testbox, sandbox):
     """本人 2026-12-08 定：立着夹空之后，同一次 pick 里回到正常悬停，就在悬停高度合爪，不再往下（也不往下探），夹住就搬。只来一次。
     夹住后指令定住（项目二搬运途中不按读数判掉没掉），松手高度跟着悬停高度走。retry 写成往下探的，物体库算写错了，定位就拒绝。"""
@@ -555,6 +611,7 @@ def test_an_empty_upright_grasp_closes_again_at_the_hover_without_going_lower(rt
     seen = register.locate(cv2.imread(os.environ["RT_P2_FAKE_FRONT"]), cv2.imread(str(sandbox / "lib/scenes/desk_v1/empty_start.png")), app)
     app.update(poses=np.array(["upright", "upright", "lying"]), elong=np.array([0.7, 0.7, 0.7]), angles=np.array([seen["angle"], seen["angle"], 0.0]))
     np.savez(od.with_name("appearance.npz"), **app)
+    _vertical_along(sandbox, seen)
     y = yaml.safe_load(od.read_text())
     upright = {"hover": "high", "grasp": {"k_up": 1.0, "res_counts": [20, 0, 0, 0], "wrist_photo": True},
                "grip": {"mode": "width", "cap": 1840, "judge": "lead"}, "place": {"k_up": 0.9},
@@ -627,6 +684,25 @@ def test_axis_rule_tells_lying_from_upright_or_unsure():
     assert got["pose"] == "upright" and got["pose_rivals"] == ["lying"]
     cup = dict(poses=["upright", "lying"], elong=[0.34, 0.10], angles=[80.0, 10.0])        # 立着也不细长的物体：不走长轴规则
     assert register.pose_of(dict(length=31, width=28, angle=80.0), cup) == dict(pose="lying", pose_photo=2, pose_rivals=[])
+
+
+def test_axis_rule_takes_the_vertical_from_the_vanishing_point_where_it_is_given():
+    """立着的东西在画面两边会往中间歪。2026-12-12 02:17 真机：D 格（画面左边）立着的爽肤水长轴偏了 28°，只按登记照片的竖直方向被认成躺着。
+    给了竖直线的消失点（相机像素），竖直方向按这块轮廓的位置算。"""
+    from nexarm_rt import register
+
+    app = dict(poses=["upright", "lying", "lying", "upright"], elong=[0.62, 0.67, 0.95, 0.80], angles=[-90.0, 4.4, 83.5, -88.5])
+    vp = (343.0, 449.8)                                                                     # 场景库 desk_v1 的点换到相机像素
+    at_d = dict(center=[233.9, 227.8], length=67.0, width=32.0, angle=61.4)                 # 02:17 那一块（离线重跑存档照片得到的）
+    assert register.pose_of(at_d, app)["pose"] == "lying"                                   # 原来：认错
+    got = register.pose_of(at_d, app, vp)
+    assert got["pose"] == "upright" and got["pose_rivals"] == ["lying"]
+    across = dict(at_d, angle=register.upright_axis(at_d["center"], vp) - 90.0)            # 同一处横着躺：还是躺着
+    assert register.pose_of(across, app, vp)["pose"] == "lying"
+    mid = dict(center=[343.0, 200.0], length=60.0, width=30.0, angle=-90.0)                # 画面中间：两种算法一样
+    assert register.upright_axis(mid["center"], vp) == pytest.approx(90.0)
+    assert register.pose_of(mid, app)["pose"] == register.pose_of(mid, app, vp)["pose"] == "upright"
+    assert register.pose_of(dict(length=60.0, width=30.0, angle=84.0), app, vp)["pose"] == "upright"    # 没有中心：退回登记照片的方向
 
 
 def test_park_override_moves_the_park_pose_and_refuses_beyond_limits(tmp_path):
@@ -781,6 +857,7 @@ def _upright_wrist_box(sandbox, testbox):
     seen = register.locate(cv2.imread(os.environ["RT_P2_FAKE_FRONT"]), cv2.imread(str(sandbox / "lib/scenes/desk_v1/empty_start.png")), app)
     app.update(poses=np.array(["upright", "upright", "lying"]), elong=np.array([0.7, 0.7, 0.7]), angles=np.array([seen["angle"], seen["angle"], 0.0]))
     np.savez(od.with_name("appearance.npz"), **app)
+    _vertical_along(sandbox, seen)
     y = yaml.safe_load(od.read_text())
     y["poses"] = {"upright": {"hover": "high", "grasp": {"k_up": 1.0}, "grip": {"mode": "width", "cap": 1840, "judge": "lead"},
                               "align": {"mode": "wrist_ref", "wrist_rel": -94, "tol_ref_px": 2, "step_max_ref_px": 12, "total_max_ref_px": 20,

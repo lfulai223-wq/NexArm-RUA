@@ -286,8 +286,11 @@ def rtstate(robot) -> None:
                           at_start=bool(at_start), gripper_open=bool(p[5] < robot.GRIP_OPEN + 40)), ensure_ascii=False))
 
 
-def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: str = "", rivals_json: str = "[]", split: str = "1") -> None:
+def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: str = "", rivals_json: str = "[]", split: str = "1",
+             vp_json: str = "") -> None:
     """支架相机找一个登记过的新物体（不是药盒）：和空桌面做差，按登记的外观挑出它，设成项目二 hover / pick 的目标。
+
+    vp_json：场景库里支架相机竖直线的消失点（基准画面像素，JSON 的 [x, y]），换算成这张照片的相机像素交给 register 认"立着"。空的就不用。
 
     相机对齐、相机有没有被碰、可达范围都用项目二自己的函数，和它的 look 一致；只有"哪一块是物体"换成 nexarm_rt.register。
     抓取高度用的还是项目二为药盒手教的那一层，所以只适用于高度相近的物体。
@@ -312,7 +315,8 @@ def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: 
     # region：只用这个区域的登记照片定尺寸范围；rivals：库里别的物体的外观，更像它们的块不算这个物体的（2026-12-07 认错物体之后加的）
     rivals = [dict(np.load(p)) for p in json.loads(rivals_json)]
     # split="0"：只认整块（放完复查用，见 register.locate）
-    got = register.locate(small, cv2.imread(empty), app, roi, rivals=rivals, region=region or None, split=split != "0")
+    vp = vision.apply(inv, np.array(json.loads(vp_json), float)) if vp_json else None
+    got = register.locate(small, cv2.imread(empty), app, roi, rivals=rivals, region=region or None, split=split != "0", vp=vp)
     raw = robot.save_img(small, "locate_raw")          # 没画线的原图：以后离线查认错的问题要用
     over = small.copy()
     cv2.polylines(over, [roi.astype(np.int32)], True, (255, 0, 255), 1)
@@ -1772,7 +1776,7 @@ def main() -> None:
     if words[0] == "rtleadprobe":
         return lead_probe(robot, out / "fake_pose.json")
     if words[0] == "rtlocate":
-        return rtlocate(robot, vision, *words[1:7])
+        return rtlocate(robot, vision, *words[1:8])
     if words[0] == "rtnearpark":
         return rtnearpark(robot, *words[1:3])
     if words[0] == "rtjstate":

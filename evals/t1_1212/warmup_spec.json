@@ -1,6 +1,6 @@
 {
  "spec_version": 1,
- "id": "t1_warm_1212",
+ "id": "t1_warm_1212_bcd",
  "task": "T1-warmup",
  "generator": "trial-spec-v1",
  "seed": 20261211,
@@ -8,11 +8,9 @@
  "objects": [
   "cup",
   "medbox_a",
-  "plush",
   "toner"
  ],
  "cells": [
-  "A",
   "B",
   "C",
   "D"
@@ -40,17 +38,15 @@
   {
    "id": "t01",
    "order": [
-    "plush",
     "toner",
     "cup",
     "medbox_a"
    ],
-   "instruction": "先放毛绒挂件，再放爽肤水，然后放杯子，最后放药盒",
+   "instruction": "先放爽肤水，再放杯子，最后放药盒",
    "start": {
-    "cup": "D",
-    "medbox_a": "C",
-    "plush": "B",
-    "toner": "A"
+    "cup": "C",
+    "medbox_a": "D",
+    "toner": "B"
    },
    "poses": {
     "toner": "upright"
@@ -59,13 +55,12 @@
     "type": "D3",
     "object": "toner",
     "hook": "after_item",
-    "pos": 3,
-    "to_cell": "A"
+    "pos": 2,
+    "to_cell": "B"
    },
    "expect": {
     "cup": "placed",
     "medbox_a": "placed",
-    "plush": "placed",
     "toner": "placed"
    }
   },
@@ -74,18 +69,16 @@
    "order": [
     "toner",
     "medbox_a",
-    "plush",
     "cup"
    ],
-   "instruction": "先放爽肤水，再放药盒，然后放毛绒挂件，最后放杯子",
+   "instruction": "先放爽肤水，再放药盒，最后放杯子",
    "start": {
     "cup": "C",
-    "medbox_a": "D",
-    "plush": "A",
-    "toner": "B"
+    "medbox_a": "B",
+    "toner": "D"
    },
    "poses": {
-    "toner": "lying"
+    "toner": "upright"
    },
    "disturbance": {
     "type": "D0"
@@ -93,31 +86,28 @@
    "expect": {
     "cup": "placed",
     "medbox_a": "placed",
-    "plush": "placed",
     "toner": "placed"
    }
   },
   {
    "id": "t03",
    "order": [
-    "plush",
     "medbox_a",
     "toner",
     "cup"
    ],
-   "instruction": "先放毛绒挂件，再放药盒，然后放爽肤水，最后放杯子",
+   "instruction": "先放药盒，再放爽肤水，最后放杯子",
    "start": {
-    "cup": "C",
-    "medbox_a": "B",
-    "plush": "D",
-    "toner": "A"
+    "cup": "B",
+    "medbox_a": "D",
+    "toner": "C"
    },
    "poses": {
-    "toner": "upright"
+    "toner": "lying"
    },
    "disturbance": {
     "type": "D2",
-    "object": "toner",
+    "object": "cup",
     "hook": "after_locate",
     "pos": 3,
     "to_cell": "D"
@@ -125,7 +115,6 @@
    "expect": {
     "cup": "placed",
     "medbox_a": "placed",
-    "plush": "placed",
     "toner": "placed"
    }
   }

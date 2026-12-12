@@ -168,7 +168,7 @@ def analyze(spec: dict, backend: str, runs: Path | None = None) -> dict:
 
 def looks(spec: dict, rows: list[dict], runs: Path | None, backend: str) -> dict:
     """rt trial look（不动机械臂看一眼每件认不认得出）用了几次；落在算数的试验期间的单独列出来——摆好以后先看一遍等于筛掉了认不出的情况。"""
-    # 所有规格名下的都算：文档里给的 look 命令用的是热身规格（同样四件、同样的格子），只看本规格的目录就永远数不到
+    # 所有规格名下的都算：文档里给的 look 命令用的是热身规格（同样的物体、同样的格子），只看本规格的目录就永远数不到
     d = (runs or config.runs_dir()) / "trials"
     seen, bad = [], []
     for p in sorted(d.glob("*/looks/look_*.json")) if d.exists() else []:
