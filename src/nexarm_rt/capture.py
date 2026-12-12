@@ -288,7 +288,7 @@ def register_object(scene: dict, oid: str, names: list[str] | None, confirm, sho
     """本人 2026-12-06 定的自动流程：起点区几张、放置垫几张，全程语音提示，人不用回电脑。
 
     每个区域：机械臂去拍照姿态 → 语音让人清空 → 拍空的 → 每张语音让人摆物体 → 拍 → 报结果；没认出来就提示重摆。
-    会动机械臂（停放位、起始姿势）。只在开头问一次，中间不再问；每次动之前项目二自己会语音播报。
+    会动机械臂（去各区域的拍照姿态）。只在开头问一次，中间不再问；每次动之前项目二自己会语音播报。
     """
     shots = {r: n for r, n in (shots or {"start": 3, "pad": 3}).items() if n > 0}
     odir = _objdir(oid)
@@ -299,7 +299,8 @@ def register_object(scene: dict, oid: str, names: list[str] | None, confirm, sho
     plan = "，".join(f"{_region_name(scene, r)} {n} 张" for r, n in shots.items())
     if confirm is None:
         return dict(ok=False, error="这套流程会动机械臂：真机上要带 --allow-motion")
-    if not confirm(f"登记 {oid}：{plan}。机械臂会自己去停放位、起始姿势，中间不再问，全程语音提示。开始吗？"):
+    poses = "、".join(dict.fromkeys({"park": "停放位", "start": "起始姿势"}.get(scene["regions"][r]["view_pose"], scene["regions"][r]["view_pose"]) for r in shots))
+    if not confirm(f"登记 {oid}：{plan}。机械臂会自己去{poses}，中间不再问，全程语音提示。开始吗？"):
         return dict(ok=False, error="没有开始，机械臂没动")
     be, yes = backend(scene), (lambda _q: True)
     name = (names or (library.obj(oid).get("names") if (odir / "object.yaml").exists() else None) or [oid])[0]
@@ -514,7 +515,7 @@ def record_demo(scene: dict, oid: str, confirm, flags: tuple = (), trial: bool =
     rec = dict(s, object=oid, scene=scene["id"], recorded=datetime.now().isoformat(timespec="seconds"), ended=r["ended"],
                seconds=r.get("seconds"), located_px=located, grip_limit=dict(mode=mode, lead=TELEOP_GRIP_LEAD if mode == "force" else None),
                joint_log=log_p.name)
-    if located is not None and not trial:          # 放下后从臂自己回到起始姿势，正好能看到垫子：记下放在哪了
+    if located is not None and not trial:          # 放下后从臂自己回到起始姿势。注意：2026-12-12 起放置垫在 park 拍，这里看垫子的姿态对不上（评测后再改，见 docs/roadmap.md 2026-12-12 04:10）
         obs = be.observe("pad", [oid])
         if obs.ok and obs.detections:
             rec["placed_px"] = obs.detections[0].pose_px

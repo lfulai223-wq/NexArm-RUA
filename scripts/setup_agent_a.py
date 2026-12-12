@@ -20,7 +20,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from nexarm_rt import config  # noqa: E402
+from nexarm_rt import config, library  # noqa: E402
 
 BRIEF = REPO / "evals" / "t0_1212" / "agent_a" / "BRIEF.md"
 OURS = ("CLAUDE.md", "nxb", "data", ".claude", "MANIFEST.json")
@@ -46,7 +46,9 @@ def export(p2: Path, park: list[int]) -> dict:
                                   note="hover = 夹爪在药盒正上方；grasp = 夹取位置（夹爪值是当时合爪后的读数）。只对手教时的桌面高度和相机位置成立",
                                   points=points("teach_points.jsonl")),
         "pad_points.json": dict(frame="同上", note="药盒在垫子上的 5 个位置；第 1 个就是目标位置", points=points("pad_points.jsonl")),
-        "poses.json": dict(park=park, pad_view=start, note="park：停放位，不挡起点区。pad_view：机械臂在这个姿态时支架相机看得全垫子",
+        # pad_view 跟着场景库：data/empty_pad.png 是在场景库里放置垫的拍照姿态拍的（2026-12-12 起是 park，原来是项目二的 START）
+        "poses.json": dict(park=park, pad_view=park if library.scene("desk_v1")["regions"]["pad"]["view_pose"] == "park" else start,
+                           note="park：停放位，不挡起点区。pad_view：机械臂在这个姿态时支架相机看得全垫子，data/empty_pad.png 也是在这个姿态拍的",
                            pad_target=dict(center_px=pad["target"]["center_ref"], angle_deg=pad["target"]["angle_ref"], length_px=pad["target"]["length"]),
                            pad_polygon_px=pad["polygon_ref"]),
     }

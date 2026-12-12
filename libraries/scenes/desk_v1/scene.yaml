@@ -11,7 +11,10 @@ regions:
     bounds_px: {x: [236, 379], y: [143, 266]}   # 26 个手教点中心的范围，只给模拟后端用；真机的可达判断在项目二的 GraspMap.inside
   pad:
     summary: 放置垫
-    view_pose: start
+    # 2026-12-12 本人定从起始姿势改成 park：起始姿势垂在起点区上方（C 格正上方，03:17 的照片里 C 格的杯子整个被夹爪挡住），
+    # 立着的瓶子在起点区时会碰到；每件还多走一趟起始姿势（约 10 秒）。park 不挡垫子，但机械臂的影子落在垫子左上部（离槽位约 40 像素），
+    # 所以空垫子照片要在 park 拍（影子拍进去，做差抵消）。见 docs/roadmap.md 2026-12-12 03:50。
+    view_pose: park
     mm_per_px: 1.84                 # 近似：145 mm ÷ 79.0 px（P2 agent/calibration/pad.json 的 target.length）
     bounds_px: {x: [302, 501], y: [37, 168]}    # P2 pad.json 的 polygon_ref 外接矩形，只给模拟后端用
     # 布垫的四边形（P2 agent/calibration/pad.json 的 polygon_ref，2026-12-03 按实拍画的，比布垫略大）。"垫子是不是空的"只看它里面：
@@ -24,8 +27,8 @@ slots:
     pose_px: {x: 391.8, y: 98.0, yaw: 16.3}     # P2 pad.json 的 target（2026-12-03 本人同意的那个）
     tol_mm: {across: 10, along: 35}             # P2 agent/policy_eval.py:66 的成功标准
     tol_deg: 10
-    leaves_arm_at: start
-    p2: {carry: ["--to", "pad", "--to-start"]}
+    leaves_arm_at: park                         # 项目二 carry 松手后抬起、回 park 停下（不带 --to-start）；放置垫也在 park 拍（2026-12-12 改，原来是起始姿势）
+    p2: {carry: ["--to", "pad"]}
   start_mid:
     summary: 起点区正中，横放
     region: start
@@ -39,7 +42,7 @@ cameras:
     # 支架相机画面里竖直线的消失点（基准画面像素，在画面下方）。立着的东西在画面里的长轴指向它：相机从高处斜着往下拍，
     # 画面两边立着的东西往中间歪（D 格在画面左边，立着的瓶子歪约 28°）。认"立着"按这一点算（register._pose_by_axis）。
     # 2026-12-12 拟合的，不是标定：12-07 到 12-12 认成立着的爽肤水读数，加 02:17 在 D 格被认成躺着的那条立着的，
-    # 去掉长过 75 px 的（从连成一块里拆出来的）共 37 条，均方根 5.3°（runs/capture/20261212/vp/）。相机被碰动后和手教表一样要重来。
+    # 去掉长过 75 px 的（整块偏大）共 37 条，均方根 5.3°（runs/capture/20261212/vp/）。相机被碰动后和手教表一样要重来。
     vertical_vp_px: [347.1, 449.0]
 wrist:                              # 手腕相机画面里的标尺和两指内沿（640×480）。来自 P2 agent/robot.py:111–120，11-28 从 31 张照片量的
   ruler_y: 330

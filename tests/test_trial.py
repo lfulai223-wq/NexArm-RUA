@@ -207,8 +207,8 @@ def test_object_taken_before_verification_is_reported_as_not_placed(table, tmp_p
     assert not off["strict"] and off["checks"]["outcomes"] is False and off["expected_placed"] == 4
     i = who.asked.index(("disturb", "toner"))
     assert who.asked[i + 1] == ("label", "toner")                                                              # 先拿走，再打标，然后才验证
-    # 拿走以后机械臂回了停放位找它：这时看不了垫子，照实记看不清，不为这个多动一下
-    assert toner[0]["place_done"] and toner[0]["pad_check"]["verdict"] == "uncertain"
+    # 拿走以后机械臂在停放位：2026-12-12 起放置垫就在停放位拍，看得到垫子是空的（原来在起始姿势拍，这时看不了，记成看不清）
+    assert toner[0]["place_done"] and toner[0]["pad_check"]["verdict"] == "clear"
 
 
 def test_object_put_back_is_found_by_the_final_sweep_and_placed_again(table, tmp_path):
