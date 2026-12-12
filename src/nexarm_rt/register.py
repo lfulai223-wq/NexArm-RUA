@@ -94,16 +94,17 @@ def candidates(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None
 
 
 def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None = None, rivals: list[dict] | None = None,
-           region: str | None = None, split: bool = True) -> dict | None:
+           region: str | None = None, split: bool = True, vp=None) -> dict | None:
     """在一张新照片里找登记过的物体：所有变化块里，尺寸对得上、颜色最像的那一块。没有就是 None。
 
     rivals 是库里别的物体的外观：一块轮廓如果更像别的物体（那个物体的尺寸也对得上、颜色分更高），就不算这个物体的。
     region 给了，尺寸范围只用在这个区域拍的登记照片（同一个物体在起点区和垫子上因为透视能差一倍多，合在一起范围太宽）。
     2026-12-07 真机：四个物体同时在起点区，瓶子、"杯子 + 瓶子"连成的一块都被当成过挂件。
     split=False：只认整块，不拆连在一起的大块（放完复查"还在不在原处"用：拆出来的块可能是邻居的一部分，认错了会让队列去抓别的东西）。
+    vp：这张照片（相机像素）里竖直线的消失点，认"立着"用（见 _pose_by_axis）。不给就用登记照片里的竖直方向。
     """
     def mine(c, part=False):
-        return claim(c, app, rivals, region, part)
+        return claim(c, app, rivals, region, part, vp=vp)
 
     best = None
     for c in candidates(img, empty, roi):
@@ -118,7 +119,7 @@ def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None
             if c["area"] <= size_range(app, "area", region)[1]:
                 continue
             # 这一整块本身就对得上库里别的物体：它是那个物体，不拆开找（2026-12-07 01:48 真机：躺着的瓶子被拆开，瓶口那一块被当成杯子抓走了）
-            if any(match(c, r, region=region)["match"] for r in rivals or []):
+            if any(match(c, r, region=region, vp=vp)["match"] for r in rivals or []):
                 continue
             for part in split_blob(small_img, hsv, c["contour"]):
                 m = mine(part, part=True)
@@ -127,16 +128,16 @@ def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None
     return best
 
 
-def claim(fp: dict, app: dict, rivals: list[dict] | None = None, region: str | None = None, part: bool = False) -> dict | None:
+def claim(fp: dict, app: dict, rivals: list[dict] | None = None, region: str | None = None, part: bool = False, vp=None) -> dict | None:
     """这一块轮廓算不算这个物体的：自己对得上（match），并且库里没有别的物体更像它。算就返回 match 的结果，不算返回 None。
 
     整块：别的物体尺寸也对得上、颜色分更高，才让给它。拆出来的一块（part）：尺寸说明不了什么（它可能只是别的物体的一部分），只比颜色。
     """
-    m = match(fp, app, region=region)
+    m = match(fp, app, region=region, vp=vp)
     if not m["match"]:
         return None
     for r in rivals or []:
-        mr = match(fp, r, region=region)
+        mr = match(fp, r, region=region, vp=vp)
         if mr["hist_score"] > m["hist_score"] and (part or mr["match"]):
             return None
     return m
@@ -208,9 +209,18 @@ AXIS_MIN_ELONG = float(np.log(1.5))     # 立着时轮廓长宽比到 1.5 以上
 AXIS_TOL_DEG = 25.0
 
 
-def _pose_by_axis(fp: dict, app: dict) -> dict | None:
-    """细长的物体（立着时轮廓也是长条）：立着的东西在斜着看的相机里总是沿"画面里的竖直方向"，这个方向从标了 upright 的登记照片里取。
+def upright_axis(center, vp) -> float:
+    """立着的东西在画面里这一点的长轴方向（度，相机像素）：竖直线的像都指向竖直方向的消失点 vp。"""
+    return float(np.degrees(np.arctan2(float(vp[1]) - float(center[1]), float(vp[0]) - float(center[0]))))
+
+
+def _pose_by_axis(fp: dict, app: dict, vp=None) -> dict | None:
+    """细长的物体（立着时轮廓也是长条）：立着的东西在斜着看的相机里沿"画面里的竖直方向"。
     长轴偏离它超过 AXIS_TOL_DEG：一定不是立着（躺着）。在它以内：立着，或者正好朝这个方向躺着——分不出来，所以把别的姿态一起报进 rivals。
+
+    "竖直方向"：给了 vp（竖直线的消失点，相机像素）就按这块轮廓的位置算——从它的中心指向 vp；没给就用标了 upright 的登记照片里的方向（处处一样）。
+    处处一样只在画面中间对：2026-12-12 02:17 真机，立着的爽肤水在 D 格（画面左边、靠底座）长轴偏了 28°，超过 25°，被认成躺着
+    （支架相机从高处斜着往下拍，画面两边立着的东西往中间歪）。vp 由 42 条认成立着的读数拟合，见场景库 desk_v1 的 cameras.stand。
 
     2026-12-06 爽肤水瓶 6 张：立着的长轴 −90°、−88.5°；躺着的 4.4°、18.4°、14.0°、83.5°（最后这张就是分不出来的那种）。
     按细长度认只有 2/6。姿态的名字约定：立着叫 upright。
@@ -219,8 +229,11 @@ def _pose_by_axis(fp: dict, app: dict) -> dict | None:
     up = [i for i, p in enumerate(poses) if p == "upright"]
     if angles is None or not up or "angle" not in fp or float(np.median([elong[i] for i in up])) < AXIS_MIN_ELONG:
         return None
-    a = np.radians([2 * float(angles[i]) for i in up])           # 方向以 180° 为周期：角度翻倍再平均
-    ref = float(np.degrees(np.arctan2(np.sin(a).mean(), np.cos(a).mean())) / 2)
+    if vp is not None and fp.get("center") is not None:
+        ref = upright_axis(fp["center"], vp)
+    else:
+        a = np.radians([2 * float(angles[i]) for i in up])           # 方向以 180° 为周期：角度翻倍再平均
+        ref = float(np.degrees(np.arctan2(np.sin(a).mean(), np.cos(a).mean())) / 2)
     dev = abs(((float(fp["angle"]) - ref + 90) % 180) - 90)
     others = sorted({p for p in poses if p and p != "upright"})
     if dev <= AXIS_TOL_DEG:
@@ -230,13 +243,13 @@ def _pose_by_axis(fp: dict, app: dict) -> dict | None:
     return dict(pose="lying" if "lying" in others else others[0], pose_photo=None, pose_rivals=[], axis_dev=round(dev, 1))
 
 
-def pose_of(fp: dict, app: dict) -> dict:
+def pose_of(fp: dict, app: dict, vp=None) -> dict:
     """这一块轮廓最像哪一张登记照片的摆放姿态（照片登记时标的：立着、躺着、倒扣……）。没有标过的照片不参与；一张都没标就是 None。
 
     只比轮廓的细长度（长 / 宽）：2026-12-06 金属杯 11 张照片，立着的 1.35–1.44，躺着和倒扣的 1.06–1.20，
     留一张出来按最近的那张认，"立着 / 不是立着"11/11；躺着和倒扣之间分不开（倒扣只有 1 张）。颜色直方图认姿态只有 8/11，没有用。
     """
-    ax = _pose_by_axis(fp, app)
+    ax = _pose_by_axis(fp, app, vp)
     if ax is not None:
         return ax
     labelled = [(abs(elongation(fp) - float(e)), str(p), i + 1) for i, (p, e) in enumerate(zip(app.get("poses", []), app.get("elong", []))) if str(p)]
@@ -277,7 +290,7 @@ def base_point(fp: dict) -> list[float] | None:
     return [float(c[0]), float(c[1])]
 
 
-def match(fp: dict, app: dict, min_hist: float = 0.5, region: str | None = None) -> dict:
+def match(fp: dict, app: dict, min_hist: float = 0.5, region: str | None = None, vp=None) -> dict:
     """一块轮廓是不是登记过的这个物体：尺寸在范围内，颜色分布够像（直方图交集，0–1）。
 
     颜色和每一张登记照片分别比，取最像的那张（外观记录里有 hists 时）。原来是和几张的平均比：同一个物体在木桌面和白垫子上
@@ -286,7 +299,7 @@ def match(fp: dict, app: dict, min_hist: float = 0.5, region: str | None = None)
     size_ok = all(lo <= fp[k] <= hi for k in ("length", "width", "area") for lo, hi in [size_range(app, k, region)])
     hists = np.atleast_2d(app["hists"]) if "hists" in app else np.atleast_2d(app["hist"])
     score = float(max(np.minimum(fp["hist"], h).sum() for h in hists))
-    pose = pose_of(fp, app)
+    pose = pose_of(fp, app, vp)
     # 面积要对得上认出的姿态；姿态分不清（pose_rivals）时，对得上其中任何一种就行
     ranges = [pose_area_range(app, p, region) for p in [pose["pose"], *pose.get("pose_rivals", [])]]
     pose_size_ok = any(r is None or r[0] <= fp["area"] <= r[1] for r in ranges)

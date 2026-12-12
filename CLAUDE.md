@@ -76,7 +76,7 @@ RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt capture park --allow-motion   # �
 .venv/bin/python scripts/eval_task_layer.py --planner keyword       # 任务层离线评测（evals/task_layer_v1.yaml）；claude 规划器要加 --yes
 .venv/bin/rt trial card --spec evals/t1_1212/spec.json              # 评测试验卡（不碰硬件）；rt trial status 看每次试验跑了没有（默认只看真机 p2 的记录，排练的用 --backend mock）
 .venv/bin/python scripts/analyze_trials.py --spec evals/t1_1212/spec.json   # 评测汇总（默认只算真机记录；口径见 evals/t1_1212/prereg.md）
-RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt trial look --spec evals/t1_1212/warmup_spec.json --trial t01   # 不动机械臂（要先在停放位）：四件各找一遍，定格子用；算数的试验摆好后不先看
+RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt trial look --spec evals/t1_1212/warmup_spec.json --trial t01   # 不动机械臂（要先在停放位）：每件各找一遍，定格子用；算数的试验摆好后不先看
 RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt trial run --spec evals/t1_1212/spec.json --trial t01 --allow-motion   # 跑一次评测试验：只由本人在自己的终端里跑，见下面"真机操作"
 .venv/bin/python scripts/setup_agent_a.py --dest ~/nexarm-agentA    # 建 A 组（裸 agent）的工作目录：任务说明、手教表、入口 ./nxb、权限配置（不碰硬件；--venv 另建它自己的 Python，要联网）
 .venv/bin/rt bridge status                                          # A 组桥接：评测时段开没开、停止文件在不在（不碰硬件）；open / close / stop / clear 见下面"真机操作"

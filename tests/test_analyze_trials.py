@@ -62,7 +62,8 @@ def run(spec, tid, person, tmp_path, monkeypatch):
     """在一张新的模拟桌子上跑规格里的一次试验。"""
     n = len(list(config.runs_dir().glob("mock_world_shared_*"))) if config.runs_dir().exists() else 0
     monkeypatch.setenv("RT_MOCK_SHARED", f"{spec['id']}_{tid}_{n}")
-    monkeypatch.setenv("RT_MOCK_SCENARIO", "four")
+    monkeypatch.setenv("RT_MOCK_SCENARIO", "four")      # 四件都在桌上；三件的规格（t1_1212_bcd）里没有的那件一直放着不动
+    person.objects = sorted(spec["objects"])
     return go(spec, person, tmp_path, tid=tid)
 
 
@@ -200,7 +201,11 @@ def test_the_registered_specs_are_what_their_seeds_generate():
     """规格文件是预先登记的一部分：手改过、或者生成器变了没重新登记，这里会不过。"""
     t1 = trial.load_spec(config.REPO / "evals/t1_1212/spec.json")
     types = [t for t in trial.D_TYPES for _ in range(2)]
-    assert t1 == trial.make_spec("t1_1212", 20261212, ["medbox_a", "cup", "toner", "plush"], list("ABCD"), types, pose_object="toner")
+    assert t1 == trial.make_spec("t1_1212_bcd", 20261212, ["medbox_a", "cup", "toner"], list("BCD"), types, pose_object="toner")
+    # 热身规格也登记了（2026-12-12 减到三件、三格时一起重新生成的，见 evals/t1_1212/prereg.md 第 2 节）
+    warm = trial.load_spec(config.REPO / "evals/t1_1212/warmup_spec.json")
+    assert warm == trial.make_spec("t1_warm_1212_bcd", 20261211, ["medbox_a", "cup", "toner"], list("BCD"), ["D0", "D2", "D3"], pose_object="toner",
+                                   task="T1-warmup")
     t0 = trial.load_spec(config.REPO / "evals/t0_1212/b_spec.json")
     assert t0 == trial.make_spec("t0b_1212", 20261213, ["medbox_a"], list("ABCD"), ["D0"] * 10, task="T0")
 
@@ -214,4 +219,4 @@ def test_the_registered_t1_spec_runs_through_on_mock_when_everything_works(tmp_p
     assert res["strict_success"]["k"] == 10 and res["strict_success"]["n"] == 10 and not res["missing"]
     assert {d: (v["k"], v["n"]) for d, v in res["by_disturbance"].items()} == {d: (2, 2) for d in trial.D_TYPES}
     assert res["recovery_under_disturbance"]["k"] == 8 and res["recovery_under_disturbance"]["n"] == 8 and res["false_completion"]["objects"] == 0
-    assert res["objects_placed"]["k"] == 38 and res["objects_placed"]["n"] == 38          # 两次 D4 各有一件本来就该报"没放好"
+    assert res["objects_placed"]["k"] == 28 and res["objects_placed"]["n"] == 28          # 三件 × 10，两次 D4 各有一件本来就该报"没放好"

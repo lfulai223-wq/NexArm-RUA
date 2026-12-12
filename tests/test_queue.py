@@ -123,7 +123,7 @@ def test_queue_on_fake_hardware_ends_after_the_release(rt, monkeypatch, testbox)
     assert out["counts"] == {"done_unverified": 1} and out["items"][0]["source_check"] == "left", out
     rows, sent = p2_words(config.runs_dir() / out["items"][0]["run_id"])
     assert sent[sent.index("carry"):] == ["carry", "rtlocate"]               # 放下之后只在原地拍一张复查起点区，没有再动、没有去拍垫子
-    assert rows[-1]["words"][-1] == "0"                                       # 复查只认整块轮廓
+    assert rows[-1]["words"][6] == "0"                                        # 复查只认整块轮廓（后面还跟着支架相机竖直线的消失点）
     assert rows[-2]["words"][0] == "rtstate"                                  # 拍之前读一次姿态：机械臂确实在拍照姿态
     carry = next(r for r in rows if r["words"][0] == "carry")
     assert "--to-start" not in carry["words"] and carry["result"]["at"] == "park", carry   # 松手后停在 park，不绕到起始姿势

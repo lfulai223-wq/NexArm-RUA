@@ -38,8 +38,9 @@ def spec_with(dtype, **over):
 class Person:
     """测试里的人：照提示动模拟桌面。forget_pad：第几次"拿走"时不拿（忘了）。"""
 
-    def __init__(self, forget_pad=(), label=None, start="y", cannot=False):
+    def __init__(self, forget_pad=(), label=None, start="y", cannot=False, objects=OBJECTS):
         self.asked, self.forget_pad, self.label, self.start, self.cannot, self.clears = [], set(forget_pad), label, start, cannot, 0
+        self.objects = sorted(objects)       # 结尾"还剩哪几件"按规格里的物体编号（规格可以比模拟桌面上的物体少）
 
     @staticmethod
     def path():
@@ -88,7 +89,7 @@ class Person:
             self.save(w)
             return "d"
         if kind == "leftover":
-            return " ".join(str(i) for i, oid in enumerate(sorted(OBJECTS), 1) if w["objects"][oid]["region"] == "start") or "0"
+            return " ".join(str(i) for i, oid in enumerate(self.objects, 1) if w["objects"][oid]["region"] == "start") or "0"
         raise AssertionError(kind)
 
 
