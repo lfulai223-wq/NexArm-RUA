@@ -1,19 +1,18 @@
 {
  "image": "empty_pad.png",
- "sha256": "fd6e097cb3239ab4b951c8da566a279aa5a4184a08ec5365c80536c605b83f30",
- "recorded": "2026-12-08T02:47:55",
+ "sha256": "163be4a8535882f35ec598949a10d6f60393067e642c1b276c16b030b96e3b80",
+ "recorded": "2026-12-12T03:30:45",
  "region": "pad",
  "view_pose": "start",
  "arm_joints": [
-  2052,
-  1765,
+  2054,
+  1747,
   1522,
-  2214,
+  2213,
   2062,
   1204
  ],
  "park": null,
- "by": "2026-12-08 补记：照片和 runs/capture/20261206/img/233605_empty_pad.png 哈希相同；关节是那次拍照前 23:35:55 项目二 start 命令报的读数",
- "captured": "2026-12-06T23:36:07",
- "source_photo": "runs/capture/20261206/img/233605_empty_pad.png"
+ "by": "rt capture empty",
+ "source_photo": "/home/tyler/nexarm-retasking/runs/capture/20261212/img/033044_empty_pad.png"
 }
