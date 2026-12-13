@@ -887,18 +887,137 @@ def install_grip_lead(robot, lead: int) -> None:
     robot.Arm = LeadArm
 
 
-def rtaim(robot, x: str, y: str, angle: str) -> None:
-    """把项目二的目标设成一个给定的像素位置（不拍照、不开串口）：量桌面时桌上没有物体可找。位置来自场景库，不在手教覆盖范围里就拒绝。"""
+LANDING_ITER_HARD = 10        # 落点修正的精确解最多迭代几步（场文件里写的不能超过）。收敛很快（|n·G·n| 约 0.15），5 步就到 0.01 px 以内
+LANDING_P2_FILES = ("agent/calibration/teach_points.jsonl", "agent/grasp_map.py")     # 落点误差场跟着这两份走
+
+
+def landing_at(F: dict, xy) -> "np.ndarray":
+    """落点误差场在 xy 的值 L（基准像素）：按项目二手教表去 xy，夹爪实际落在 xy + L。F 是场景库 landing_field.json 的内容（线性场）。"""
+    import numpy as np
+
+    x0, sx, y0, sy = (float(v) for v in F["norm"])
+    f = np.array([1.0, (float(xy[0]) - x0) / sx, (float(xy[1]) - y0) / sy])
+    return np.array([float(np.dot(F["wx"], f)), float(np.dot(F["wy"], f))])
+
+
+def closing_axis(gm, angle_deg: float, wrist_rel: int | None = None, cpd: float = 4096 / 360) -> tuple["np.ndarray", float]:
+    """两指合拢的方向 n（基准画面里的单位向量），和它对应的药盒朝向（度）。
+
+    项目二按物体朝向 a 转手腕，两指沿 a 的垂直方向 (−sin a, cos a) 合拢（杯子：a 是轮廓的朝向）。
+    手腕固定成"底座 + wrist_rel 计数"时（立着的瓶子，不按朝向转）：反查手教表，哪个朝向配的就是这个转角（夹爪对称，差 180° 一样）。
+    wrist_rel −94 → 约 31°（2026-12-12 离线分析）。只用手教表里朝向和转角的对应，没有按位置修（分析估 D 格约差 8°，见 docs/roadmap.md）。
+    """
+    import numpy as np
+
+    a = float(angle_deg)
+    if wrist_rel is not None:
+        cand = np.arange(-90.0, 90.0, 0.1)
+        d = np.abs((np.array([gm.wrist_rel(c) for c in cand]) - float(wrist_rel) / cpd + 90.0) % 180.0 - 90.0)
+        a = float(cand[int(np.argmin(d))])
+    r = np.radians(a)
+    return np.array([-np.sin(r), np.cos(r)]), a
+
+
+def landing_shift(F: dict, p, n, clip_max: float) -> dict:
+    """沿合爪方向 n 抵消落点误差（只修这一个方向）。e = L(p)·n；|e| < threshold_px 不修（shift 0，B、C 格照旧）。
+    要修时解 q = p − (L(q)·n) n（场在挪的方向上还在变，一次算会少约 2 px），shift = q − p；
+    长度超过 clip（场文件的 clip_px 和 clip_max 取小）就截到 clip，记 clipped。返回修正记录。"""
+    import numpy as np
+
+    p, n = np.asarray(p, float), np.asarray(n, float)
+    L = landing_at(F, p)
+    e = float(L @ n)
+    thr, clip = float(F["threshold_px"]), min(float(F["clip_px"]), float(clip_max))
+    rec = dict(landing_px=[round(float(v), 2) for v in L], e=round(e, 2), threshold_px=thr, clip_px=clip, applied=False,
+               shift=[0.0, 0.0], shift_px=0.0, clipped=False, iterations=0)
+    if abs(e) < thr:
+        return rec
+    q, k = p.copy(), 0
+    for k in range(1, int(F["iterations"]) + 1):
+        q1 = p - float(landing_at(F, q) @ n) * n
+        done = float(np.linalg.norm(q1 - q)) < 0.01
+        q = q1
+        if done:
+            break
+    s = q - p
+    m = float(np.linalg.norm(s))
+    clipped = m > clip
+    if clipped:
+        s = s * clip / m
+    rec.update(applied=True, shift=[round(float(v), 2) for v in s], shift_px=round(min(m, clip), 2), unclipped_px=round(m, 2), clipped=clipped,
+               iterations=k, residual_px=round(float((s + landing_at(F, p + s)) @ n), 2))       # 修完以后沿 n 还差多少（按场算）
+    return rec
+
+
+def _landing_field_problem(F) -> str | None:
+    """场文件缺项、写错：返回原因（拒绝，不猜）。"""
+    import math
+
+    def nums(v, k):
+        return isinstance(v, list) and len(v) == k and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in v)
+
+    if not isinstance(F, dict):
+        return "不是一个 JSON 对象"
+    for key, k in (("norm", 4), ("wx", 3), ("wy", 3)):
+        if not nums(F.get(key), k):
+            return f"{key} 要是 {k} 个数"
+    if not (F["norm"][1] and F["norm"][3]):
+        return "norm 的两个比例不能是 0"
+    if not nums([F.get("threshold_px")], 1) or F["threshold_px"] < 0:
+        return "threshold_px 要是不小于 0 的数"
+    if not nums([F.get("clip_px")], 1) or F["clip_px"] <= 0:
+        return "clip_px 要是正数"
+    it = F.get("iterations")
+    if isinstance(it, bool) or not isinstance(it, int) or not 1 <= it <= LANDING_ITER_HARD:
+        return f"iterations 要是 1–{LANDING_ITER_HARD} 的整数"
+    if not isinstance(F.get("id"), str) or not isinstance(F.get("p2_sha256"), dict):
+        return "缺 id 或 p2_sha256"
+    return None
+
+
+def rtaim(robot, x: str, y: str, angle: str, field_json: str = "", wrist_rel: int | None = None) -> None:
+    """把项目二的目标设成一个给定的像素位置（不拍照、不开串口）：量桌面时桌上没有物体可找。位置来自场景库，不在手教覆盖范围里就拒绝。
+
+    field_json：场景库的落点误差场（landing_field.json，2026-12-12 加，见 docs/roadmap.md）。给了就沿合爪方向抵消项目二手教表的开环落点误差
+    （适配器只给物体库里写了 aim_correct: landing_field 的姿态：立着的瓶子和杯子）。修正量存成项目二的 offset，center_ref 还是瞄的点，
+    hover / descend / pick / carry 都按 center_ref + offset 走（项目二 _target_poses），记录里两个都有。
+    修正后的点不在覆盖范围里：拒绝，不退回不修的点。场是按另一版手教表拟合的（项目二那两份文件的哈希对不上）：拒绝（landing_field_stale）。
+    wrist_rel：手腕固定成"底座 + wrist_rel"（--wrist-rel，立着的瓶子）时合爪方向由它定，不由 angle 定。
+    """
+    import hashlib
+
     import numpy as np
 
     c = np.array([float(x), float(y)])
-    if not robot.GraspMap(robot.load()).inside(c):
-        return robot.out(ok=False, error="这个点不在手教覆盖的范围里", target=c.tolist())
+    off, extra = np.zeros(2), {}
+    if field_json:
+        try:
+            F = json.loads(Path(field_json).read_text())
+        except (OSError, ValueError) as e:
+            return robot.out(ok=False, refused="landing_field_bad", error=f"落点误差场读不出来：{e}", target=c.tolist())
+        bad = _landing_field_problem(F)
+        if bad:
+            return robot.out(ok=False, refused="landing_field_bad", error=f"落点误差场 {field_json} 写错了：{bad}", target=c.tolist())
+        loaded = {LANDING_P2_FILES[0]: Path(robot.grasp_map.POINTS), LANDING_P2_FILES[1]: Path(robot.grasp_map.__file__)}
+        stale = [k for k, p in loaded.items() if F["p2_sha256"].get(k) != hashlib.sha256(p.read_bytes()).hexdigest()]
+        if stale:
+            return robot.out(ok=False, refused="landing_field_stale", target=c.tolist(),
+                             error=f"落点误差场是按另一版项目二手教表拟合的（{'、'.join(stale)} 的哈希对不上），拒绝：重拟（scripts/fit_landing_field.py）以后再用")
+        n, a_cl = closing_axis(robot.GraspMap(robot.load()), float(angle), wrist_rel, robot.grasp_map.CPD)
+        rec = landing_shift(F, c, n, robot.ALIGN_TOTAL_MAX)
+        off = np.array(rec["shift"], float)
+        extra = dict(correction=dict(field=F["id"], closing_deg=round(a_cl, 1), closing_axis=[round(float(v), 3) for v in n],
+                                     by="wrist_rel" if wrist_rel is not None else "angle", **rec))
+    cmd = c + off
+    if not robot.GraspMap(robot.load()).inside(cmd):
+        return robot.out(ok=False, error="修正后的点不在手教覆盖的范围里" if off.any() else "这个点不在手教覆盖的范围里",
+                         target=[round(float(v), 2) for v in cmd] if off.any() else c.tolist(), **extra)
     st = robot.load_state()
-    st.update(target=dict(center_ref=[float(c[0]), float(c[1])], angle_ref=float(angle)), offset=[0.0, 0.0])
+    st.update(target=dict(center_ref=[float(c[0]), float(c[1])], angle_ref=float(angle)), offset=[float(off[0]), float(off[1])])
     st.pop("align", None)
     robot.save_state(st)
-    robot.out(ok=True, target_ref=c.tolist(), angle_deg=float(angle))
+    robot.out(ok=True, target_ref=c.tolist(), angle_deg=float(angle),
+              **({"command_ref": [round(float(v), 2) for v in cmd]} if field_json else {}), **extra)
 
 
 def rtguard(robot, out_path: str, step: float, max_k: float, push_stop: int, stay: bool, lift: float, speed: float = 0.0) -> None:
@@ -1795,7 +1914,7 @@ def main() -> None:
     if words[0] == "rtgrip":
         return rtgrip_full(robot) if a.grip_full else rtgrip(robot, stop_file)
     if words[0] == "rtaim":
-        return rtaim(robot, *words[1:4])
+        return rtaim(robot, *words[1:5], wrist_rel=a.wrist_rel)
     if words[0] == "rtshift":
         return rtshift(robot, *words[1:3], a.shift_step_max, a.shift_total_max)
     if words[0] == "rtleadprobe":

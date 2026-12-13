@@ -47,6 +47,9 @@ HOLD_LEAD_MIN = 20          # 指令 − 读数超过这个数算顶住了。真
 WRIST_ALIGN_KEYS = ("wrist_rel", "tol_ref_px", "step_max_ref_px", "total_max_ref_px", "calls_max", "min_score")
 # 可以不写的：act（不写 = true，按手腕相机平移对正；false = 只看不动，本人 2026-12-09 03:5x 为立着的瓶子定）
 WRIST_ALIGN_OPTIONAL = ("act",)
+# 物体库 aim_correct 唯一认的值：瞄的点沿合爪方向抵消手教表的开环落点误差，场在场景库的这个文件里（2026-12-12，见 p2_launch.rtaim）
+AIM_CORRECT_FIELD = "landing_field"
+LANDING_FIELD_FILE = "landing_field.json"
 
 
 class P2Backend(Backend):
@@ -226,7 +229,10 @@ class P2Backend(Backend):
                     grip_close="full" if full else "limited" if limited or at_hover else "p2",
                     wrist_photo=bool(gr.get("wrist_photo")),
                     # aim：base = 瞄瓶底点（rtlocate 的 base_ref），不瞄轮廓中心（本人 2026-12-09 为立着的瓶子定）
-                    aim=od.get("aim", "center"))
+                    aim=od.get("aim", "center"),
+                    # aim_correct：landing_field = 悬停之前沿合爪方向抵消项目二手教表的开环落点误差（场景库 landing_field.json，2026-12-12 加）。
+                    # 只写在立着的瓶子、杯子上；不认识的值在 observe 里报 unsupported_object，不忽略
+                    aim_correct=od.get("aim_correct"))
 
     def _table_depth(self, fields: dict, center) -> dict:
         """grasp_mode 是 table 的抓法：定位之后，把抓取高度换成"这个位置的桌面 + 余量"。只会比示范的高度更深，不会更浅。
@@ -354,6 +360,12 @@ class P2Backend(Backend):
         raise ValueError(f"aim 只能是 center、base 或 0–1 之间的数，现在是 {value!r}")
 
     @staticmethod
+    def aim_correct_ok(value) -> None:
+        """物体库里的 aim_correct：不写，或者 landing_field。别的值报错，不猜、不忽略。"""
+        if value not in (None, AIM_CORRECT_FIELD):
+            raise ValueError(f"aim_correct 只能不写或写 {AIM_CORRECT_FIELD}，现在是 {value!r}")
+
+    @staticmethod
     def hover_extra_ok(fields: dict) -> None:
         """物体库里的 hover_extra_k：只能写在 hover: high 的摆法上，是 0 到启动器上限之间的数。别的写法报错，不猜、不丢掉。"""
         import math
@@ -419,6 +431,10 @@ class P2Backend(Backend):
         try:                             # 写进 adapter.json 之前查：写错的数会跟着之后每一条命令带给启动器
             for f in (fields, *((self._variant_fields(od, retry, pose),) if retry else ())):
                 self.hover_extra_ok(f)
+                self.aim_correct_ok(f.get("aim_correct"))
+            if fields.get("aim_correct") and oid in known:
+                # 项目二自己检测的药盒走 look：它有自己的 hover_bias 和对正，再叠一层落点修正就修了两遍
+                raise ValueError("aim_correct 不能用在项目二自己检测的物体上（它走 look，有自己的 hover_bias 和对正）")
         except ValueError as e:
             return Observation(False, "unsupported_object", image=img, camera=cam, detail={"error": f"物体库 {oid} 的 {pose}：{e}"})
         if retry and fields.get("hover_high") and self._variant_fields(od, retry, pose)["grasp_mode"] == "guarded":
@@ -445,18 +461,34 @@ class P2Backend(Backend):
             k = self.aim_k(fields.get("aim"))
         except ValueError as e:
             return Observation(False, "unsupported_object", image=img, camera=cam, detail={"error": f"物体库 {oid} 的 {pose}：{e}"})
-        if k > 0 and reachable:          # 够不着的（例如放置垫那边验证时找到的）不用瞄
+        # 落点修正（aim_correct: landing_field，2026-12-12）：瞄的点定下来以后，rtaim 带上场景库的落点误差场，沿合爪方向抵消项目二手教表的开环误差
+        #（D 格约 2 cm，见 docs/roadmap.md 2026-12-12）。场是起点区手教表的，只在起点区用；放置垫上验证时找到的照旧
+        corr = fields.get("aim_correct") == AIM_CORRECT_FIELD and region == "start"
+        field = config.lib_dir() / "scenes" / self.scene["id"] / LANDING_FIELD_FILE
+        if corr and reachable and not field.exists():
+            return Observation(False, "unsupported_object", image=img, camera=cam, detail={
+                "error": f"物体库 {oid} 的 {pose} 要按落点误差场修正，场景库里没有 {field.name}（scripts/fit_landing_field.py --write）", "code": "landing_field_missing"})
+        if (k > 0 or corr) and reachable:          # 够不着的（例如放置垫那边验证时找到的）不用瞄
             # 立着的高物体不瞄轮廓中心（本人 2026-12-09 定）：支架相机斜着看，立着的瓶子轮廓中心在瓶身半高处、比瓶底偏上。
             # 先试了瞄瓶底点（k = 1），12-09 02:23–02:25 真机 4 次降到夹取高度后都要往回挪 7.4–7.9 个基准像素（瓶底点比中心远约 15），
             # 本人 02:5x 定改成中心和瓶底点的正中间（k = 0.5）。这个点 = 中心 + k ×（瓶底点 − 中心）
-            if r.get("base_ref"):
-                p = [round(c[i] + k * (r["base_ref"][i] - c[i]), 1) for i in range(2)]
-                a = self._cmd("rtaim", p[0], p[1], r["angle_deg"])
-                aim = dict(at="base" if k == 1.0 else "between", k=k, ref=p, ok=bool(a.get("ok")), error=a.get("error"))
-                reachable = reachable and bool(a.get("ok"))         # 瞄的点不在手教覆盖范围里：不能抓（门检查拒绝），不退回去瞄中心
-            else:
+            if k > 0 and not r.get("base_ref"):
                 # 轮廓不够细长、算不出瓶底点（几乎是从上往下看）：这时中心离瓶底本来就近，瞄中心，并记下来
-                aim = dict(at="center", why="no_base_point")
+                p, aim = list(c), dict(at="center", why="no_base_point", **({"ref": list(c)} if corr else {}))
+            else:
+                p = [round(c[i] + k * (r["base_ref"][i] - c[i]), 1) for i in range(2)] if k > 0 else list(c)
+                aim = dict(at="center" if k == 0 else "base" if k == 1.0 else "between", k=k, ref=p)
+            if corr or "k" in aim:
+                a = self._cmd("rtaim", p[0], p[1], r["angle_deg"], *((field,) if corr else ()))
+                if str(a.get("refused") or "").startswith("landing_field"):
+                    # 场写错了、或是按另一版项目二手教表拟合的（stale）：要人重拟，不退回不修的点
+                    ad["aim_used"] = dict(aim, ok=False, error=a.get("error"), refused=a["refused"])
+                    (self.out / "adapter.json").write_text(json.dumps(ad))
+                    return Observation(False, "unsupported_object", image=img, camera=cam,
+                                       detail={"error": a.get("error"), "code": a["refused"], "aim": ad["aim_used"]})
+                aim.update(ok=bool(a.get("ok")), error=a.get("error"), **({"correction": a.get("correction")} if corr else {}))
+                # 瞄的点（修正后的点）不在手教覆盖范围里：不能抓（门检查拒绝），不退回去瞄中心，也不退回不修的点
+                reachable = reachable and bool(a.get("ok"))
             ad["aim_used"] = aim
             (self.out / "adapter.json").write_text(json.dumps(ad))
         det = Detection(oid, region, dict(x=float(c[0]), y=float(c[1]), yaw=float(r["angle_deg"])), reachable,
