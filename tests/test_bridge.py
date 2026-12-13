@@ -754,9 +754,10 @@ def test_sigterm_and_sighup_are_forwarded_like_sigint(tmp_path):
     import subprocess
     import sys
 
+    # 父进程读到 ready 就可能发信号，先进入捕获中断的范围再通知它。
     child = ("import time\nfrom nexarm_rt.backends.p2_launch import die_with_parent\ndie_with_parent()\n"
-             "print('ready', flush=True)\n"
-             "try:\n    time.sleep(30)\n    print('ran on', flush=True)\nexcept KeyboardInterrupt:\n    print('held', flush=True)\n")
+             "try:\n    print('ready', flush=True)\n"
+             "    time.sleep(30)\n    print('ran on', flush=True)\nexcept KeyboardInterrupt:\n    print('held', flush=True)\n")
     for sig in ("SIGTERM", "SIGHUP"):
         parent = ("import os, signal, subprocess, sys\nfrom nexarm_rt import bridge\nassert bridge.die_with_parent()\n"
                   f"p = subprocess.Popen([sys.executable, '-c', {child!r}], stdout=subprocess.PIPE, text=True)\n"
