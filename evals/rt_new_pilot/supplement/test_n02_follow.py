@@ -74,7 +74,8 @@ def test_fault_no_next_write(fault):
 
 
 @pytest.mark.parametrize("stop", [2130, 2280, 2540, 3000])
-def test_full_cycle(stop):
+@pytest.mark.parametrize("limit", [2573, 2600])
+def test_full_cycle(stop, limit):
     class Port:
         position = 1202
 
@@ -89,12 +90,29 @@ def test_full_cycle(stop):
     log = StringIO()
     photos = []
     result = contact_run(port, lambda: False, log, Clock(),
-                         lambda: photos.append(port.position), HOLD, HOLD)
+                         lambda: photos.append(port.position), HOLD, HOLD, limit=limit)
     rows = [json.loads(row) for row in log.getvalue().splitlines()]
     writes = [q for _, a, q in rows if a == "sent"]
-    assert max(writes) == min(2573, stop+10)
+    assert max(writes) == min(limit, stop+10)
     assert len(photos) == 1 and writes[-1] == 1198
     if stop < 2573:
         assert result.reason == "persistent_lag"
         assert len(result.readings) == 7
         assert writes.count(result.target) == 1
+
+
+@pytest.mark.parametrize("stop, expected", [(2565,2573), (2573,2583), (2582,2593), (2586,2600), (3000,2600)])
+def test_short_checkpoint(stop, expected):
+    writes = []
+    def read():
+        return min(writes[-1]-5, stop)
+    result = close_fine(2095, writes.append, read, Clock(), lambda: None, StringIO(), limit=2600)
+    assert writes[-1] == result.target == expected
+    assert 2573 in writes
+    if stop == 2565:
+        assert result.reason == "no_progress"
+
+
+def test_refuse_unsupported_limit():
+    with pytest.raises(Abort, match="unknown trial limit"):
+        contact_run(None, None, None, Clock(), None, HOLD, HOLD, limit=2601)

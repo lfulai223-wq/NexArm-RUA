@@ -9,6 +9,7 @@ from statistics import median
 from n02_calibration import guard
 
 LIMIT = 2573
+TRIAL_LIMIT = 2600
 STEP = 10
 PERIOD = .06
 
@@ -65,24 +66,31 @@ def observe(target, previous, read, clock, gate):
     return Check(target, tuple(samples), reason)
 
 
-def close_fine(previous, send, read, clock, gate, log):
+def close_fine(previous, send, read, clock, gate, log, *, limit=LIMIT):
     """Caller has established the 2100 baseline. Only advance on positive evidence."""
     guard(2090 <= previous <= 2100, "baseline")
     target = 2100
-    while target < LIMIT:
+    guard(type(limit) is int and limit in (LIMIT, TRIAL_LIMIT), "unknown trial limit")
+    while target < limit:
         gate()
-        target = min(LIMIT, target + STEP)
+        target = min(LIMIT if target < LIMIT else limit, target + STEP)
         guard(0 < target - previous <= 18, "lead")
         send(target)
         result = observe(target, previous, read, clock, gate)
         log.write(json.dumps([clock.monotonic(), result.reason, result.readings]) + "\n")
-        if not result.advance:
+        if target == limit or result.reason not in ("tracking", "caught_up"):
             return result
+        # 2570 -> 2573 is a short step. Never extend on a static reading,
+        # even if the residual alone is inside the original tolerance.
+        if target == LIMIT and min(result.readings[-3:]) <= previous:
+            log.write(json.dumps([clock.monotonic(), "no_progress", target]) + "\n")
+            return Check(target, result.readings, "no_progress")
         previous = result.readings[-1]
 
 
-def contact_run(port, blocked, log, clock, snap, hold, origin):
+def contact_run(port, blocked, log, clock, snap, hold, origin, *, limit=LIMIT):
     """Single in-place attempt. Preserve the original approach and release cadence."""
+    guard(type(limit) is int and limit in (LIMIT, TRIAL_LIMIT), "unknown trial limit")
     start = clock.monotonic()
     guard(len(hold) == len(origin) == 5 and
           all(abs(x-y) <= 8 for x, y in zip(hold, origin)), "initial pose")
@@ -103,7 +111,7 @@ def contact_run(port, blocked, log, clock, snap, hold, origin):
 
     def send(target):
         gate()
-        guard(1198 <= target <= LIMIT, "outside trial range")
+        guard(1198 <= target <= limit, "outside trial range")
         port.write_positions([*hold, target])
         log.write(json.dumps([clock.monotonic(), "sent", target])+"\n")
 
@@ -122,7 +130,7 @@ def contact_run(port, blocked, log, clock, snap, hold, origin):
     clock.sleep(.4)
     pre = [read() for _ in range(4)]
     guard(all(2090 <= x <= 2100 for x in pre) and max(pre)-min(pre) <= 5, "baseline")
-    result = close_fine(pre[-1], send, read, clock, gate, log)
+    result = close_fine(pre[-1], send, read, clock, gate, log, limit=limit)
     target = result.target
     gate()
     snap()
