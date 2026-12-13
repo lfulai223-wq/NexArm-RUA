@@ -1,0 +1,9 @@
+{
+  "药盒": {"material": "paper_box", "structure": "thin_wall", "contents": "solid", "stable": true, "same_pose_reference": true},
+  "眼药水瓶 N01": {"family": "plastic_bottle", "material": "plastic", "structure": "thin_wall", "contents": "liquid", "sealed_reported": true, "stable": true, "fill_fraction": null, "width_mm": null, "object_id": "n01", "pose": "upright", "size_relative": "smaller"},
+  "木筷子 N02": {"material": "wood", "structure": "rigid", "contents": "solid", "stable": false, "gap_too_large": true},
+  "毛绒挂件": {"material": "textile", "structure": "compressible", "contents": "solid", "stable": true},
+  "直立金属杯": {"material": "metal", "structure": "rigid", "contents": "empty", "stable": true, "same_pose_reference": true},
+  "假设的新薄壁金属罐": {"material": "metal", "structure": "thin_wall", "contents": "empty", "stable": true},
+  "爽肤水瓶": {"family": "plastic_bottle", "material": "plastic", "structure": "thin_wall", "contents": "liquid", "sealed_reported": true, "stable": true, "fill_fraction": null, "width_mm": null, "object_id": "toner", "pose": "upright", "size_relative": "larger"}
+}
