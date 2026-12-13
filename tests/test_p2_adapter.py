@@ -2117,3 +2117,110 @@ def test_aim_correct_refuses_unknown_values_a_missing_or_stale_field_and_project
     assert not ob.ok and ob.error == "unsupported_object" and "aim_correct" in ob.detail["error"], ob
     words = [json.loads(line)["words"] for line in (be.out / "commands.jsonl").read_text().splitlines()]
     assert [w[0] for w in words] == ["look", "look"], words
+
+
+# ---- 窄物体放宽夹爪上限（物体库顶层 grip_max，machine.yaml 的 p2.grip_max_ceiling；本人 2026-12-13 定 2573）----
+def test_grip_max_flag_widens_only_up_to_the_ceiling(tmp_path):
+    """--grip-max：没给上限、上限是 null、超过上限、比项目二现在的 2100 还低、不是整数 → 拒绝，一条命令都不跑；合格的放宽三处一起改。"""
+    for i, (flags, msg) in enumerate([
+            (("--grip-max", "2400"), "--grip-max-ceiling"),
+            (("--grip-max", "2400", "--grip-max-ceiling", "null"), "--grip-max-ceiling"),
+            (("--grip-max", "2600", "--grip-max-ceiling", "2573"), "超过上限"),
+            (("--grip-max", "2000", "--grip-max-ceiling", "2573"), "只放宽"),
+            (("--grip-max", "2400.5", "--grip-max-ceiling", "2573"), "整数")]):
+        code, res = launch(tmp_path / f"r{i}", "rtstate", flags=flags)
+        assert code == 3 and msg in res["error"], (flags, res)
+    out = tmp_path / "ok"
+    code, res = launch(out, "grip", "close", "--quiet", flags=("--grip-max", "2573", "--grip-max-ceiling", "2573", "--grip-cap", "none"))
+    # 两指之间没东西：合到放宽后的上限，读数过了跟着平移的 HOLD_MAX（2553），照旧判夹空
+    assert res["ok"] and res["command"] == 2573 and res["gripper"] == 2573 and res["holding"] is False, res
+    code, res = launch(tmp_path / "old", "grip", "close", "--quiet", flags=("--grip-cap", "none"))
+    assert 2100 <= res["command"] < 2100 + 15                             # 不带开关：还是项目二的 2100（它最后一步本来就会越过不到一步）
+
+
+def test_rtgrip_on_a_narrow_object_closes_past_2100_only_with_grip_max(tmp_path):
+    """限力合爪（rtgrip）：东西在 2300 才碰到。不放宽：合到 2100 都没碰到，判夹空；放宽到 2573：碰到、多压 30、判夹住。"""
+    stop = ("--fake-grip-stop", "2300", "--grip-cap", "none")
+    code, res = launch(tmp_path / "a", "rtgrip", flags=stop)
+    assert res["ok"] and not res["holding"] and res["command"] <= 2100, res
+    code, res = launch(tmp_path / "b", "rtgrip", flags=(*stop, "--grip-max", "2573", "--grip-max-ceiling", "2573"))
+    assert res["ok"] and res["holding"] and res["gripper"] == 2300 and res["command"] == 2330, res
+
+
+def _narrow_testbox(sandbox, **extra):
+    import yaml
+
+    p = next(sandbox.rglob("objects/testbox/object.yaml"))
+    od = yaml.safe_load(p.read_text())
+    od.pop("grip_max", None)
+    od.update(grip=dict(mode="width", cap=2400, judge="lead", source="demo"), **extra)        # 示范合到 2400（capture fit 写的样子）
+    p.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
+
+
+def _grip_writes(log: Path) -> list[list[int]]:
+    return [[int(v) for v in ln.split()[2:8]] for ln in log.read_text().splitlines() if ln.split()[1:2] == ["w"]]
+
+
+def test_grip_max_object_keeps_squeezing_while_carried(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """写了 grip_max 的物体：合到示范的 2400，搬运抬起时指令还是 2400（不放宽时项目二按 LIMITS 把它截回 2100，筷子 05 那次离线复现的松手）。
+    同一次运行里每条命令都带 --grip-max；没写 grip_max 的物体一条都不带。"""
+    log = tmp_path / "joints.txt"
+    monkeypatch.setenv("AGENT_JOINT_LOG", str(log))
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "2350")
+    _narrow_testbox(sandbox, grip_max=2573)
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(5)]
+    assert [o["result"]["status"] for o in outs] == ["succeeded"] * 5, outs
+    rows, sent = p2_words(RunLog.current().dir)
+    assert sent == ["rtlocate", "hover", "pick", "carry"], sent
+    rows_flags = [(r["words"][0], r["flags"]) for r in rows]
+    after = rows_flags[next(i for i, (w, _) in enumerate(rows_flags) if w == "rtlocate") + 1:]
+    assert after and all("--grip-max=2573" in f and "--grip-max-ceiling" in f for _, f in after), "定位之后每条命令都要带"
+    w = _grip_writes(log)
+    grasp = next(q for q in w if q[5] == 2400)
+    lifted = [q for q in w if q[5] == 2400 and q[1] - grasp[1] >= 20]          # 肩关节抬起 20 计数以上时还压着 2400
+    assert lifted, "搬运抬起时合爪指令被截了"
+
+    log.unlink()
+    _narrow_testbox(sandbox)                                                    # 不写 grip_max：项目二原来的上限
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    [rt("run", "next") for _ in range(5)]
+    run2 = RunLog.current().dir
+    assert max(q[5] for q in _grip_writes(log)) == 2100, (run2, [(r["words"], r["flags"][-6:]) for r in p2_words(run2)[0]])
+    assert not any("--grip-max" in " ".join(r) for r in _argv(RunLog.current().dir))
+
+
+def test_grip_max_above_the_ceiling_is_refused_before_moving(rt, monkeypatch, testbox, sandbox):
+    _narrow_testbox(sandbox, grip_max=2700)
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    out = [rt("run", "next") for _ in range(3)]
+    obs = next(o for o in out if o["result"]["status"] != "succeeded")
+    assert "grip_max" in json.dumps(obs, ensure_ascii=False), obs
+    assert p2_words(RunLog.current().dir)[1] == ["rtlocate"]
+
+
+def _argv(run_dir) -> list[list[str]]:
+    """每条命令给启动器的开关（commands.jsonl 的 flags）。"""
+    return [r["flags"] for r in p2_words(run_dir)[0]]
+
+
+def test_grip_max_validator_only_widens_and_stock_matches_p2():
+    import re
+
+    from nexarm_rt.backends.p2 import GRIP_MAX_STOCK, P2Backend
+
+    assert re.search(r"^GRIP_MAX = (\d+)", (ROOT / "agent/robot.py").read_text(), re.M).group(1) == str(GRIP_MAX_STOCK)
+    P2Backend.grip_max_ok({"grip_max": 2573}, 2573)
+    P2Backend.grip_max_ok({}, None)
+    for v, ceil in ((2100, 2573), (1800, 2573), (-1, 2573), (True, 2573), (2573.0, 2573), ("2573", 2573), (2400, None), (2400, 2000), (2400, "2573")):
+        with pytest.raises(ValueError):
+            P2Backend.grip_max_ok({"grip_max": v}, ceil)
+
+
+def test_full_close_is_refused_with_a_widened_grip_limit(tmp_path):
+    """合到底（软物体）的夹空门槛只在 2100 下量过：放宽以后不用它，拒绝，不动。"""
+    code, res = launch(tmp_path / "a", "rtgrip", flags=("--grip-full", "--grip-max", "2573", "--grip-max-ceiling", "2573", "--grip-cap", "none"))
+    assert not res["ok"] and "--grip-full" in res["error"], res
+    assert not (tmp_path / "a" / "fake_pose.json").exists()                 # 串口都没开
+    code, res = launch(tmp_path / "b", "rtgrip", flags=("--grip-full", "--grip-cap", "none"))
+    assert res["ok"], res

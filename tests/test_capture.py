@@ -484,3 +484,82 @@ def test_empty_photo_record_catches_a_swapped_photo_and_a_changed_park_pose(sand
     assert library.empty_photo_problem(sc, "start") is None
     sc2 = {**sc, "regions": {**sc["regions"], "start": {**sc["regions"]["start"], "view_pose": "start"}}}
     assert "拍照姿态" in library.empty_photo_problem(sc2, "start") or "用 start" in library.empty_photo_problem(sc2, "start")
+
+
+@pytest.mark.parametrize("grip_max,ceiling,ok", [(2573, 2573, True), (None, 2573, True), (2600, 2573, False), (2573, None, False)])
+def test_demo_passes_grip_max_to_teleop_and_refuses_before_moving(monkeypatch, grip_max, ceiling, ok):
+    """物体库顶层 grip_max（窄物体放宽夹爪上限，本人 2026-12-13 定）：遥操作那条命令带 --grip-max；超过 machine.yaml 的上限或上限没定 → 一条命令都不发。"""
+    import yaml
+
+    p = capture._objdir("cup") / "object.yaml"
+    od = yaml.safe_load(p.read_text())
+    od.pop("grip_max", None)
+    od["grip"] = {"mode": "force"}
+    if grip_max is not None:
+        od["grip_max"] = grip_max
+    p.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
+    calls = []
+
+    def command(name, **kwargs):
+        calls.append((name, kwargs.get("flags", ())))
+        return dict(ok=False, error="测试到这里为止")
+
+    backend = SimpleNamespace(arm_state=lambda: dict(ok=True, pose="start"), _cmd=command, grip_ceiling=ceiling,
+                              observe=lambda *_: SimpleNamespace(ok=False, detections=[]))
+    monkeypatch.setattr(capture, "backend", lambda _: backend)
+    got = capture.record_demo(library.scene("desk_v1"), "cup", lambda q: True)
+    if not ok:
+        assert got["stopped_at"] == "config" and "grip_max" in got["error"] and calls == []
+        return
+    teleop = next(f for n, f in calls if n == "teleop")
+    assert ("--grip-max=2573" in teleop) == (grip_max is not None) and "--grip-cap" in teleop
+
+
+@has_p2
+def test_open_gripper_in_place_asks_first_and_moves_only_the_gripper(fake):
+    """rt capture open：停放位上夹爪没张开（recover 只在起点区那边看手腕相机才自己张开，这里拒绝）。先问；不同意不动；同意只张开夹爪。"""
+    be = capture.backend(fake)
+    got = capture.open_gripper(fake, lambda q: pytest.fail("已经张开还问"))
+    assert got["ok"] and got["moved"] is False
+    assert be._cmd("grip", "close")["ok"]
+    before = be._cmd("rtstate")["joints"]
+    assert before[5] > 1500
+    asked = []
+    got = capture.open_gripper(fake, lambda q: asked.append(q) or False)
+    assert not got["ok"] and "没动" in got["error"] and len(asked) == 1 and "夹指之间没有东西" in asked[0]
+    assert be._cmd("rtstate")["joints"] == before
+    got = capture.open_gripper(fake, YES)
+    assert got["ok"] and got["moved"] and got["pose"] == "park", got
+    assert got["joints"][:5] == before[:5] and got["joints"][5] < 1300
+    assert [w for w in words(be) if w != "rtstate"] == ["grip", "grip"]
+
+
+def test_open_needs_allow_motion_on_the_real_arm(rt, monkeypatch):
+    monkeypatch.setenv("RT_BACKEND", "p2")
+    monkeypatch.setattr(capture, "backend", lambda *_: pytest.fail("opened backend"))
+    with pytest.raises(SystemExit, match="--allow-motion"):
+        rt("capture", "open", "--yes")
+
+
+def test_demo_refuses_before_moving_when_the_gripper_is_closed(monkeypatch):
+    """示范要从夹爪张开开始：读到夹爪合着就停，不先带着它去停放位（2026-12-13 20:02 真机）；下一步指向 rt capture open，不是 recover。"""
+    calls = []
+    backend = SimpleNamespace(arm_state=lambda: dict(ok=True, pose="table", gripper="closed", detail={"joints": [2022, 1615, 1501, 2018, 1923, 1965]}),
+                              _cmd=lambda *a, **k: calls.append(a) or pytest.fail("动了"), grip_ceiling=2573,
+                              observe=lambda *_: pytest.fail("拍了"))
+    monkeypatch.setattr(capture, "backend", lambda _: backend)
+    got = capture.record_demo(library.scene("desk_v1"), "cup", lambda q: pytest.fail("问了"))
+    assert not got["ok"] and got["stopped_at"] == "state" and "rt capture open" in got["next"] and calls == []
+
+
+@has_p2
+def test_capture_backend_does_not_inherit_another_objects_grip_max(fake):
+    """采集目录一天一个、所有物体共用：上一个物体留在 adapter.json 里的 grip_max 不带到下一条采集命令。"""
+    be = capture.backend(fake)
+    be.out.mkdir(parents=True, exist_ok=True)
+    (be.out / "adapter.json").write_text(json.dumps({"look_seq": 3, "grip_max": 2573, "grip_cap": "none"}))
+    be = capture.backend(fake)
+    assert "grip_max" not in json.loads((be.out / "adapter.json").read_text())
+    be._cmd("rtstate")
+    row = json.loads((be.out / "commands.jsonl").read_text().splitlines()[-1])
+    assert not any("--grip-max" in f for f in row["flags"])

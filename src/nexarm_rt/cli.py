@@ -456,7 +456,7 @@ def cmd_capture(a) -> None:
     real = config.backend_name() in config.REAL_BACKENDS
     if a.dry_run and a.action != "park":
         raise SystemExit(f"--dry-run 现在只有 park 用得上：{a.action} 加了也照样会动，所以不收")
-    moving = a.action in ("touch", "demo", "recover", "view", "register", "wristref") or (a.action == "park" and not a.dry_run)
+    moving = a.action in ("touch", "demo", "recover", "view", "register", "wristref", "open") or (a.action == "park" and not a.dry_run)
     if moving and real and not a.allow_motion:
         raise SystemExit("真机上会动的采集命令要带 --allow-motion，并且在本人自己的终端里跑（每条动作都会再问一次）")
     if a.action == "wristref" and real and a.yes:
@@ -520,6 +520,8 @@ def cmd_capture(a) -> None:
             return emit(dict(ok=False, error="没有同意，机械臂没动"))
         out = capture.backend(sc).view(a.region)
         return emit(dict(ok=out.status.value == "succeeded", status=out.status.value, reason=out.reason, detail=out.detail))
+    if a.action == "open":
+        return emit(capture.open_gripper(sc, confirm))
     if a.action == "recover":
         if not confirm("抬高再回停放位（项目二命令 recover）。可以动吗？"):
             return emit(dict(ok=False, error="没有同意，机械臂没动"))
@@ -658,7 +660,7 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(fn=cmd_skill)
     sub.add_parser("verify").set_defaults(fn=cmd_verify)
     p = sub.add_parser("capture")
-    p.add_argument("action", choices=["status", "state", "fit", "label", "register", "empty", "photo", "touch", "demo", "view", "recover", "wristref", "park"])
+    p.add_argument("action", choices=["status", "state", "fit", "label", "register", "empty", "photo", "touch", "demo", "view", "recover", "wristref", "park", "open"])
     p.add_argument("--pose", help="wristref：物体的哪个摆法（物体库 poses 里的名字，例如 upright）")
     p.add_argument("--point", type=int, help="touch：自动量第几个点（1–5，位置来自场景库；桌面空着）。不给就是用方向键手动量")
     p.add_argument("--material", choices=sorted(library.MATERIALS), help="register / photo / label：物体的材质，写进物体库")

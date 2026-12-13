@@ -42,6 +42,7 @@ STATE_REUSE_S = 10.0
 # 收到 0.85 以后 21 张有块（最小 355 像素，是立着的杯子）、11 张是 0。这 11 张里 7 张验证器当时判的就是没找到物体，另 4 张判的是放偏，
 # 其中 2 张看了图：垫子确实是空的（一张是把起点区的挂件当成了垫子上的，一张是把机械臂的线认成了药盒）。真相机上没试过，12-11 冒烟测试时对
 CLEAR_SHRINK = 0.85
+GRIP_MAX_STOCK = 2100      # 项目二的夹爪上限（agent/robot.py 的 GRIP_MAX、LIMITS[5,1]）。物体库 grip_max 只许比它大；测试里和项目二核对
 HOLD_LEAD_MIN = 20          # 指令 − 读数超过这个数算顶住了。真机 2026-12-06：夹住时 30、40（示范），夹空时 14、10；项目二自己的门槛是 10（HOLD_MARGIN），分不开
 # 按手腕相机对正（align.mode: wrist_ref）时物体库要写的几项；少一项就拒绝，不替它补数
 WRIST_ALIGN_KEYS = ("wrist_rel", "tol_ref_px", "step_max_ref_px", "total_max_ref_px", "calls_max", "min_score")
@@ -62,6 +63,7 @@ class P2Backend(Backend):
         self.timeout = float(m.get("command_timeout_s", 120))
         self.flipped = {True: "true", False: "false", None: "null"}[m.get("follower_shoulder_flipped")]
         self.park_cfg = m.get("park")                  # 停靠姿态覆盖（machine.yaml，本人给的数）；None = 用项目二的。不叫 park：那是下面的方法
+        self.grip_ceiling = m.get("grip_max_ceiling")  # 物体库 grip_max 最多放到这里（本人 2026-12-13 定 2573）；None = 没定，写了 grip_max 的物体拒绝
         self.out = Path(run_dir) / "p2"
         self._state: tuple[float, dict] | None = None      # (读的时刻, arm_state 的结果)
         if not self.root.exists() or not self.python.exists():
@@ -101,6 +103,12 @@ class P2Backend(Backend):
         cap = self._adapter().get("grip_cap")      # 当前目标物体的合爪方式；整个抓放过程每条命令都带同一个
         if cap is not None and "--grip-cap" not in argv:
             argv += ["--grip-cap", str(cap)]
+        gm = self._adapter().get("grip_max")       # 窄物体放宽夹爪上限（物体库顶层 grip_max）：同一个物体的每条命令都带，搬运、回停放位时才不会被项目二截回 2100 松手
+        given = any(str(x).startswith("--grip-max=") or str(x) == "--grip-max" for x in argv)
+        if gm is not None and not given:
+            argv.append(f"--grip-max={gm}")
+        if (given or gm is not None) and "--grip-max-ceiling" not in argv:
+            argv += ["--grip-max-ceiling", "null" if self.grip_ceiling is None else str(self.grip_ceiling)]
         if self._adapter().get("hover_high") and "--hover-high" not in argv:
             argv.append("--hover-high")
         if self._adapter().get("hover_extra") is not None and not any(str(x).startswith("--hover-extra") for x in argv):
@@ -138,7 +146,8 @@ class P2Backend(Backend):
         except subprocess.TimeoutExpired:
             code, se, res = None, "", {"ok": False, "_timeout": True, "error": f"命令超时（{limit:.0f} 秒）"}
         with (self.out / "commands.jsonl").open("a") as f:
-            f.write(json.dumps(dict(t=time.time(), words=w, returncode=code, seconds=round(time.monotonic() - t0, 2),
+            # flags：给启动器的开关（不含解释器和启动器路径、不含命令本身）——事后能查每条命令带了哪些物体相关的开关（例如 --grip-max）
+            f.write(json.dumps(dict(t=time.time(), words=w, flags=argv[2:argv.index("--")], returncode=code, seconds=round(time.monotonic() - t0, 2),
                                     result=res, stderr=se.strip()[-800:]), ensure_ascii=False) + "\n")
         return res
 
@@ -232,7 +241,10 @@ class P2Backend(Backend):
                     aim=od.get("aim", "center"),
                     # aim_correct：landing_field = 悬停之前沿合爪方向抵消项目二手教表的开环落点误差（场景库 landing_field.json，2026-12-12 加）。
                     # 只写在立着的瓶子、杯子上；不认识的值在 observe 里报 unsupported_object，不忽略
-                    aim_correct=od.get("aim_correct"))
+                    aim_correct=od.get("aim_correct"),
+                    # grip_max：窄物体（眼药水瓶、筷子）项目二的夹爪上限 2100 合到底还留缝，放宽到这个指令（本人 2026-12-13 定，上限 machine.yaml 的 p2.grip_max_ceiling）。
+                    # 写在物体库顶层，不写在 grip 里：capture fit 会整个换掉 grip
+                    grip_max=od.get("grip_max"))
 
     def _table_depth(self, fields: dict, center) -> dict:
         """grasp_mode 是 table 的抓法：定位之后，把抓取高度换成"这个位置的桌面 + 余量"。只会比示范的高度更深，不会更浅。
@@ -380,6 +392,24 @@ class P2Backend(Backend):
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0.0 <= float(v) <= HOVER_EXTRA_MAX:
             raise ValueError(f"hover_extra_k 只能是 0 到 {HOVER_EXTRA_MAX} 之间的数（单位 UP），现在是 {v!r}")
 
+    @staticmethod
+    def grip_max_ok(fields: dict, ceiling) -> None:
+        """物体库顶层的 grip_max：整数，比项目二的上限大（只许放宽），不超过 machine.yaml 的 p2.grip_max_ceiling（没定就拒绝）。
+        启动器还会按项目二当时的实际上限再查一次；这里先挡住，写错的数不进 adapter.json（进了以后这次运行每条命令都被启动器拒绝）。"""
+        v = fields.get("grip_max")
+        if v is None:
+            return
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise ValueError(f"grip_max 只能是整数（夹爪指令计数），现在是 {v!r}")
+        if v <= GRIP_MAX_STOCK:
+            raise ValueError(f"grip_max {v} 不比项目二的夹爪上限 {GRIP_MAX_STOCK} 大：这个开关只许放宽")
+        if ceiling is None:
+            raise ValueError("machine.yaml 的 p2.grip_max_ceiling 没有定：不放宽夹爪上限")
+        if isinstance(ceiling, bool) or not isinstance(ceiling, int) or ceiling <= GRIP_MAX_STOCK:
+            raise ValueError(f"machine.yaml 的 p2.grip_max_ceiling 要是比 {GRIP_MAX_STOCK} 大的整数，现在是 {ceiling!r}")
+        if v > int(ceiling):
+            raise ValueError(f"grip_max {v} 超过 machine.yaml 的 p2.grip_max_ceiling {ceiling}（本人定的数）")
+
     def observe(self, region: str, objects: list[str], whole_only: bool = False) -> Observation:
         known = self.scene.get("p2", {}).get("detects", [])
         oid = objects[0]
@@ -432,6 +462,7 @@ class P2Backend(Backend):
             for f in (fields, *((self._variant_fields(od, retry, pose),) if retry else ())):
                 self.hover_extra_ok(f)
                 self.aim_correct_ok(f.get("aim_correct"))
+                self.grip_max_ok(f, self.grip_ceiling)
             if fields.get("aim_correct") and oid in known:
                 # 项目二自己检测的药盒走 look：它有自己的 hover_bias 和对正，再叠一层落点修正就修了两遍
                 raise ValueError("aim_correct 不能用在项目二自己检测的物体上（它走 look，有自己的 hover_bias 和对正）")
