@@ -44,7 +44,16 @@ def backend(scene: dict) -> P2Backend:
         raise SystemExit("采集要用真相机 / 真机械臂（RT_BACKEND=p2）或假模式（RT_BACKEND=p2fake）；mock 后端没有相机")
     if name == "p2" and not config.hardware_allowed():
         raise SystemExit("真机后端需要本人在自己的终端里设 RT_ALLOW_HARDWARE=1")
-    return P2Backend(session(), scene, fake=name == "p2fake")
+    be = P2Backend(session(), scene, fake=name == "p2fake")
+    # 采集目录是一天一个、所有物体共用：上一个物体定位时写进 adapter.json 的 grip_max（窄物体放宽夹爪上限）不带到这一条采集命令。
+    # 这条命令要用的话，由它自己定位时重新写（observe），或者显式带开关（record_demo）。2026-12-13 审查发现：n01 示范之后，
+    # 不认物体的 state / recover / open 和别的物体的示范都带着 --grip-max=2573
+    p = be.out / "adapter.json"
+    if p.exists():
+        ad = json.loads(p.read_text())
+        if ad.pop("grip_max", None) is not None:
+            p.write_text(json.dumps(ad))
+    return be
 
 
 def _log(kind: str, **kw) -> None:
@@ -338,9 +347,38 @@ def _stop(step: str, r: dict, **kw) -> dict:
     err = r.get("error") or r.get("reason") or "这一步没成"
     if "could not open port" in str(err):      # 串口都没打开：机械臂没连上、没动，不是"停在这一步、保持力矩"（真机 12-07 23:5x）
         nxt = "串口没打开，机械臂没连上、也没动。检查从臂的电源和 USB 线（串口按 USB 物理口区分，要插回原来那个口），再 rt capture state"
+    elif "夹爪没张开" in str(err):
+        # 项目二的 recover 只在起点区那边（用手腕相机看过夹指之间是空的）才自己张开，停放位上照样拒绝
+        nxt = "夹爪没张开。先看一眼夹指之间有没有东西；没有就 rt capture open --allow-motion 原地张开（只动夹爪），再重来"
     else:
         nxt = "机械臂停在这一步的位置、保持力矩。先看一眼机械臂，再 rt capture state；没问题再 rt capture recover --allow-motion"
     return dict(ok=False, stopped_at=step, error=err, detail=r, next=nxt, **kw)
+
+
+def open_gripper(scene: dict, confirm) -> dict:
+    """原地张开夹爪：项目二命令 grip open（前五个关节保持在当前读数，只动夹爪）。
+
+    给 recover 管不到的情况用：项目二的 recover 只在起点区那边用手腕相机确认"夹指之间是空的"才自己张开，在停放位上夹爪没张开就拒绝，
+    start 也拒绝（2026-12-13 20:0x：录眼药水瓶示范中途停下，夹爪停在 1964、机械臂在停放位，两条都拒绝）。
+    夹指之间有没有东西由本人看一眼确认，所以先问。已经张开就不动。
+    """
+    be = backend(scene)
+    st = be.arm_state()
+    if not st.get("ok"):
+        return _stop("state", st.get("detail") or {})
+    joints = (st.get("detail") or {}).get("joints")
+    if st.get("gripper") == "open":
+        return dict(ok=True, moved=False, joints=joints, note="夹爪已经张开，没动")
+    if not confirm(f"原地张开夹爪（项目二命令 grip open：只动夹爪，前五个关节不动；现在读数 {joints}）。"
+                   "先看一眼：夹指之间没有东西、张开不会掉下什么。可以动吗？"):
+        return dict(ok=False, error="没有同意，机械臂没动", joints=joints)
+    r = be._cmd("grip", "open")
+    if not r.get("ok"):
+        return _stop("grip_open", r)
+    after = be.arm_state()
+    if not after.get("ok") or after.get("gripper") != "open":
+        return _stop("check", dict(after.get("detail") or {}, error="张开以后读数还不像张开的"))
+    return dict(ok=True, moved=True, gripper=r.get("gripper"), before=joints, joints=(after.get("detail") or {}).get("joints"), pose=after.get("pose"))
 
 
 def touch_point(scene: dict, confirm, keys: str | None = None, flags: tuple = ()) -> dict:
@@ -479,16 +517,28 @@ def record_demo(scene: dict, oid: str, confirm, flags: tuple = (), trial: bool =
     mode = (od.get("grip") or {}).get("mode", "p2_default")
     extra = ("--grip-cap", "none", "--grip-lead", TELEOP_GRIP_LEAD) if mode == "force" or (od.get("grip") or {}).get("source") == "demo" else \
         ("--grip-cap", od["grip"]["cap"]) if mode == "width" else ()
+    if od.get("grip_max") is not None:
+        # 窄物体放宽夹爪上限（物体库顶层 grip_max，本人 2026-12-13 定）：遥操作按项目二的 LIMITS 截主臂给的夹爪目标，不放宽就合不到物体上
+        try:
+            P2Backend.grip_max_ok(od, be.grip_ceiling)
+        except ValueError as e:
+            return dict(ok=False, stopped_at="config", error=f"物体库 {oid}：{e}")
+        extra = (*extra, f"--grip-max={od['grip_max']}")
+    gm = (f"--grip-max={od['grip_max']}",) if od.get("grip_max") is not None else ()     # 去停放位、起始姿势也带：夹爪那一轴按同一个上限
 
     st = be.arm_state()
     if not st.get("ok"):
         return _stop("state", st.get("detail") or {})
+    if st.get("gripper") == "closed":
+        # 示范要从夹爪张开开始。没张开就带着它去停放位（项目二的 park 不看夹爪、夹爪保持原样）是白走一趟，还可能带着东西走：动之前就停
+        #（2026-12-13 20:02：上一条示范中途停下，夹爪停在 1965，带着走到停放位以后 start 才拒绝）
+        return _stop("state", dict(st.get("detail") or {}, error="夹爪没张开：先人工确认夹指之间没有东西"))
     located = None
     if (odir / "appearance.npz").exists():
         if st["pose"] != "park":
             if not confirm(f"机械臂现在在 {st['pose']}，先去停放位给物体拍照（项目二命令 park）。可以动吗？"):
                 return dict(ok=False, stopped_at="park", error="没有同意，机械臂没动")
-            r = be._cmd("park")
+            r = be._cmd("park", flags=gm)
             if not r.get("ok"):
                 return _stop("park", r)
             st = dict(st, pose="park")
@@ -498,7 +548,7 @@ def record_demo(scene: dict, oid: str, confirm, flags: tuple = (), trial: bool =
     if st["pose"] != "start":
         if not confirm("去起始姿势（项目二命令 start），示范从这里开始。可以动吗？"):
             return dict(ok=False, stopped_at="start", error="没有同意")
-        r = be._cmd("start")
+        r = be._cmd("start", flags=gm)
         if not r.get("ok"):
             return _stop("start", r)
     if not confirm("开始录：把主臂摆成和从臂一样的姿态就会开始跟随；夹起、放到垫子上、松开夹爪停 1 秒就结束。" +

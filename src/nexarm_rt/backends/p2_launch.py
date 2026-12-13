@@ -855,6 +855,41 @@ def install_hold(robot, path: Path, log: Path, word: str, tol: int = HOLD_TOL, m
     robot.Arm.__init__ = init
 
 
+def install_grip_ceiling(robot, gmax: int) -> None:
+    """--grip-max 放宽之后，写给从臂的夹爪指令不超过 gmax。
+
+    项目二按力道合爪（_ramp_close，cap = None）每步加 GRIP_STEP、"小于 GRIP_MAX 就再加一步"，最后一步会越过 GRIP_MAX 最多 GRIP_STEP − 1
+    （原来 2100 时空合指令 2103–2114），而且直接写串口、不经过 LIMITS。放宽到本人定的上限以后，这一步不许越过上限：
+    越过不到一步的截到 gmax（就是项目二"合到 GRIP_MAX 为止"的本意）；越过一步以上说明哪里算错了，抛异常停下，不悄悄截。
+    """
+    real_arm = robot.Arm
+    step = int(getattr(robot, "GRIP_STEP", 15))
+
+    class CeilingArm(real_arm):
+        def __init__(self) -> None:
+            super().__init__()
+            port = self.port
+            write0 = port.write_positions
+
+            def write(c):
+                c = [int(v) for v in c]
+                if c[5] > gmax:
+                    if c[5] - gmax >= step:
+                        raise RuntimeError(f"夹爪指令 {c[5]} 超过放宽后的上限 {gmax} 一步以上：不写")
+                    c[5] = gmax
+                return write0(c)
+
+            port.write_positions = write
+
+    robot.Arm = CeilingArm
+    ramp0 = robot._ramp_close
+
+    def ramp(*a, **k):          # 项目二记下、报出的最终指令（state 的 grip_cmd、命令结果的 command）和真正写下的一致
+        return min(int(ramp0(*a, **k)), gmax)
+
+    robot._ramp_close = ramp
+
+
 def install_grip_lead(robot, lead: int) -> None:
     """遥操作录示范时限制夹爪的力：写给从臂夹爪的指令最多比它最近一次读数多 lead 计数（只会让指令变小）。
 
@@ -1196,6 +1231,9 @@ def rtgrip_full(robot) -> None:
     import time
 
     g = GRIP_GUARD
+    if getattr(robot, "_RT_GRIP_WIDENED", False):
+        # 夹空门槛 FULL_EMPTY_MIN 是在 2100 的上限下量的（上面的注释），放宽以后空合读数到 2560 多，这个门槛就不对了；没在新上限下量过，不替它推一个数
+        return robot.out(ok=False, error="--grip-full 不能和 --grip-max 一起用：合到底的夹空门槛只在项目二原来的上限 2100 下量过")
     arm = robot.Arm()
     try:
         cur = arm.read()
@@ -1758,6 +1796,8 @@ def main() -> None:
     ap.add_argument("--guard-lift", type=float, default=0.04, help="rtguard --guard-stay：碰到后再抬起多少个 UP 才停（免得指尖贴着桌面合爪）")
     ap.add_argument("--park", help="覆盖项目二的停靠姿态 PARK：底座,肩,肘,腕俯仰,腕旋转（计数；machine.yaml 的 p2.park.joints，本人给的数）")
     ap.add_argument("--base-min", type=int, help="把底座软限位的下限放宽到这个数（machine.yaml 的 p2.park.base_min，本人定的）；只许放宽，不许收紧")
+    ap.add_argument("--grip-max", help="把夹爪的合爪上限（项目二的 LIMITS 夹爪上限、GRIP_MAX，HOLD_MAX 跟着平移）放宽到这个指令（物体库 grip_max，窄物体用）；只许放宽")
+    ap.add_argument("--grip-max-ceiling", help="--grip-max 最多到这里（machine.yaml 的 p2.grip_max_ceiling，本人 2026-12-13 定）；null = 没定，拒绝放宽")
     ap.add_argument("--jmove-max-delta", type=int, help="rtjmove：每条命令每个关节最多转多少计数（本人定的数，machine.yaml 的 bridge.max_delta_counts）")
     ap.add_argument("--jmove-no-delta-limit", action="store_true",
                     help="rtjmove：每条命令的变化量不设上限（本人 2026-12-10 定；machine.yaml 的 bridge.max_delta_counts: unlimited）。和 --jmove-max-delta 只能给一个")
@@ -1845,6 +1885,32 @@ def main() -> None:
         if a.base_min > int(robot.LIMITS[0, 0]):
             refuse(f"--base-min {a.base_min} 比项目二现在的底座下限 {int(robot.LIMITS[0, 0])} 还高：这里只放宽，不收紧")
         robot.LIMITS[0, 0] = a.base_min
+    # 夹爪上限放宽（2026-12-13，本人选的"把夹爪上限从 2100 往上放"，上限 2573）：眼药水瓶、筷子在 2100 合到底还留约 2 cm 的缝。
+    # 三处一起改：LIMITS 的夹爪上限（Arm.move / follow / 遥操作都按它截，不改的话抬起、搬运时会把合爪指令截回 2100、松手）、
+    # 合爪最多到的 GRIP_MAX、"读数到这以上算夹空"的 HOLD_MAX（和 GRIP_MAX 保持项目二原来的差 20）。只在这个进程里，项目二的文件不动
+    if a.grip_max is not None:
+        try:
+            gmax = int(a.grip_max)
+        except ValueError:
+            refuse(f"--grip-max 要整数，现在是 {a.grip_max!r}")
+        if a.grip_max_ceiling in (None, "null"):
+            refuse("--grip-max 要和 --grip-max-ceiling 一起给（machine.yaml 的 p2.grip_max_ceiling，本人定的数）；没定就不放宽")
+        try:
+            ceiling = int(a.grip_max_ceiling)
+        except ValueError:
+            refuse(f"--grip-max-ceiling 要整数，现在是 {a.grip_max_ceiling!r}")
+        cur = int(robot.LIMITS[5, 1])
+        if gmax < cur or gmax < int(robot.GRIP_MAX):
+            refuse(f"--grip-max {gmax} 比项目二现在的夹爪上限 {cur} 还低：这里只放宽，不收紧")
+        if gmax > ceiling:
+            refuse(f"--grip-max {gmax} 超过上限 {ceiling}（machine.yaml 的 p2.grip_max_ceiling，本人定的）")
+        # HOLD_MAX 跟着平移是 Claude 定的（保持项目二原来的差 20），没有本人确认、也没有在新上限下单独量过：
+        # 空合到 2573 读数 2565–2567（runs/n02_chopstick_20261213/empty06、empty07），离 2553 只有 12–14（原来 2100 时 16–29）。
+        # 眼药水瓶按示范指令合爪（width），不用它判夹没夹住；限力合爪（rtgrip）和项目二自己的 holding() 用它
+        robot.HOLD_MAX = int(robot.HOLD_MAX) + gmax - int(robot.GRIP_MAX)
+        robot.GRIP_MAX = gmax
+        robot.LIMITS[5, 1] = gmax
+        robot._RT_GRIP_WIDENED = gmax > cur
     if a.park:
         try:
             park = [int(v) for v in a.park.split(",")]
@@ -1891,6 +1957,8 @@ def main() -> None:
         install_hold(robot, Path(a.hold_file) if a.hold_file else out / "arm_hold.json", out / "arm_hold.jsonl", words[0])
     if a.grip_lead is not None:
         install_grip_lead(robot, a.grip_lead)
+    if a.grip_max is not None:
+        install_grip_ceiling(robot, int(robot.GRIP_MAX))
     if a.place_k_hover and words[0] == "carry":
         install_place_at_hover(robot, refuse)
     install_height_offsets(robot, a.grasp_k, a.place_k, res, a.hover_high, a.wrist_rel, a.hover_extra)
