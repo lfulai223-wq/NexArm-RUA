@@ -515,10 +515,14 @@ def record_demo(scene: dict, oid: str, confirm, flags: tuple = (), trial: bool =
     rec = dict(s, object=oid, scene=scene["id"], recorded=datetime.now().isoformat(timespec="seconds"), ended=r["ended"],
                seconds=r.get("seconds"), located_px=located, grip_limit=dict(mode=mode, lead=TELEOP_GRIP_LEAD if mode == "force" else None),
                joint_log=log_p.name)
-    if located is not None and not trial:          # 放下后从臂自己回到起始姿势。注意：2026-12-12 起放置垫在 park 拍，这里看垫子的姿态对不上（评测后再改，见 docs/roadmap.md 2026-12-12 04:10）
-        obs = be.observe("pad", [oid])
-        if obs.ok and obs.detections:
-            rec["placed_px"] = obs.detections[0].pose_px
+    if located is not None and not trial:
+        # teleop 结束回 start。不要为了可选的落点记录自动移动，也不能混用其他姿态的空垫照片。
+        if scene["regions"]["pad"]["view_pose"] != "start":
+            rec["pad_skipped"] = "view_pose_mismatch"
+        else:
+            obs = be.observe("pad", [oid])
+            if obs.ok and obs.detections:
+                rec["placed_px"] = obs.detections[0].pose_px
     if trial:           # 试录（例如空着夹爪走一遍）：不进库，只留在采集目录里
         return dict(ok=True, trial=True, object=oid, ended=r["ended"], seconds=r.get("seconds"), hold_reading=s["hold_reading"],
                     hold_command=s["hold_command"], gripper_open=s["gripper_open"], max_lag=r.get("max_lag"), joint_log=str(log_p),
@@ -533,7 +537,8 @@ def record_demo(scene: dict, oid: str, confirm, flags: tuple = (), trial: bool =
     (odir / "demo.json").write_text(json.dumps(rec, ensure_ascii=False, indent=1))
     return dict(ok=True, object=oid, ended=r["ended"], seconds=r.get("seconds"), hold_reading=s["hold_reading"], gripper_open=s["gripper_open"],
                 grasp_joints=s["grasp_joints"], release_joints=s["release_joints"], located_px=located, saved=str(odir / "demo.json"),
-                note="这条示范现在只是存下来：抓取高度、松手高度还没有接进自动抓放（现在用的是药盒那一层）")
+                pad_skipped=rec.get("pad_skipped"),
+                note="已保存示范。需要执行 fit 才会更新抓取参数。")
 
 
 # ---- 把示范换成抓放参数 ----

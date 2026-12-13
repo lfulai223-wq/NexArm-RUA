@@ -445,11 +445,13 @@ def _confirm(question: str) -> bool:
 
 
 def cmd_capture(a) -> None:
+    if a.slot is not None:
+        raise SystemExit("--slot 槽位示教尚未实现，未开始采集。普通物体示范请省略 --slot。")
     from . import capture       # 采集才用得到 OpenCV 和适配器，别的命令不付这个启动时间
 
-    global _confirm
+    confirm = _confirm
     if a.yes:                   # Claude 代跑：没有终端可问，由 Claude Code 的权限确认代替
-        _confirm = lambda q: (print(f"[--yes] {q}", file=sys.stderr), True)[1]       # noqa: E731
+        confirm = lambda q: (print(f"[--yes] {q}", file=sys.stderr), True)[1]       # noqa: E731
     sc = library.scene(a.scene)
     real = config.backend_name() in config.REAL_BACKENDS
     if a.dry_run and a.action != "park":
@@ -465,7 +467,7 @@ def cmd_capture(a) -> None:
         if bridge.session_state()["open"]:
             # A 组（裸 agent）的会话里带着硬件开关：--yes 是"调用方已经确认过"，评测时段里没有这样的调用方。它只该走 ./nxb
             raise SystemExit("A 组的评测时段开着（rt bridge status）：这个仓库的命令在真机上不接受 --yes，要动由本人在终端里逐条确认；时段关了再用")
-    ask = _confirm if (not real or a.allow_motion) else None      # 拍照前要不要先挪机械臂：真机上没带 --allow-motion 就不许挪
+    ask = confirm if (not real or a.allow_motion) else None      # 拍照前要不要先挪机械臂：真机上没带 --allow-motion 就不许挪
     if a.action == "status":
         return emit(capture.status(sc))
     if a.action == "state":
@@ -502,24 +504,24 @@ def cmd_capture(a) -> None:
                                           shots=a.shots or 1, delay=a.delay))
     if a.action == "touch":
         if a.point:
-            return emit(capture.touch_auto(sc, a.point, _confirm))
-        return emit(capture.touch_point(sc, _confirm))
+            return emit(capture.touch_auto(sc, a.point, confirm))
+        return emit(capture.touch_point(sc, confirm))
     if a.action == "demo":
-        return emit(capture.record_demo(sc, a.object, _confirm, trial=a.trial, slot=a.slot))
+        return emit(capture.record_demo(sc, a.object, confirm, trial=a.trial))
     if a.action == "wristref":
         if not a.object or not a.pose:
             raise SystemExit("wristref 要给 --object 和 --pose")
-        return emit(capture.wrist_reference(sc, a.object, a.pose, _confirm, shots=a.shots or capture.WRISTREF_SHOTS))
+        return emit(capture.wrist_reference(sc, a.object, a.pose, confirm, shots=a.shots or capture.WRISTREF_SHOTS))
     if a.action == "view":
         if not a.region:
             raise SystemExit("view 要给 --region")
         pose = sc["regions"][a.region]["view_pose"]
-        if not _confirm(f"去 {pose} 姿态，让出 {a.region} 区域（项目二命令 park{' → start' if pose == 'start' else ''}）。可以动吗？"):
+        if not confirm(f"去 {pose} 姿态，让出 {a.region} 区域（项目二命令 park{' → start' if pose == 'start' else ''}）。可以动吗？"):
             return emit(dict(ok=False, error="没有同意，机械臂没动"))
         out = capture.backend(sc).view(a.region)
         return emit(dict(ok=out.status.value == "succeeded", status=out.status.value, reason=out.reason, detail=out.detail))
     if a.action == "recover":
-        if not _confirm("抬高再回停放位（项目二命令 recover）。可以动吗？"):
+        if not confirm("抬高再回停放位（项目二命令 recover）。可以动吗？"):
             return emit(dict(ok=False, error="没有同意，机械臂没动"))
         emit(capture.backend(sc)._cmd("recover"))
     if a.action == "park":
@@ -531,7 +533,7 @@ def cmd_capture(a) -> None:
             return emit(dict(plan, dry_run=bool(a.dry_run)))
         q = (f"从 {plan['joints'][:5]} 按关节直线慢速走到停放位 {plan['park']}（不先抬高）：各关节要转 {plan['deg']} 度，"
              f"最多 {plan['max_diff']} 计数，约 {plan['seconds']} 秒。" + (plan["gripper_note"] + "。" if plan.get("gripper_note") else "") + "可以动吗？")
-        if not _confirm(q):
+        if not confirm(q):
             return emit(dict(ok=False, error="没有同意，机械臂没动", plan=plan))
         try:
             return emit(be.near_park(plan["joints"][:5]))
@@ -670,7 +672,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--start-shots", type=int, default=3, help="register：起点区拍几张（0 = 跳过这个区域）")
     p.add_argument("--pad-shots", type=int, default=3, help="register：放置垫拍几张（0 = 跳过）")
     p.add_argument("--yes", action="store_true", help="不在终端里逐条问（调用方已经确认过）；仍然需要 --allow-motion")
-    p.add_argument("--slot", help="demo：这条示范是在手教一个放置区域（名字，例如 pad_ll）：只记松手处的关节和落点，不进物体库")
+    p.add_argument("--slot", help="预留的槽位示教参数，尚未实现，指定时会拒绝采集")
     p.add_argument("--trial", action="store_true", help="demo：试录，不写进库")
     p.add_argument("--keep-empty", action="store_true", help="register：已有空桌面照片就不重拍")
     p.add_argument("--shots", type=int, help="photo：连着拍几张，每张之间语音提示换位置（默认 1）；wristref：摆几次瓶子（默认 3）")

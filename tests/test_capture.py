@@ -6,6 +6,8 @@
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import numpy as np
 import pytest
@@ -257,6 +259,80 @@ def test_grip_lead_only_lowers_the_gripper_command_and_only_for_teleop(tmp_path)
     r = launch("--fake-grip-stop", "1500", "--grip-lead", "40", "--", "rtleadprobe")
     assert r["asked"] == 2100 and r["written"] == r["read"] + 40
     assert "只能用于 teleop" in launch("--grip-lead", "40", "--", "pick")["error"]
+
+
+@pytest.mark.parametrize("trial", [False, True])
+def test_demo_cli_matches_recorder_signature(rt, monkeypatch, trial):
+    from nexarm_rt import cli
+
+    record = create_autospec(capture.record_demo, return_value={"ok": True})
+    monkeypatch.setattr(capture, "record_demo", record)
+    assert rt("capture", "demo", "--object", "cup", *(["--trial"] if trial else []))["ok"]
+    record.assert_called_once_with(library.scene("desk_v1"), "cup", cli._confirm, trial=trial)
+
+
+def test_demo_yes_applies_only_to_one_command(rt, monkeypatch):
+    from nexarm_rt import cli
+
+    record = create_autospec(capture.record_demo, return_value={"ok": True})
+    monkeypatch.setattr(capture, "record_demo", record)
+    monkeypatch.setattr(cli, "_confirm", lambda _: False)
+    rt("capture", "demo", "--object", "cup", "--yes")
+    assert record.call_args.args[2]("test")
+    rt("capture", "demo", "--object", "cup")
+    assert not record.call_args.args[2]("test")
+
+
+@pytest.mark.parametrize("args", [["--slot", "pad_ll"], ["--trial", "--slot", ""]])
+def test_demo_slot_refused_before_capture(rt, monkeypatch, args):
+    monkeypatch.setattr(capture, "backend", lambda *_: pytest.fail("opened backend"))
+    monkeypatch.setattr(capture, "session", lambda: pytest.fail("created session"))
+    with pytest.raises(SystemExit, match="--slot"):
+        rt("capture", "demo", "--object", "cup", *args)
+
+
+@pytest.mark.parametrize("trial,pad_view", [(False, "park"), (False, "start"), (True, "park")])
+def test_demo_cli_saves_only_compatible_observations(rt, monkeypatch, trial, pad_view):
+    from nexarm_rt import cli
+
+    scene = library.scene("desk_v1")
+    scene["regions"]["pad"]["view_pose"] = pad_view
+    monkeypatch.setattr(library, "scene", lambda _: scene)
+    od = capture._objdir("cup")
+    (od / "appearance.npz").touch()
+    calls = []
+
+    def command(name, **kwargs):
+        calls.append(name)
+        if name == "teleop":
+            Path(kwargs["env"]["AGENT_JOINT_LOG"]).write_text("test log")
+        return dict(ok=True, ended="released", seconds=10)
+
+    def observe(region, objects):
+        calls.append(region + "_photo")
+        return SimpleNamespace(ok=True, detections=[SimpleNamespace(pose_px={"x": 42})])
+
+    backend = SimpleNamespace(arm_state=lambda: dict(ok=True, pose="park"), _cmd=command, observe=observe)
+    monkeypatch.setattr(capture, "backend", lambda _: backend)
+    monkeypatch.setattr(demo, "summarise", lambda _: dict(ok=True, hold_reading=10, hold_command=20,
+                        gripper_open=0, grasp_joints=[], release_joints=[]))
+    monkeypatch.setattr(cli, "_confirm", YES)
+    result = rt("capture", "demo", "--object", "cup", *(["--trial"] if trial else []))
+    assert result["ok"]
+    want_pad = not trial and pad_view == "start"
+    assert calls == ["start_photo", "start", "teleop"] + (["pad_photo"] if want_pad else [])
+    if trial:
+        assert result["trial"] and not (od / "demos").exists() and not (od / "demo.json").exists()
+        assert not (od / "demo.joints.txt").exists()
+        return
+    saved = json.loads((od / "demo.json").read_text())
+    assert saved == json.loads((od / "demos/01.json").read_text())
+    assert saved["located_px"] == {"x": 42}
+    if want_pad:
+        assert saved["placed_px"] == {"x": 42}
+    else:
+        assert "placed_px" not in saved
+        assert saved["pad_skipped"] == result["pad_skipped"] == "view_pose_mismatch"
 
 
 @has_p2
