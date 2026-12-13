@@ -73,6 +73,18 @@ def cycle(io):
             guard(abs(target-q[-1]) <= 20 and abs(previous-q[-1]) <= 20, "tracking")
             values.append(q[-1])
         guard(PERIOD-1e-6 <= io.now()-sent <= .32, "step timing")
+        # Only for the first 10-count step from open. A slow initial response
+        # earns one read-only observation window, never another position write.
+        if last == first[-1] and closing and 8 < abs(values[-1]-target) <= STEP:
+            for _ in range(5):
+                io.sleep(.06)
+                q = read()
+                guard(all(abs(a-b) <= 8 for a, b in zip(hold, q)), "arm drift")
+                guard(previous <= q[-1] <= target+8, "initial direction")
+                values.append(q[-1])
+            guard(io.now()-sent <= .75, "initial timing")
+            guard(all(abs(v-target) <= 8 for v in values[-3:]), "initial residual")
+            guard(max(values[-3:])-min(values[-3:]) <= 5, "unstable")
         guard(abs(values[-1]-target) <= 8, "residual")
         if target >= BASE or target == OPEN:
             # Wait without further commands. The first three reads can be transient.
