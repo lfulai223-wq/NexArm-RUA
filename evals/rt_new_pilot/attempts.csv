@@ -1,0 +1,5 @@
+id,cell,attempt,run_id,pose,physical_ok,orientation_ok,system_verdict,intervention,stopped,elapsed_s,result,reason,evidence
+N01,C,1,,,,,,,,,,,
+N01,D,1,,,,,,,,,,,
+N02,C,1,,,,,,,,,,,
+N02,D,1,,,,,,,,,,,
