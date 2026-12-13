@@ -374,6 +374,12 @@ def test_demo_summary_reads_grasp_hold_and_release(tmp_path):
     assert s["ok"] and s["hold_reading"] == 1500 and s["hold_command"] == 1525 and s["gripper_open"] == 1200
     assert s["grasp_joints"] == grasp and s["release_joints"] == place
 
+    # 停在闭合平台时中断，不能拿最后一帧生成放置姿态。
+    write_log(tmp_path / "interrupted.txt", rows[:-120])
+    interrupted = demo.summarise(tmp_path / "interrupted.txt")
+    assert not interrupted["ok"] and "松手" in interrupted["error"]
+    assert "release_joints" not in interrupted
+
     write_log(tmp_path / "open.txt", [r for r in rows if r[2][5] <= 1201][:200])
     assert "没有合过" in demo.summarise(tmp_path / "open.txt")["error"]
 

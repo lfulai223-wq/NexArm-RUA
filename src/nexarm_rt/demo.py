@@ -45,6 +45,9 @@ def summarise(path) -> dict:
     if not spans:
         return dict(ok=False, error="这条记录里夹爪没有合过", gripper_open=g_open)
     a, b = max(spans, key=lambda s: t[s[1] - 1] - t[s[0]])
+    # N02 中断记录以夹爪停在限位结束，最后一个稳定值不能充当松手。
+    if b == len(g):
+        return dict(ok=False, error="记录在夹爪仍闭合时结束，缺少松手证据", gripper_open=g_open)
     # 夹住的平台：合着的这一段里，夹爪读数停住的那些时刻
     win = max(2, int(round(0.2 / max(float(np.median(np.diff(t))), 1e-3))))
     seg = g[a:b]
