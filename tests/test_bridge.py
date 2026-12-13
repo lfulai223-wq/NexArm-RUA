@@ -271,8 +271,8 @@ def test_a_bridge_command_stops_when_the_process_that_sent_it_dies(tmp_path):
         mark, ready = tmp_path / f"got_sigint_{ignored}", tmp_path / f"ready_{ignored}"
         child = ("import os, sys, time; from nexarm_rt.backends.p2_launch import die_with_parent\n"
                  "assert die_with_parent(os.getppid()) and not die_with_parent(1)\n"
-                 f"open({str(ready)!r}, 'w').close()\n"
-                 "try:\n    time.sleep(30)\n"
+                 f"try:\n    open({str(ready)!r}, 'w').close()\n"
+                 "    time.sleep(30)\n"
                  f"except KeyboardInterrupt:\n    open({str(mark)!r}, 'w').close()\n")
         parent = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(30)"
         p = subprocess.Popen([sys.executable, "-c", parent], env={**os.environ, "PYTHONPATH": str(config.REPO / "src")},
@@ -538,8 +538,8 @@ def test_the_bridge_passes_an_interrupt_on_to_the_launcher_and_waits_for_it(tmp_
     import sys
 
     child = ("import sys, time\nfrom nexarm_rt.backends.p2_launch import die_with_parent\ndie_with_parent()\nn = 0\n"
-             "print('ready', flush=True)\n"
-             "try:\n    time.sleep(30)\nexcept KeyboardInterrupt:\n    n += 1\n"
+             "try:\n    print('ready', flush=True)\n"
+             "    time.sleep(30)\nexcept KeyboardInterrupt:\n    n += 1\n"
              "t = time.time()\nwhile time.time() - t < 1.0:\n    time.sleep(0.05)\n"            # 停在当前读数那一下：第二次 SIGINT 不能打断它
              "print('held', n, flush=True)\n")
     parent = ("import os, signal, subprocess, sys, time\nfrom nexarm_rt import bridge\nassert bridge.die_with_parent()\n"
