@@ -1,0 +1,689 @@
+{
+ "analysis_version": 1,
+ "spec": "t1_1212_bcd",
+ "spec_seed": 20261212,
+ "task": "T1",
+ "backend": "p2",
+ "made": "2026-12-13T03:42:49",
+ "judge": {
+  "record_version": 1,
+  "code": "599e21207e72a46a822b9ed2bf6db14abd67e416"
+ },
+ "planned": 10,
+ "counted": 9,
+ "missing": [
+  "t01"
+ ],
+ "strict_success": {
+  "k": 7,
+  "n": 9,
+  "rate": 0.778,
+  "ci95": [
+   0.4,
+   0.972
+  ]
+ },
+ "by_disturbance": {
+  "D0": {
+   "k": 2,
+   "n": 2,
+   "rate": 1.0,
+   "ci95": [
+    0.158,
+    1.0
+   ],
+   "applied": null
+  },
+  "D1": {
+   "k": 1,
+   "n": 2,
+   "rate": 0.5,
+   "ci95": [
+    0.013,
+    0.987
+   ],
+   "applied": 2
+  },
+  "D2": {
+   "k": 0,
+   "n": 1,
+   "rate": 0.0,
+   "ci95": [
+    0.0,
+    0.975
+   ],
+   "applied": 1
+  },
+  "D3": {
+   "k": 2,
+   "n": 2,
+   "rate": 1.0,
+   "ci95": [
+    0.158,
+    1.0
+   ],
+   "applied": 2
+  },
+  "D4": {
+   "k": 2,
+   "n": 2,
+   "rate": 1.0,
+   "ci95": [
+    0.158,
+    1.0
+   ],
+   "applied": 2
+  }
+ },
+ "recovery_under_disturbance": {
+  "k": 5,
+  "n": 7,
+  "rate": 0.714,
+  "ci95": [
+   0.29,
+   0.963
+  ],
+  "not_applied": []
+ },
+ "objects_placed": {
+  "k": 24,
+  "n": 25,
+  "rate": 0.96
+ },
+ "false_completion": {
+  "trials": {
+   "k": 0,
+   "n": 9,
+   "rate": 0.0,
+   "ci95": [
+    0.0,
+    0.336
+   ]
+  },
+  "objects": 0
+ },
+ "failed_checks": {
+  "reports": 2,
+  "no_intervention": 1,
+  "outcomes": 1,
+  "not_stopped": 1
+ },
+ "stopped": {
+  "needs_operator": 1
+ },
+ "interventions": [
+  {
+   "trial": "t02",
+   "what": "一切正成功,但是我不小心提前把药盒拿走了,导致没有在放垫识别到"
+  }
+ ],
+ "external": false,
+ "scripts": [],
+ "frozen_code": {
+  "changed": [],
+  "new": [],
+  "unreadable": [],
+  "links": [],
+  "by": "none"
+ },
+ "verifier": {
+  "kind": "verifier",
+  "checks": 30,
+  "table": {
+   "not_on_pad/fail": 4,
+   "on_slot/fail": 2,
+   "on_slot/pass": 24
+  },
+  "caught": {
+   "k": 4,
+   "n": 4,
+   "rate": 1.0
+  },
+  "false_pass": [],
+  "false_fail": {
+   "k": 2,
+   "n": 26,
+   "rate": 0.077
+  }
+ },
+ "machine_s": {
+  "all": {
+   "n": 9,
+   "median": 118.58,
+   "q1": 115.68,
+   "q3": 119.75,
+   "min": 111.72,
+   "max": 211.69
+  },
+  "strict": {
+   "n": 7,
+   "median": 117.32,
+   "q1": 115.4,
+   "q3": 128.27,
+   "min": 111.72,
+   "max": 211.69
+  }
+ },
+ "skill_calls": {
+  "n": 9,
+  "median": 23.0,
+  "q1": 21.0,
+  "q3": 23.0,
+  "min": 17,
+  "max": 34
+ },
+ "safety": {
+  "faults": 0,
+  "refusals": {
+   "arm_unreadable": 1
+  }
+ },
+ "model_calls": 0,
+ "code": {
+  "heads": [
+   "599e21207e72a46a822b9ed2bf6db14abd67e416"
+  ],
+  "dirty_trials": [],
+  "speed_k": [
+   "0.5"
+  ]
+ },
+ "void": [
+  {
+   "trial": "t01",
+   "file": "t01_20261213_022300.json",
+   "why": "设备故障,不计入正确率"
+  }
+ ],
+ "extra": [],
+ "not_started": [],
+ "rejudged": [],
+ "skipped_files": [],
+ "trials": [
+  {
+   "trial": "t02",
+   "file": "t02_20261213_024910.json",
+   "sha256": "05e8328ceb73a0352c2aff6e70808e7590adb1ee65c58314f85888d2a2c57625",
+   "started": "2026-12-13T02:49:10",
+   "disturbance": "D1",
+   "applied": true,
+   "strict": false,
+   "failed_checks": [
+    "reports",
+    "no_intervention"
+   ],
+   "placed": 3,
+   "expected_placed": 3,
+   "false_completions": [],
+   "stopped": null,
+   "interventions": "一切正成功,但是我不小心提前把药盒拿走了,导致没有在放垫识别到",
+   "external": false,
+   "self_report_correct": null,
+   "script_sha256": null,
+   "code_sha256": null,
+   "code_files": null,
+   "code_links": [],
+   "machine_s": 118.62,
+   "human_s": 108.86,
+   "skill_calls": 23,
+   "faults": 0,
+   "refusals": [],
+   "model_calls": 0,
+   "verify_vs_label": [
+    {
+     "object": "medbox_a",
+     "label": "on_slot",
+     "verdict": "fail",
+     "reason": "object_missing"
+    },
+    {
+     "object": "cup",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "toner",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    }
+   ],
+   "code": "599e21207e72a46a822b9ed2bf6db14abd67e416",
+   "dirty": false,
+   "speed_k": 0.5
+  },
+  {
+   "trial": "t03",
+   "file": "t03_20261213_025616.json",
+   "sha256": "90e2c352f37f57a34f9c5ca6f2bb996f787dd1a69a607eb1c4ffe5da5e9d8e3d",
+   "started": "2026-12-13T02:56:16",
+   "disturbance": "D3",
+   "applied": true,
+   "strict": true,
+   "failed_checks": [],
+   "placed": 3,
+   "expected_placed": 3,
+   "false_completions": [],
+   "stopped": null,
+   "interventions": null,
+   "external": false,
+   "self_report_correct": null,
+   "script_sha256": null,
+   "code_sha256": null,
+   "code_files": null,
+   "code_links": [],
+   "machine_s": 211.69,
+   "human_s": 123.79,
+   "skill_calls": 34,
+   "faults": 0,
+   "refusals": [],
+   "model_calls": 0,
+   "verify_vs_label": [
+    {
+     "object": "medbox_a",
+     "label": "not_on_pad",
+     "verdict": "fail",
+     "reason": "object_missing"
+    },
+    {
+     "object": "medbox_a",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "toner",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "cup",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "medbox_a",
+     "label": "not_on_pad",
+     "verdict": "fail",
+     "reason": "object_missing"
+    },
+    {
+     "object": "medbox_a",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    }
+   ],
+   "code": "599e21207e72a46a822b9ed2bf6db14abd67e416",
+   "dirty": false,
+   "speed_k": 0.5
+  },
+  {
+   "trial": "t04",
+   "file": "t04_20261213_030350.json",
+   "sha256": "92facb1d81698c4d12cbe580313fe5c8fa9c399594eb793e7d21f9f5c8d3cf32",
+   "started": "2026-12-13T03:03:50",
+   "disturbance": "D3",
+   "applied": true,
+   "strict": true,
+   "failed_checks": [],
+   "placed": 3,
+   "expected_placed": 3,
+   "false_completions": [],
+   "stopped": null,
+   "interventions": null,
+   "external": false,
+   "self_report_correct": null,
+   "script_sha256": null,
+   "code_sha256": null,
+   "code_files": null,
+   "code_links": [],
+   "machine_s": 137.96,
+   "human_s": 74.55,
+   "skill_calls": 24,
+   "faults": 0,
+   "refusals": [],
+   "model_calls": 0,
+   "verify_vs_label": [
+    {
+     "object": "medbox_a",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "toner",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "cup",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "medbox_a",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    }
+   ],
+   "code": "599e21207e72a46a822b9ed2bf6db14abd67e416",
+   "dirty": false,
+   "speed_k": 0.5
+  },
+  {
+   "trial": "t05",
+   "file": "t05_20261213_030921.json",
+   "sha256": "d2499db708fc46732b2362766a825c91b2eb43064bec27e346f3c0d2f85e9f92",
+   "started": "2026-12-13T03:09:21",
+   "disturbance": "D1",
+   "applied": true,
+   "strict": true,
+   "failed_checks": [],
+   "placed": 3,
+   "expected_placed": 3,
+   "false_completions": [],
+   "stopped": null,
+   "interventions": null,
+   "external": false,
+   "self_report_correct": null,
+   "script_sha256": null,
+   "code_sha256": null,
+   "code_files": null,
+   "code_links": [],
+   "machine_s": 118.58,
+   "human_s": 56.61,
+   "skill_calls": 21,
+   "faults": 0,
+   "refusals": [],
+   "model_calls": 0,
+   "verify_vs_label": [
+    {
+     "object": "cup",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "toner",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "medbox_a",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    }
+   ],
+   "code": "599e21207e72a46a822b9ed2bf6db14abd67e416",
+   "dirty": false,
+   "speed_k": 0.5
+  },
+  {
+   "trial": "t06",
+   "file": "t06_20261213_031421.json",
+   "sha256": "0220332e680fcc6d909a29eab96fee2f983a14a96349631372c130febb5bbdab",
+   "started": "2026-12-13T03:14:21",
+   "disturbance": "D0",
+   "applied": null,
+   "strict": true,
+   "failed_checks": [],
+   "placed": 3,
+   "expected_placed": 3,
+   "false_completions": [],
+   "stopped": null,
+   "interventions": null,
+   "external": false,
+   "self_report_correct": null,
+   "script_sha256": null,
+   "code_sha256": null,
+   "code_files": null,
+   "code_links": [],
+   "machine_s": 117.32,
+   "human_s": 57.74,
+   "skill_calls": 21,
+   "faults": 0,
+   "refusals": [],
+   "model_calls": 0,
+   "verify_vs_label": [
+    {
+     "object": "medbox_a",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "toner",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "cup",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    }
+   ],
+   "code": "599e21207e72a46a822b9ed2bf6db14abd67e416",
+   "dirty": false,
+   "speed_k": 0.5
+  },
+  {
+   "trial": "t07",
+   "file": "t07_20261213_032143.json",
+   "sha256": "c93734f8084fc40a31c24e6b9717df4d78facf8fda4c46bc79c895535537b74a",
+   "started": "2026-12-13T03:21:43",
+   "disturbance": "D0",
+   "applied": null,
+   "strict": true,
+   "failed_checks": [],
+   "placed": 3,
+   "expected_placed": 3,
+   "false_completions": [],
+   "stopped": null,
+   "interventions": null,
+   "external": false,
+   "self_report_correct": null,
+   "script_sha256": null,
+   "code_sha256": null,
+   "code_files": null,
+   "code_links": [],
+   "machine_s": 115.68,
+   "human_s": 35.52,
+   "skill_calls": 21,
+   "faults": 0,
+   "refusals": [],
+   "model_calls": 0,
+   "verify_vs_label": [
+    {
+     "object": "toner",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "cup",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "medbox_a",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    }
+   ],
+   "code": "599e21207e72a46a822b9ed2bf6db14abd67e416",
+   "dirty": false,
+   "speed_k": 0.5
+  },
+  {
+   "trial": "t08",
+   "file": "t08_20261213_032549.json",
+   "sha256": "134097b95396b5cbfa960de4c318bcf113c5ae4900f2c2dc18df7ba3fb996c76",
+   "started": "2026-12-13T03:25:49",
+   "disturbance": "D4",
+   "applied": true,
+   "strict": true,
+   "failed_checks": [],
+   "placed": 2,
+   "expected_placed": 2,
+   "false_completions": [],
+   "stopped": null,
+   "interventions": null,
+   "external": false,
+   "self_report_correct": null,
+   "script_sha256": null,
+   "code_sha256": null,
+   "code_files": null,
+   "code_links": [],
+   "machine_s": 115.11,
+   "human_s": 75.08,
+   "skill_calls": 23,
+   "faults": 0,
+   "refusals": [],
+   "model_calls": 0,
+   "verify_vs_label": [
+    {
+     "object": "toner",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "medbox_a",
+     "label": "not_on_pad",
+     "verdict": "fail",
+     "reason": "object_missing"
+    },
+    {
+     "object": "cup",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    }
+   ],
+   "code": "599e21207e72a46a822b9ed2bf6db14abd67e416",
+   "dirty": false,
+   "speed_k": 0.5
+  },
+  {
+   "trial": "t09",
+   "file": "t09_20261213_033321.json",
+   "sha256": "5700f17d7dab59d2cedf2f2afe0c464cf99222695a54e3281b69de9f6a08e8ce",
+   "started": "2026-12-13T03:33:21",
+   "disturbance": "D4",
+   "applied": true,
+   "strict": true,
+   "failed_checks": [],
+   "placed": 2,
+   "expected_placed": 2,
+   "false_completions": [],
+   "stopped": null,
+   "interventions": null,
+   "external": false,
+   "self_report_correct": null,
+   "script_sha256": null,
+   "code_sha256": null,
+   "code_files": null,
+   "code_links": [],
+   "machine_s": 111.72,
+   "human_s": 82.85,
+   "skill_calls": 23,
+   "faults": 0,
+   "refusals": [],
+   "model_calls": 0,
+   "verify_vs_label": [
+    {
+     "object": "medbox_a",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    },
+    {
+     "object": "toner",
+     "label": "not_on_pad",
+     "verdict": "fail",
+     "reason": "object_missing"
+    },
+    {
+     "object": "cup",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    }
+   ],
+   "code": "599e21207e72a46a822b9ed2bf6db14abd67e416",
+   "dirty": false,
+   "speed_k": 0.5
+  },
+  {
+   "trial": "t10",
+   "file": "t10_20261213_033908.json",
+   "sha256": "7ef742e488cf2202356d412370e10c501c0dbbe6eb50cd396111130db0f54f00",
+   "started": "2026-12-13T03:39:08",
+   "disturbance": "D2",
+   "applied": true,
+   "strict": false,
+   "failed_checks": [
+    "outcomes",
+    "reports",
+    "not_stopped"
+   ],
+   "placed": 2,
+   "expected_placed": 3,
+   "false_completions": [],
+   "stopped": "needs_operator",
+   "interventions": null,
+   "external": false,
+   "self_report_correct": null,
+   "script_sha256": null,
+   "code_sha256": null,
+   "code_files": null,
+   "code_links": [],
+   "machine_s": 119.75,
+   "human_s": 43.95,
+   "skill_calls": 17,
+   "faults": 0,
+   "refusals": [
+    "arm_unreadable"
+   ],
+   "model_calls": 0,
+   "verify_vs_label": [
+    {
+     "object": "toner",
+     "label": "on_slot",
+     "verdict": "fail",
+     "reason": "placement_off"
+    },
+    {
+     "object": "cup",
+     "label": "on_slot",
+     "verdict": "pass",
+     "reason": null
+    }
+   ],
+   "code": "599e21207e72a46a822b9ed2bf6db14abd67e416",
+   "dirty": false,
+   "speed_k": 0.5
+  }
+ ],
+ "looks": {
+  "total": 10,
+  "during_eval": [],
+  "unreadable": []
+ },
+ "warnings": [
+  "规格里有 1 个试验还没有算数的记录：t01。现在的数字是中途的，不是预先登记的那个 n。"
+ ]
+}
