@@ -2,13 +2,14 @@ from io import StringIO
 import pytest
 
 import n02_port as port
-from n02_calibration import Abort, cycle, Virtual
+from n02_calibration import Abort, Virtual
+from n02_staged import cycle, HOLD, OBSERVED
 
 
 class Wire(Virtual):
     """Feed framed replies through the project-one parser without opening a port."""
     def __init__(self, protocol):
-        super().__init__()
+        super().__init__(start=(*OBSERVED, 1205))
         self.protocol = protocol
         self.frames = []
         self.reply = b""
@@ -20,7 +21,7 @@ class Wire(Virtual):
         self.frames.append(frame)
         if frame.cmd == 97:
             raw = proto.unpack_positions(frame.args)
-            assert raw[:5] == [1194, 2396, 2455, 2823, 1525]
+            assert raw[:5] == [1194, 2400, 2452, 2823, 1525]
             super().write((*self.q[:5], raw[5]))
         else:
             assert frame.cmd == 96 and not frame.args
@@ -57,9 +58,9 @@ def setup_wire():
 def test_packet_cycle():
     wire, io = setup_wire()
     assert cycle(io)[10] == (2200, 2195, "close")
-    assert len(wire.commands) == 201
+    assert len(wire.commands) == 111
     assert wire.commands[-1][1][-1] == 1198
-    assert len(wire.frames) == 201 + 6 + 201*3 + 22*3
+    assert len(wire.frames) == 111 + 6 + 111 + 22*4
 
 
 def test_reject_extra_commands():
@@ -69,7 +70,7 @@ def test_reject_extra_commands():
             io.port.send(cmd)
     q = io.read()
     with pytest.raises(Abort):
-        io.write((*q[:5], 2200))
+        io.write((*HOLD, 2200))
     wire.blocked = True
     with pytest.raises(Abort):
         io.read()
@@ -95,7 +96,7 @@ def test_stop_before_packet():
     q = io.read()
     wire.blocked = True
     with pytest.raises(Abort):
-        io.write((*q[:5], 1212))
+        io.write((*HOLD, 1225))
     assert not wire.commands
 
 
@@ -104,10 +105,48 @@ def test_stale_and_moved():
     q = io.read()
     wire.sleep(.08)
     with pytest.raises(Abort):
-        io.write((*q[:5], 1212))
+        io.write((*HOLD, 1225))
     assert not wire.commands
     wire, io = setup_wire()
     wire.q = (1204, *wire.q[1:])
     with pytest.raises(Abort):
         cycle(io)
     assert not wire.commands
+
+
+@pytest.mark.parametrize("block", [1400, 2050, 2085, 2110, 2154, 2185])
+def test_staged_obstruction(block):
+    wire, io = setup_wire()
+    wire.stop_at = block
+    with pytest.raises(Abort):
+        cycle(io)
+    assert wire.commands[-1][1][-1] <= block + (18 if block > 2100 else 45)
+    assert max(q[-1] for _, q in wire.commands) == wire.commands[-1][1][-1]
+
+
+def test_staged_reverse_stop():
+    wire, io = setup_wire()
+    def blocked():
+        return len(wire.commands) > 55 and wire.commands[-1][1][-1] == 2170
+    io.stopped = blocked
+    with pytest.raises(Abort):
+        cycle(io)
+    assert wire.commands[-1][1][-1] == 2170
+
+
+def test_staged_lag_and_hold():
+    class Slow(Virtual):
+        def write(self, q):
+            self.old = self.q
+            super().write(q)
+            self.late = True
+
+        def read(self):
+            if getattr(self, "late", False):
+                self.late = False
+                return self.old
+            return self.q
+    io = Slow(start=(*OBSERVED, 1205))
+    assert cycle(io)[-1][-1] == "open"
+    assert all(q[:5] == HOLD for _, q in io.commands)
+    assert [q[-1] for _,q in io.commands][44:55] == list(range(2100,2201,10))
