@@ -353,11 +353,13 @@ class P2Backend(Backend):
             return dict(ok=False, code="empty_photo_stale", error=stale)
         from ..register import padded_box       # 只在找新物体时才需要 OpenCV
 
-        roi = padded_box(self.scene["regions"][region]["bounds_px"])
+        bounds = self.scene["regions"][region]["bounds_px"]
+        roi = padded_box(bounds)
         others = [str(p) for p in sorted((config.lib_dir() / "objects").glob("*/appearance.npz")) if p.parent.name != oid]
         # 支架相机竖直线的消失点（场景库 cameras.stand.vertical_vp_px）：认立着的瓶子按它在画面里的位置算"竖直"（2026-12-12 加）
         vp = ((self.scene.get("cameras") or {}).get("stand") or {}).get("vertical_vp_px")
-        tail = ("0" if whole_only else "1", json.dumps(vp)) if vp else (("0",) if whole_only else ())
+        # bounds：启动器只在区域范围里挑（和下面 observe 的 outside_region 同一个判断），范围外的块不会挡掉后面几步退路（2026-12-13 复查后加）
+        tail = ("0" if whole_only else "1", json.dumps(vp) if vp else "", json.dumps(bounds))
         return self._cmd("rtlocate", odir / "appearance.npz", empty, json.dumps(roi), region, json.dumps(others), *tail)
 
     @staticmethod

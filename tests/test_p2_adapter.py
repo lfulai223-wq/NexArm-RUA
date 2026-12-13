@@ -638,14 +638,16 @@ def test_launcher_reads_upright_by_the_scene_vanishing_point(rt, monkeypatch, te
 
     _vertical_along(sandbox, seen)
     row = located()
-    assert len(row["words"]) == 8 and row["result"]["found"], row
+    assert len(row["words"]) == 9 and row["result"]["found"], row
+    # 最后一个是区域范围（2026-12-13 复查后加：启动器只在范围里挑）
+    assert json.loads(row["words"][8]) == yaml.safe_load((sandbox / "lib/scenes/desk_v1/scene.yaml").read_text())["regions"]["start"]["bounds_px"], row["words"]
     assert (row["result"]["pose"], row["result"]["pose_rivals"]) == ("upright", ["lying"]), row["result"]
     sc = sandbox / "lib/scenes/desk_v1/scene.yaml"
     s = yaml.safe_load(sc.read_text())
     del s["cameras"]["stand"]["vertical_vp_px"]
     sc.write_text(yaml.safe_dump(s, allow_unicode=True, sort_keys=False))
     row = located()
-    assert len(row["words"]) == 6 and row["result"]["found"] and row["result"]["pose"] == "lying", row      # 不带消失点：照旧用登记照片的方向
+    assert len(row["words"]) == 9 and row["words"][7] == "" and row["result"]["found"] and row["result"]["pose"] == "lying", row   # 不带消失点：照旧用登记照片的方向
 
 
 def test_an_empty_upright_grasp_closes_again_at_the_hover_without_going_lower(rt, monkeypatch, testbox, sandbox):

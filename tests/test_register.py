@@ -128,3 +128,125 @@ def test_area_must_fit_the_pose_it_was_read_as():
     assert m["pose"] == "upright" and not m["pose_rivals"] and m["size_ok"] and not m["pose_size_ok"] and not m["match"]
     lo, hi = register.pose_area_range(app, "upright", "start")
     assert lo < up["area"] < hi and register.pose_area_range(app, "upright", "nowhere") is None      # 没有这个区域的照片：不查
+
+
+# ---- 细长物体被做差切成几段（2026-12-13 筷子，见 register.merge_collinear）----
+WOOD = (60, 110, 170)
+
+
+def _stick(img, center, length, angle, gap=0, gap_at=0.6, offset=0.0, bend=0.0):
+    """画一根 length × 7 的"筷子"。gap > 0：在 gap_at 处留一截桌面色（做差看不出来），切成两段；
+    offset：第二段沿法向平移这么多像素；bend：第二段多转这么多度。"""
+    u = np.array([np.cos(np.radians(angle)), np.sin(np.radians(angle))])
+    n = np.array([-u[1], u[0]])
+    c = np.asarray(center, float)
+    if not gap:
+        return put(img, tuple(c), (length, 7), angle, WOOD)
+    l1 = length * gap_at - gap / 2
+    l2 = length - l1 - gap
+    a = c - u * length / 2 + u * l1 / 2
+    b = c + u * length / 2 - u * l2 / 2 + n * offset
+    return put(put(img, tuple(a), (l1, 7), angle, WOOD), tuple(b), (l2, 7), angle + bend, WOOD)
+
+
+def _stick_app(empty):
+    reg = [register.candidates(_stick(empty, (220 + 60 * k, 160 + 20 * k), 190, -15 + 10 * k), empty)[0] for k in range(3)]
+    return register.build_appearance(reg)
+
+
+def test_a_thin_object_split_in_two_is_put_back_together():
+    empty = table()
+    app = _stick_app(empty)
+    assert register.is_thin(app)
+    scene = _stick(empty, (320, 240), 190, -13, gap=25)
+    assert len(register.candidates(scene, empty)) == 2 and register.locate(scene, empty, app, split=False) is None
+    got = register.locate(scene, empty, app)
+    assert got is not None and got.get("merged") == 2
+    assert abs(got["center"][0] - 320) < 4 and abs(got["center"][1] - 240) < 4 and abs(got["angle"] + 13) < 3
+    assert abs(got["length"] - 190) < 6 and got["width"] < 12
+
+
+def test_pieces_that_are_not_on_one_line_are_not_merged():
+    empty = table()
+    app = _stick_app(empty)
+    for kw in (dict(offset=10), dict(bend=25), dict(gap=80)):                 # 错开一根筷子宽、拐弯、隔得太远
+        scene = _stick(empty, (320, 240), 190, -13, **{"gap": 25, **kw})
+        assert register.merge_collinear(register.candidates(scene, empty)) == [], kw
+        assert register.locate(scene, empty, app) is None, kw
+
+
+def test_only_thin_registered_objects_get_merged():
+    empty = table()
+    reg = [register.candidates(put(empty, (200 + 60 * k, 150 + 30 * k), (90, 30), 40 * k, BLUE), empty)[0] for k in range(3)]
+    app = register.build_appearance(reg)
+    assert not register.is_thin(app)
+    two = put(put(empty, (280, 200), (45, 30), 0, BLUE), (345, 200), (45, 30), 0, BLUE)   # 一个方块被切成两半：不拼
+    assert register.locate(two, empty, app) is None
+    assert register.merge_collinear(register.candidates(two, empty)) == []           # 粗的块根本不参加
+
+
+def _thin_line(img, center, length, angle, px=2, color=WOOD):
+    u = np.array([np.cos(np.radians(angle)), np.sin(np.radians(angle))]) * length / 2
+    c = np.asarray(center, float)
+    out = img.copy()
+    cv2.line(out, tuple(int(v) for v in c - u), tuple(int(v) for v in c + u), color, px, cv2.LINE_AA)
+    return out
+
+
+def test_a_thin_object_seen_as_a_hairline_is_found_without_the_opening():
+    """2026-12-13 21:31 真机：筷子斜着摆，做差只剩 1–3 px 宽的线，5×5 开运算把它整条抹掉，两次都没找到。"""
+    empty = table()
+    app = _stick_app(empty)
+    scene = _thin_line(empty, (330, 235), 178, 54)
+    assert register.candidates(scene, empty) == []                              # 原来的做差：什么都没有
+    got = register.locate(scene, empty, app)
+    assert got is not None and got.get("thin")
+    assert abs(got["center"][0] - 330) < 3 and abs(got["center"][1] - 235) < 3 and abs(got["angle"] - 54) < 3
+    assert register.locate(scene, empty, app, split=False) is None                  # 放完复查（只认整块）不走细线退路：宁可漏，不让队列再去抓一次
+    # 颜色不对、太短、或者登记的不是细长物体：都不认
+    assert register.locate(_thin_line(empty, (330, 235), 178, 54, color=(200, 60, 40)), empty, app) is None
+    assert register.locate(_thin_line(empty, (330, 235), 40, 54), empty, app) is None
+    box = register.build_appearance([register.candidates(put(empty, (200 + 60 * k, 150 + 30 * k), (90, 30), 40 * k, WOOD), empty)[0] for k in range(3)])
+    assert register.locate(scene, empty, box) is None
+
+
+def _inside(x0, x1, y0, y1):
+    """测试用的区域范围（相机像素就是基准像素）：和 register.in_bounds 同一个判断。"""
+    return lambda c, margin: register.in_bounds(c, dict(x=[x0, x1], y=[y0, y1]), margin)
+
+
+def test_a_match_outside_the_region_does_not_hide_a_hairline_inside_it():
+    """2026-12-13 复查：垫子边那一条（整块、在区域外）先被挑中，后面的细线退路就不跑了，斜着的筷子照样 not_found。"""
+    empty = table()
+    app = _stick_app(empty)
+    scene = _stick(_thin_line(empty, (330, 235), 178, 54), (330, 110), 150, 3)         # 区域外一整根（做差看得见的粗线）+ 区域里一根细线
+    inside = _inside(236, 379, 143, 266)
+    assert register.locate(scene, empty, app)["center"][1] < 120                       # 不给范围：挑中区域外那根，细线退路没跑
+    got = register.locate(scene, empty, app, inside=inside)
+    assert got is not None and got.get("thin") and abs(got["center"][1] - 235) < 3
+
+
+def test_the_hairline_fallback_wants_its_centre_inside_the_region_proper():
+    """细线中心落在区域外扩的那 10 px 里不算（复查：垫子边挪几个像素就落在这一圈）；整块照旧按外扩算。"""
+    empty = table()
+    app = _stick_app(empty)
+    hair = _thin_line(empty, (330, 137), 178, 54)                                      # 中心 y = 137：在 143 往外 10 px 以内
+    assert register.locate(hair, empty, app, inside=_inside(236, 379, 143, 266)) is None
+    assert register.locate(hair, empty, app, inside=_inside(236, 379, 130, 266)) is not None
+    whole = _stick(empty, (330, 137), 190, 5)
+    assert register.locate(whole, empty, app, inside=_inside(236, 379, 143, 266)) is not None
+
+
+def test_merging_a_dashed_row_stays_cheap():
+    """复查：一排虚线似的短段，组合数随段数指数增长（16 段 6724 组）。只看最长的几段。"""
+    import time
+
+    empty = table()
+    img = empty
+    for k in range(16):
+        img = put(img, (60 + 32 * k, 200), (22, 9), 0, WOOD)
+    cands = register.candidates(img, empty)
+    assert len(cands) >= 12
+    t = time.time()
+    register.merge_collinear(cands)
+    assert time.time() - t < 0.5
