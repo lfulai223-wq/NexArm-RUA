@@ -10,7 +10,8 @@ import sys
 import time
 
 from nexarm_rt import config, bridge
-from n02_calibration import cycle, guard, plan, Virtual
+from n02_calibration import guard, Virtual
+from n02_staged import HOLD, OBSERVED, LAST, cycle, plan
 
 
 def driver():
@@ -45,18 +46,18 @@ class Monitor:
         self.last_read = self.now()
         self.record("read", q)
         if self.origin is None:
-            guard(len(q) == 6 and all(abs(x-y) <= 6 for x, y in
-                  zip(q[:5], (1194, 1674, 2455, 2823, 1525))), "changed since observation")
+            guard(len(q) == 6 and all(abs(x-y) <= 2 for x, y in
+                  zip(q[:5], OBSERVED)), "changed since observation")
             self.origin = q
             self.expected = plan(q[-1])
         return q
 
     def write(self, q):
-        guard(q[:5] == self.origin[:5] and q[-1] == next(self.expected, None), "off plan")
+        guard(q[:5] == HOLD and q[-1] == next(self.expected, None), "off plan")
         self.record("intent", q)
         now = self.now()
         guard(0 <= now-self.last_read <= .05, "stale read")
-        guard(self.last is None or .149 <= now-self.last <= .75, "write timing")
+        guard(self.last is None or .059 <= now-self.last <= .75, "write timing")
         guard(not self.stopped(), "stop")
         self.port.write_positions(q)
         self.last = now
@@ -97,7 +98,13 @@ def live():
 
     with exclusive(config.runs_dir()):
         guard(not blocked(), "stop, session or device")
-        dest = config.runs_dir() / "n02_travel_20261213" / f"cycle_{time.time_ns()}.jsonl"
+        root = config.runs_dir() / "n02_travel_20261213"
+        source = root / f"cycle_{LAST}.jsonl"
+        guard(max(root.glob("cycle_*.jsonl")) == source, "superseded trial")
+        rows = [json.loads(line) for line in source.read_text().splitlines()]
+        guard([q for _, action, q in rows if action == "sent"] == [[*HOLD, 1215]], "prior hold")
+        guard((config.runs_dir()/"arm_hold.json").stat().st_mtime_ns < LAST, "changed hold")
+        dest = root / f"cycle_{time.time_ns()}.jsonl"
         print(dest, flush=True)
         with dest.open("x") as log, guarded_driver(base, protocol, blocked)(path) as port:
             guard(port._shoulder_c == 4070, "shoulder")
@@ -118,4 +125,4 @@ if __name__ == "__main__":
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--supervised-empty-2200", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(cycle(Virtual()) if args.dry_run else live()))
+    print(json.dumps(cycle(Virtual(start=(*OBSERVED, 1205))) if args.dry_run else live()))
