@@ -48,7 +48,10 @@ shape:
   yaw_free: true
 
 poses:
-  upright: {}
+  upright:
+    # 瞄轮廓中心，再沿合爪方向（垂直于轮廓朝向）抵消项目二手教表的开环落点误差（场景库 landing_field.json；|L·n| ≥ 8 px 才修，B、C 格不动）。
+    # 2026-12-12 加：D 格立着的杯子第一下没夹住，见 docs/roadmap.md 2026-12-12 的落点修正一节。真机验收没过就把这一行去掉（瓶子那边一起去掉）
+    aim_correct: landing_field
   lying:
     grasp:
       mode: guarded

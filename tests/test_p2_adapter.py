@@ -1915,3 +1915,205 @@ def test_near_park_tells_the_truth_when_the_read_back_disagrees_or_fails():
     rtnearpark(robot, "move", seen)
     r = rec["out"][-1]
     assert r["ok"] and r["joints"] == close and r["park_distance"] == 2 and rec["saved"] == [{"phase": "park"}], r
+
+
+# ---- 落点修正（2026-12-12）：立着的瓶子、杯子沿合爪方向抵消项目二手教表的开环落点误差 ----
+LANDING_FIELD = config.REPO / "libraries/scenes/desk_v1/landing_field.json"
+# 立着的瓶子在启动器上的开关（物体库 toner 的数）：抬高悬停再加 1.0 个 UP、手腕 底座 − 94、示范高度、合到示范指令
+BOTTLE_FLAGS = ("--hover-high", "--hover-extra=1.0", "--wrist-rel", "-94", "--grasp-k", "1.77", "--grip-cap", "2074", "--fake-grip-stop", "1900")
+
+
+def _fake_state(out: Path) -> dict:
+    return json.loads((out / "agent_runs/state.json").read_text()) if (out / "agent_runs/state.json").exists() else {}
+
+
+def _fake_pose(out: Path) -> list[int]:
+    return json.loads((out / "fake_pose.json").read_text())
+
+
+@pytest.mark.parametrize("aim", [(246.1, 240.1), (247.1, 230.1), (244.8, 244.8)])
+def test_landing_shift_becomes_the_offset_that_hover_descend_pick_and_carry_use(tmp_path, aim):
+    """D 格（12-12 两次没夹住的瓶子瞄的点、D 格中心）：rtaim 带上场以后修正量存成项目二的 offset，center_ref 还是瞄的点；
+    hover 的目标 = 瞄的点 + 修正量；descend、pick 走到的关节和"直接瞄修正后的点、不带场"一模一样，和"瞄原来的点"不一样；carry 照常走。
+    抬高悬停（+1.0 UP）的肩关节在修正后的点上仍在 2080 以内。"""
+    x, y = (str(v) for v in aim)
+    code, res = launch(tmp_path / "a", "rtaim", x, y, "60", str(LANDING_FIELD), flags=BOTTLE_FLAGS)
+    corr = res["correction"]
+    assert res["ok"] and res["target_ref"] == list(aim) and corr["applied"] and not corr["clipped"], res
+    assert corr["by"] == "wrist_rel" and abs(corr["closing_deg"] - 31.0) <= 1.0 and 15 < corr["shift_px"] < 18, corr
+    shift = np.array(corr["shift"])
+    q = np.array(aim) + shift
+    assert res["command_ref"] == [round(float(v), 2) for v in q]
+    st = _fake_state(tmp_path / "a")
+    assert st["target"]["center_ref"] == list(aim) and np.allclose(st["offset"], shift), st
+
+    def walk(out, *words):
+        h = launch(out, "hover", flags=BOTTLE_FLAGS)[1]
+        assert h["ok"], h
+        d = launch(out, "descend", flags=BOTTLE_FLAGS)[1]
+        assert d["ok"], d
+        at_grasp = _fake_pose(out)[:5]
+        assert launch(out, "hover", flags=BOTTLE_FLAGS)[1]["ok"]
+        p = launch(out, "pick", flags=BOTTLE_FLAGS)[1]
+        assert p["ok"], p
+        return h, at_grasp, _fake_pose(out)[:5]
+
+    hov, grasp_a, pick_a = walk(tmp_path / "a")
+    assert np.allclose(hov["target_ref"], q, atol=0.051), (hov["target_ref"], q)
+    assert np.allclose(_fake_state(tmp_path / "a")["offset"], shift)                         # pick 之后 offset 还在：carry 从这里算
+    carry = launch(tmp_path / "a", "carry", "--to", "pad", flags=BOTTLE_FLAGS)[1]
+    assert carry["ok"], carry
+    # 不带场、直接瞄修正后的点：一模一样
+    assert launch(tmp_path / "b", "rtaim", f"{q[0]:.4f}", f"{q[1]:.4f}", "60", flags=BOTTLE_FLAGS)[1]["ok"]
+    hov_b, grasp_b, pick_b = walk(tmp_path / "b")
+    assert hov_b["joints"][:5] == hov["joints"][:5] and grasp_b == grasp_a and pick_b == pick_a
+    # 不带场、瞄原来的点：不一样
+    assert launch(tmp_path / "c", "rtaim", x, y, "60", flags=BOTTLE_FLAGS)[1]["ok"]
+    hov_c, grasp_c, _ = walk(tmp_path / "c")
+    assert grasp_c != grasp_a and hov_c["target_ref"] == list(aim)
+    # 抬高悬停的肩关节（关节 2）：修正后仍在限位 2080 以内（项目二的 LIMITS；超了启动器在 hover 时拒绝，不夹紧）
+    print(f"aim {aim}: shift {corr['shift']} |{corr['shift_px']}| raised-hover shoulder corrected {hov['joints'][1]} / uncorrected {hov_c['joints'][1]}")
+    assert hov["joints"][1] <= 2080 and hov_c["joints"][1] <= 2080
+
+
+def test_landing_field_refuses_when_stale_broken_or_off_the_map_and_never_falls_back(tmp_path):
+    """场是按另一版项目二手教表拟合的（哈希对不上）：拒绝，code landing_field_stale；场写错了、读不出来：landing_field_bad。
+    修正后的点不在手教覆盖范围里：拒绝（不退回不修的点），修正记录照样给出。都不写项目二的目标。"""
+    F = json.loads(LANDING_FIELD.read_text())
+    out = tmp_path / "out"
+
+    def aim(field, x="246.1", y="240.1"):
+        return launch(out, "rtaim", x, y, "60", str(field), flags=("--wrist-rel", "-94"))[1]
+
+    for name in ("agent/grasp_map.py", "agent/calibration/teach_points.jsonl"):
+        stale = tmp_path / "stale.json"
+        stale.write_text(json.dumps(dict(F, p2_sha256={**F["p2_sha256"], name: "0" * 64})))
+        r = aim(stale)
+        assert not r["ok"] and r["refused"] == "landing_field_stale" and name in r["error"], r
+    for bad in (dict(F, iterations=0), {k: v for k, v in F.items() if k != "wx"}):
+        (tmp_path / "bad.json").write_text(json.dumps(bad))
+        r = aim(tmp_path / "bad.json")
+        assert not r["ok"] and r["refused"] == "landing_field_bad", r
+    (tmp_path / "bad.json").write_text("{not json")
+    assert aim(tmp_path / "bad.json")["refused"] == "landing_field_bad"
+    assert aim(tmp_path / "missing.json")["refused"] == "landing_field_bad"
+    assert "target" not in _fake_state(out)
+    # 覆盖范围的左下角（项目二 inside() 外扩 10 px 以内）：不带场能瞄，带场修完出了范围就拒绝
+    pts = [json.loads(line) for line in (ROOT / "agent/calibration/teach_points.jsonl").read_text().splitlines()]
+    X = np.array([p["box"]["center_ref"] for p in pts])
+    x, y = f"{X[:, 0].min() - 9:.1f}", f"{X[:, 1].max() + 9:.1f}"
+    r = aim(LANDING_FIELD, x, y)
+    assert not r["ok"] and "修正后的点不在手教覆盖的范围里" in r["error"] and r["correction"]["applied"], r
+    assert "target" not in _fake_state(out)
+    assert launch(out, "rtaim", x, y, "60", flags=("--wrist-rel", "-94"))[1]["ok"]
+
+
+def _opt_in_box(sandbox, testbox, upright: dict, L=None):
+    """测试盒当成立着的物体，只有立着这一种摆法（不然认姿态拿不准时会换成躺着的往下探）。
+    L：把沙盒场景库的场换成处处一样的 (Lx, Ly)（哈希照抄，不算过期），让修正一定发生。"""
+    import yaml
+
+    od = _upright_wrist_box(sandbox, testbox)
+    y = yaml.safe_load(od.read_text())
+    y["poses"] = {"upright": upright}
+    od.write_text(yaml.safe_dump(y, allow_unicode=True, sort_keys=False))
+    f = sandbox / "lib/scenes/desk_v1/landing_field.json"
+    if L is not None:
+        F = json.loads(f.read_text())
+        f.write_text(json.dumps(dict(F, wx=[float(L[0]), 0.0, 0.0], wy=[float(L[1]), 0.0, 0.0])))
+    return f
+
+
+def _pick_run(rt, steps=3):
+    """跑 testbox_to_pad 的前几步。返回 rt run next 的结果、发给项目二的命令、adapter.json、定位记录，和 pick（没走到 pick 时是 locate）的结果。"""
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    outs = [rt("run", "next") for _ in range(steps)]
+    run_dir = RunLog.current().dir
+    rows, sent = p2_words(run_dir)
+    ad = json.loads((run_dir / "p2/adapter.json").read_text()) if (run_dir / "p2/adapter.json").exists() else {}
+    obs = [json.loads(line) for line in (run_dir / "observations.jsonl").read_text().splitlines()] if (run_dir / "observations.jsonl").exists() else []
+    ev = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
+    res = next((e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "pick"), None)
+    if res is None:          # 没走到 pick：给定位那一步的结果（看拒绝的原因）
+        res = next((e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "locate"), None)
+    return outs, rows, sent, ad, obs, res
+
+
+def test_an_opted_in_upright_object_is_aimed_through_the_landing_field(rt, monkeypatch, testbox, sandbox):
+    """立着的杯子那样（瞄轮廓中心、按轮廓朝向转手腕，aim_correct: landing_field）：定位以后 rtaim 带上场景库的场，
+    修正量沿合爪方向 (−sin a, cos a)，hover 去 瞄的点 + 修正量；修正记录进 aim_used、定位结果的 extra、pick 的结果。"""
+    field = _opt_in_box(sandbox, testbox, {"aim_correct": "landing_field"}, L=(0.0, -15.0))
+    monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1800")
+    outs, rows, sent, ad, obs, pick = _pick_run(rt)
+    assert outs[2]["result"]["status"] == "succeeded", (outs[2]["result"], sent)
+    assert sent[:3] == ["rtlocate", "rtaim", "hover"], sent
+    loc = next(r["result"] for r in rows if r["words"][0] == "rtlocate")
+    aim = next(r for r in rows if r["words"][0] == "rtaim")
+    c, a = loc["center_ref"], float(aim["words"][3])
+    assert [float(v) for v in aim["words"][1:3]] == c and aim["words"][4] == str(field), aim["words"]
+    corr = aim["result"]["correction"]
+    n = np.array([-np.sin(np.radians(a)), np.cos(np.radians(a))])
+    assert corr["by"] == "angle" and corr["applied"] and np.allclose(corr["shift"], 15.0 * np.cos(np.radians(a)) * n, atol=0.02), (corr, a)
+    hover = next(r["result"] for r in rows if r["words"][0] == "hover")
+    assert np.allclose(hover["target_ref"], np.add(c, corr["shift"]), atol=0.051), (hover["target_ref"], c, corr)
+    assert ad["aim_used"] == {"at": "center", "k": 0.0, "ref": c, "ok": True, "error": None, "correction": corr}, ad["aim_used"]
+    assert obs[-1]["extra"]["aim"] == ad["aim_used"] and pick["detail"]["aim"] == ad["aim_used"]
+    assert np.allclose(json.loads((RunLog.current().dir / "p2/agent_runs/state.json").read_text())["offset"], corr["shift"])
+    rt("run", "stop")
+
+    # 立着的瓶子那样（瞄中心和瓶底点的正中间、手腕固定 底座 − 94）：合爪方向由 wrist_rel 定。场换回真的：这里 |L·n| 不到 8，不挪
+    import shutil
+
+    shutil.copy(LANDING_FIELD, field)
+    _opt_in_box(sandbox, testbox, {"hover": "high", "grasp": {"k_up": 1.0}, "grip": {"mode": "width", "cap": 1840, "judge": "lead"}, "aim": 0.5,
+                                   "aim_correct": "landing_field",
+                                   "align": {"mode": "wrist_ref", "act": False, "wrist_rel": -94, "tol_ref_px": 2, "step_max_ref_px": 12,
+                                             "total_max_ref_px": 20, "calls_max": 4, "min_score": 0.7}})
+    outs, rows, sent, ad, _, _ = _pick_run(rt)
+    assert outs[2]["result"]["status"] == "succeeded", outs[2]
+    loc = next(r["result"] for r in rows if r["words"][0] == "rtlocate")
+    mid = [round(loc["center_ref"][j] + 0.5 * (loc["base_ref"][j] - loc["center_ref"][j]), 1) for j in range(2)]
+    corr = ad["aim_used"]["correction"]
+    assert ad["aim_used"]["at"] == "between" and ad["aim_used"]["ref"] == mid and corr["by"] == "wrist_rel", ad["aim_used"]
+    assert abs(corr["closing_deg"] - 31.0) <= 1.0 and corr["applied"] is False and corr["shift"] == [0.0, 0.0] and abs(corr["e"]) < 8, corr
+    assert next(r["result"] for r in rows if r["words"][0] == "hover")["target_ref"] == mid
+    rt("run", "stop")
+
+
+def test_aim_correct_refuses_unknown_values_a_missing_or_stale_field_and_project_two_objects(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """写错的值、场景库没有场、场过期（项目二手教表改过）：定位就报 unsupported_object，机械臂不动，不退回不修的点。
+    项目二自己检测的药盒走 look：从来不发 rtaim；物体库给它写了 aim_correct 也拒绝（它有自己的 hover_bias 和对正）。"""
+    from nexarm_rt import library
+    from nexarm_rt.backends.p2 import P2Backend
+
+    field = _opt_in_box(sandbox, testbox, {"aim_correct": "landing_fields"})
+    outs, rows, sent, ad, obs, loc = _pick_run(rt, 2)
+    assert loc["reason"] == "unsupported_object" and "aim_correct" in loc["detail"]["error"], loc
+    assert "rtaim" not in sent and "hover" not in sent, sent
+    rt("run", "stop")
+
+    _opt_in_box(sandbox, testbox, {"aim_correct": "landing_field"})
+    keep = field.read_text()
+    field.unlink()
+    outs, rows, sent, ad, obs, loc = _pick_run(rt, 2)
+    assert loc["reason"] == "unsupported_object" and loc["detail"]["code"] == "landing_field_missing", loc
+    assert "rtaim" not in sent and "hover" not in sent, sent
+    rt("run", "stop")
+
+    F = json.loads(keep)
+    field.write_text(json.dumps(dict(F, p2_sha256={**F["p2_sha256"], "agent/calibration/teach_points.jsonl": "0" * 64})))
+    outs, rows, sent, ad, obs, loc = _pick_run(rt, 2)
+    assert loc["reason"] == "unsupported_object" and loc["detail"]["code"] == "landing_field_stale", loc
+    assert "hover" not in sent and ad["aim_used"]["refused"] == "landing_field_stale", (sent, ad["aim_used"])
+    rt("run", "stop")
+
+    # 药盒（项目二的 look）：不发 rtaim；物体库硬写上 aim_correct 也只是拒绝，不发场
+    monkeypatch.setenv("RT_P2_FAKE_FRONT", str(FRONT))
+    be = P2Backend(tmp_path / "m", library.scene("desk_v1"), fake=True)
+    assert be.observe("start", ["medbox_a"]).ok
+    mb = sandbox / "lib/objects/medbox_a/object.yaml"
+    mb.write_text(mb.read_text() + "aim_correct: landing_field\n")
+    ob = be.observe("start", ["medbox_a"])
+    assert not ob.ok and ob.error == "unsupported_object" and "aim_correct" in ob.detail["error"], ob
+    words = [json.loads(line)["words"] for line in (be.out / "commands.jsonl").read_text().splitlines()]
+    assert [w[0] for w in words] == ["look", "look"], words
