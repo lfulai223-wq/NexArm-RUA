@@ -1,0 +1,1 @@
+session,hardware_id,object_id,pose,contact_band,contents,fill_fraction,seal_observed,phase,direction,timestamp,leader_6,requested_6,sent_6,feedback_6,gap_mm,gap_uncertainty_mm,wrist_frame,width_px,view_registered,occluded,force_N,force_source,slip_observed,damage_observed,notes
