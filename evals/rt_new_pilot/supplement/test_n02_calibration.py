@@ -95,3 +95,35 @@ def test_lag_then_settle():
     io = Lag()
     assert cycle(io)[-1][-1] == "open"
     assert 38 < io.now() < 40
+
+
+class LateStart(Virtual):
+    # First three readings are from the aborted run. The later timing is synthetic.
+    delayed = (1202, 1202, 1205, 1205, 1205)
+
+    def read(self):
+        if len(self.commands) == 1:
+            return (1194, 1670, 2451, 2823, 1525, next(self.first_reads))
+        return self.q
+
+    def write(self, q):
+        if not self.commands:
+            self.first_reads = iter((1202, 1202, 1202, *self.delayed))
+        super().write(q)
+
+
+def test_delayed_open_start():
+    io = LateStart()
+    assert cycle(io)[-1][-1] == "open"
+    assert len(io.commands) == 201
+    assert io.commands[1][0] - io.commands[0][0] >= .44
+
+
+@pytest.mark.parametrize("tail", [(1202,)*5, (1201,)*5, (1205,1205,1205,1215,1205),
+                                  (1202,1202,1202,1205,1205)])
+def test_first_step_no_extra_writes(tail):
+    io = LateStart()
+    io.delayed = tail
+    with pytest.raises(Abort):
+        cycle(io)
+    assert len(io.commands) == 1
