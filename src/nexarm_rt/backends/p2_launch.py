@@ -287,10 +287,11 @@ def rtstate(robot) -> None:
 
 
 def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: str = "", rivals_json: str = "[]", split: str = "1",
-             vp_json: str = "") -> None:
+             vp_json: str = "", bounds_json: str = "") -> None:
     """支架相机找一个登记过的新物体（不是药盒）：和空桌面做差，按登记的外观挑出它，设成项目二 hover / pick 的目标。
 
     vp_json：场景库里支架相机竖直线的消失点（基准画面像素，JSON 的 [x, y]），换算成这张照片的相机像素交给 register 认"立着"。空的就不用。
+    bounds_json：这个区域的 bounds_px（基准画面像素）。给了就只在范围里挑（中心换算成基准画面像素再比，和适配器报 outside_region 同一个判断）。
 
     相机对齐、相机有没有被碰、可达范围都用项目二自己的函数，和它的 look 一致；只有"哪一块是物体"换成 nexarm_rt.register。
     抓取高度用的还是项目二为药盒手教的那一层，所以只适用于高度相近的物体。
@@ -316,7 +317,9 @@ def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: 
     rivals = [dict(np.load(p)) for p in json.loads(rivals_json)]
     # split="0"：只认整块（放完复查用，见 register.locate）
     vp = vision.apply(inv, np.array(json.loads(vp_json), float)) if vp_json else None
-    got = register.locate(small, cv2.imread(empty), app, roi, rivals=rivals, region=region or None, split=split != "0", vp=vp)
+    bounds = json.loads(bounds_json) if bounds_json else None
+    inside = (lambda c, margin: register.in_bounds(vision.apply(A, np.array(c, float)), bounds, margin)) if bounds else None
+    got = register.locate(small, cv2.imread(empty), app, roi, rivals=rivals, region=region or None, split=split != "0", vp=vp, inside=inside)
     raw = robot.save_img(small, "locate_raw")          # 没画线的原图：以后离线查认错的问题要用
     over = small.copy()
     cv2.polylines(over, [roi.astype(np.int32)], True, (255, 0, 255), 1)
@@ -338,6 +341,7 @@ def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: 
     robot.out(ok=True, found=True, center_ref=[round(float(c[0]), 1), round(float(c[1]), 1)], angle_deg=round(ang, 1), reachable=reach,
               hist_score=got["hist_score"], length=round(got["length"], 1), width=round(got["width"], 1),
               pose=got.get("pose"), pose_photo=got.get("pose_photo"), pose_rivals=got.get("pose_rivals", []), split=bool(got.get("split")),
+              **({"merged": int(got["merged"])} if got.get("merged") else {}), **({"thin": True} if got.get("thin") else {}),
               align_source=source, method="register_diff", camera_check=check, image=img, raw=raw, base_ref=base_ref)
 
 
@@ -1990,7 +1994,7 @@ def main() -> None:
     if words[0] == "rtlookpad":
         return rtlookpad(robot, vision, *words[1:2])
     if words[0] == "rtlocate":
-        return rtlocate(robot, vision, *words[1:8])
+        return rtlocate(robot, vision, *words[1:9])
     if words[0] == "rtnearpark":
         return rtnearpark(robot, *words[1:3])
     if words[0] == "rtjstate":

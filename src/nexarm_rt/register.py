@@ -40,8 +40,11 @@ def background(images: list[np.ndarray]) -> np.ndarray:
     return np.median(np.stack([small(i) for i in images]), axis=0).astype(np.uint8)
 
 
-def change_mask(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None) -> np.ndarray:
-    """和空桌面做差得到的"变了的地方"（0 / 255，640×360）。roi 是一个多边形（像素），只留里面的。"""
+def change_mask(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None, thin: bool = False) -> np.ndarray:
+    """和空桌面做差得到的"变了的地方"（0 / 255，640×360）。roi 是一个多边形（像素），只留里面的。
+
+    thin=True：不做 5×5 的开运算（它把窄于约 5 px 的线整条抹掉），只做闭运算。只给细长物体用（见 locate 的最后一步）。
+    """
     img, empty = small(img), small(empty)
     diff = cv2.absdiff(cv2.GaussianBlur(img, (5, 5), 0), cv2.GaussianBlur(empty, (5, 5), 0)).max(axis=2)
     mask = (diff > DIFF_T).astype(np.uint8) * 255
@@ -50,7 +53,7 @@ def change_mask(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = Non
         cv2.fillPoly(keep, [np.asarray(roi, np.int32)], 255)
         mask &= keep
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    return cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k, iterations=2)
+    return cv2.morphologyEx(mask if thin else cv2.morphologyEx(mask, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k, iterations=2)
 
 
 def changed(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None, min_area: float = AREA[0]) -> dict:
@@ -68,13 +71,13 @@ def changed(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None, m
     return dict(area_px=round(sum(b["area"] for b in blobs), 1), blobs=blobs)
 
 
-def candidates(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None) -> list[dict]:
+def candidates(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None, thin: bool = False) -> list[dict]:
     """和空桌面做差，返回范围内每一块变化（大的在前）。roi 是一个多边形（像素），只在里面找。
 
     不只返回最大的一块：机械臂姿态稍有不同、手的影子都会各成一块，哪一块是物体要靠外观去挑（见 locate）。
     """
     img, empty = small(img), small(empty)
-    mask = change_mask(img, empty, roi)
+    mask = change_mask(img, empty, roi, thin=thin)
     cs, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     out = []
@@ -94,7 +97,7 @@ def candidates(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None
 
 
 def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None = None, rivals: list[dict] | None = None,
-           region: str | None = None, split: bool = True, vp=None) -> dict | None:
+           region: str | None = None, split: bool = True, vp=None, inside=None) -> dict | None:
     """在一张新照片里找登记过的物体：所有变化块里，尺寸对得上、颜色最像的那一块。没有就是 None。
 
     rivals 是库里别的物体的外观：一块轮廓如果更像别的物体（那个物体的尺寸也对得上、颜色分更高），就不算这个物体的。
@@ -102,12 +105,19 @@ def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None
     2026-12-07 真机：四个物体同时在起点区，瓶子、"杯子 + 瓶子"连成的一块都被当成过挂件。
     split=False：只认整块，不拆连在一起的大块（放完复查"还在不在原处"用：拆出来的块可能是邻居的一部分，认错了会让队列去抓别的东西）。
     vp：这张照片（相机像素）里竖直线的消失点，认"立着"用（见 _pose_by_axis）。不给就用登记照片里的竖直方向。
+    inside(center, margin)：这个中心（相机像素）在不在区域范围里（区域的 bounds_px 外扩 margin）。给了就先把范围外的块去掉再挑：
+    调用方本来也不要范围外的（p2 的 observe 报 outside_region），但它先被挑中会让后面几步退路不跑（2026-12-13 复查：垫子边那一条挡掉了斜着的筷子）。
     """
     def mine(c, part=False):
         return claim(c, app, rivals, region, part, vp=vp)
 
+    def ok_at(c, margin=IN_BOUNDS_MARGIN):
+        return inside is None or bool(inside(c["center"], margin))
+
     best = None
     for c in candidates(img, empty, roi):
+        if not ok_at(c):
+            continue
         m = mine(c)
         if m and (best is None or m["hist_score"] > best["hist_score"]):
             best = dict(c, **m)
@@ -122,18 +132,114 @@ def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None
             if any(match(c, r, region=region, vp=vp)["match"] for r in rivals or []):
                 continue
             for part in split_blob(small_img, hsv, c["contour"]):
+                if not ok_at(part):
+                    continue
                 m = mine(part, part=True)
                 if m and (best is None or m["hist_score"] > best["hist_score"]):
                     best = dict(part, split=True, **m)
+    if best is None and split and is_thin(app):
+        # 细长物体（筷子）被做差切成了几段：中间一截和桌面颜色太近，没算成"变了"。把在一条线上、首尾挨着的几段拼起来再挑一次
+        for m_c in merge_collinear(candidates(img, empty, roi)):
+            if not ok_at(m_c):
+                continue
+            m = mine(m_c)
+            if m and (best is None or m["hist_score"] > best["hist_score"]):
+                best = dict(m_c, **m)
+    if best is None and split and is_thin(app):
+        # 细长物体斜着摆时做差只剩 1–3 px 宽的一条线，开运算把它整条抹掉了（2026-12-13 21:31 真机：筷子约 54°，两次都没找到）。
+        # 换不做开运算的做差再找一次；这时的轮廓面积（细线的多边形面积）说明不了什么，只查长、宽、够不够细长、颜色。
+        # 细线更容易是别的东西（垫子边、桌面纹路，颜色分 0.50–0.69），所以比整块多三道（2026-12-13 复查后加）：
+        # 中心要在区域范围里、不外扩（THIN_BOUNDS_MARGIN）；颜色分到 THIN_MIN_HIST；只在 split=True 时用——
+        # 放完复查（split=False）认错了会说"还在原处"，让队列再去抓一次，宁可漏
+        thin_c = candidates(img, empty, roi, thin=True)          # 够不够细长由 match(thin=True) 查；拼段由 merge_collinear 自己挑细段
+        for c in thin_c + merge_collinear(thin_c):
+            if not ok_at(c, THIN_BOUNDS_MARGIN):
+                continue
+            m = claim(c, app, rivals, region, vp=vp, thin=True)
+            if m and m["hist_score"] >= THIN_MIN_HIST and (best is None or m["hist_score"] > best["hist_score"]):
+                best = dict(c, thin=True, **m)
     return best
 
 
-def claim(fp: dict, app: dict, rivals: list[dict] | None = None, region: str | None = None, part: bool = False, vp=None) -> dict | None:
+IN_BOUNDS_MARGIN = 10.0              # 和 in_bounds 的默认外扩一样（也和项目二 GraspMap.inside 一样）
+THIN_BOUNDS_MARGIN = 0.0             # 细线退路：中心要在区域范围里面，不外扩（复查：垫子边挪几个像素，中心就落在外扩的那 10 px 里）
+THIN_MIN_HIST = 0.7                  # 细线退路的颜色分下限：12-13 真机筷子 0.73–0.84；垫子边、桌面纹路的细线 0.50–0.69（复查量的）
+MERGE_MAX_SEGS = 8                   # 拼段最多看最长的这么几段：一排虚线似的短段会让组合数指数增长（复查：16 段 6724 组、4 秒）
+THIN_MIN_ELONG = float(np.log(8.0))   # 登记照片长宽比的中位数到 8 以上才算"细长物体"，才拼段（筷子 26；爽肤水瓶躺着约 3，药盒约 2）
+MERGE_ANGLE_DEG = 10.0                # 两段的朝向最多差这么多度
+MERGE_OFF_PX = 4.0                    # 一段的中心离另一段中线最多这么远（像素，640×360 的画面）
+MERGE_GAP_PX = 40.0                   # 两段相邻的两头之间最多空这么长
+MERGE_SEG_MAX_WIDTH = 15.0            # 只拼本身就细的段（宽度像素），粗的块（手、影子、别的物体）不参加
+
+
+def is_thin(app: dict) -> bool:
+    """登记的物体是不是很细长（筷子这类）：按每张登记照片的长宽比的中位数。"""
+    lengths, widths = app.get("lengths"), app.get("widths")
+    if lengths is None or widths is None or not len(lengths):
+        return False
+    r = [np.log(max(float(l), 1e-6) / max(float(w), 1e-6)) for l, w in zip(lengths, widths)]
+    return float(np.median(r)) >= THIN_MIN_ELONG
+
+
+def _collinear(a: dict, b: dict) -> bool:
+    da = (a["angle"] - b["angle"] + 90.0) % 180.0 - 90.0
+    if abs(da) > MERGE_ANGLE_DEG:
+        return False
+    ua = np.array([np.cos(np.radians(a["angle"])), np.sin(np.radians(a["angle"]))])
+    d = np.asarray(b["center"], float) - np.asarray(a["center"], float)
+    t = float(d @ ua)
+    if abs(float(d[0] * ua[1] - d[1] * ua[0])) > MERGE_OFF_PX:          # b 的中心离 a 的中线
+        return False
+    gap = abs(t) - (a["length"] + b["length"]) / 2
+    if not -min(a["length"], b["length"]) / 2 < gap <= MERGE_GAP_PX:   # 首尾挨着：不大段重叠，空隙不太长
+        return False
+    # 拼起来还是直的：外接矩形的宽不比两段里宽的那段多出 2 × MERGE_OFF_PX（短的一段自己的朝向不准，不拿它的中线量）
+    return _union([a, b])["width"] <= max(a["width"], b["width"]) + 2 * MERGE_OFF_PX
+
+
+def _union(parts: list[dict]) -> dict:
+    pts = np.vstack([p["contour"].reshape(-1, 2) for p in parts]).astype(np.float32)
+    (cx, cy), (w, h), ang = cv2.minAreaRect(pts)
+    if w < h:
+        w, h, ang = h, w, ang + 90
+    area = float(sum(p["area"] for p in parts))                         # 只算真的变了的像素，不算中间的空隙
+    hist = sum(p["hist"] * p["area"] for p in parts) / max(area, 1e-9)
+    return dict(center=[float(cx), float(cy)], angle=float((ang + 90) % 180 - 90), length=float(w), width=float(h), area=area,
+                hist=hist, contour=cv2.convexHull(pts.astype(np.int32)), merged=len(parts))
+
+
+def merge_collinear(cands: list[dict]) -> list[dict]:
+    """细长物体被做差切成几段时，把朝向一致、在一条线上、首尾挨着的段拼起来（2026-12-13 20:52 真机：筷子中间约 25 px 一截和桌面颜色太近，
+    切成 107 px 和 65 px 两段，各自都对不上登记的尺寸）。返回拼出来的块（两段及以上），只拼本身就细的段。尺寸、颜色是不是这个物体由调用方再查。"""
+    segs = sorted((c for c in cands if c["width"] <= MERGE_SEG_MAX_WIDTH and c["length"] >= 2 * c["width"]),
+                  key=lambda c: -c["length"])[:MERGE_MAX_SEGS]
+    out, seen = [], set()
+    groups = [[i] for i in range(len(segs))]
+    changed = True
+    while changed:                                  # 一段一段往上接，直到接不上
+        changed = False
+        for g in list(groups):
+            u = _union([segs[i] for i in g]) if len(g) > 1 else segs[g[0]]
+            for j in range(len(segs)):
+                if j in g or not _collinear(u, segs[j]):
+                    continue
+                ng = sorted([*g, j])
+                if tuple(ng) not in seen:
+                    seen.add(tuple(ng))
+                    groups.append(ng)
+                    out.append(_union([segs[i] for i in ng]))
+                    changed = True
+    return out
+
+
+def claim(fp: dict, app: dict, rivals: list[dict] | None = None, region: str | None = None, part: bool = False, vp=None,
+          thin: bool = False) -> dict | None:
     """这一块轮廓算不算这个物体的：自己对得上（match），并且库里没有别的物体更像它。算就返回 match 的结果，不算返回 None。
 
     整块：别的物体尺寸也对得上、颜色分更高，才让给它。拆出来的一块（part）：尺寸说明不了什么（它可能只是别的物体的一部分），只比颜色。
+    thin：不做开运算找出来的细线（只给细长物体），自己不查面积；别的物体照常按它们自己的尺寸（含面积）比。
     """
-    m = match(fp, app, region=region, vp=vp)
+    m = match(fp, app, region=region, vp=vp, thin=thin)
     if not m["match"]:
         return None
     for r in rivals or []:
@@ -290,19 +396,25 @@ def base_point(fp: dict) -> list[float] | None:
     return [float(c[0]), float(c[1])]
 
 
-def match(fp: dict, app: dict, min_hist: float = 0.5, region: str | None = None, vp=None) -> dict:
+def match(fp: dict, app: dict, min_hist: float = 0.5, region: str | None = None, vp=None, thin: bool = False) -> dict:
     """一块轮廓是不是登记过的这个物体：尺寸在范围内，颜色分布够像（直方图交集，0–1）。
 
     颜色和每一张登记照片分别比，取最像的那张（外观记录里有 hists 时）。原来是和几张的平均比：同一个物体在木桌面和白垫子上
     反光的颜色差得多（2026-12-06 金属杯：垫子上那块和木桌面 6 张的平均只有 0.55），平均会把两种情况都冲淡。
+    thin=True（细长物体的细线，见 locate）：面积和宽的下限都不查（做差只剩多宽的一条线看朝向和光照，21:31 那条量出 4.8 px，合成的 2 px 线 3.4），
+    改查够不够细长（长宽比到 8）；长度范围、宽的上限照查。
     """
-    size_ok = all(lo <= fp[k] <= hi for k in ("length", "width", "area") for lo, hi in [size_range(app, k, region)])
+    if thin:
+        size_ok = (size_range(app, "length", region)[0] <= fp["length"] <= size_range(app, "length", region)[1]
+                   and fp["width"] <= size_range(app, "width", region)[1] and elongation(fp) >= THIN_MIN_ELONG)
+    else:
+        size_ok = all(lo <= fp[k] <= hi for k in ("length", "width", "area") for lo, hi in [size_range(app, k, region)])
     hists = np.atleast_2d(app["hists"]) if "hists" in app else np.atleast_2d(app["hist"])
     score = float(max(np.minimum(fp["hist"], h).sum() for h in hists))
     pose = pose_of(fp, app, vp)
     # 面积要对得上认出的姿态；姿态分不清（pose_rivals）时，对得上其中任何一种就行
     ranges = [pose_area_range(app, p, region) for p in [pose["pose"], *pose.get("pose_rivals", [])]]
-    pose_size_ok = any(r is None or r[0] <= fp["area"] <= r[1] for r in ranges)
+    pose_size_ok = thin or any(r is None or r[0] <= fp["area"] <= r[1] for r in ranges)
     return dict(match=bool(size_ok and pose_size_ok and score >= min_hist), size_ok=bool(size_ok), pose_size_ok=bool(pose_size_ok),
                 hist_score=round(score, 3), **pose)
 
