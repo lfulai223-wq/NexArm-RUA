@@ -12,7 +12,7 @@ from .gate import DEFAULT_MAX_MOTIONS, Ctx
 from .skills import run_skill
 from .verify import check_left_source, verify_goal
 
-# done_unverified：配方的技能都做完了，但这次运行说好了不验证（rt queue 的默认）。它不是 succeeded：没有人、没有相机看过放没放成
+# done_unverified：配方的技能都做完了，但这次运行说好了不验证（例如 rt queue --no-verify）。它不是 succeeded：没有人、没有相机看过放没放成
 FINAL = ("succeeded", "failed", "aborted", "done_unverified")
 NO_STATE_CHANGE = ("motion_not_allowed",)      # 这类拒绝只是命令没带对开关，不算一次失败
 

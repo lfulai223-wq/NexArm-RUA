@@ -36,6 +36,7 @@ grasp:
   - -24
   - -24
 place:
+  required_pose: upright  # 放到垫上须杯口朝上，绕竖直轴的朝向不限
   k_up: 0.45
   rule: grasp_k + 余量
   demo_release_k: 0.717

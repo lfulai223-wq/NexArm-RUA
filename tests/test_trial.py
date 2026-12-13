@@ -684,3 +684,22 @@ def test_the_pad_check_between_objects_is_not_machine_time_and_leftover_temp_fil
     d = trial.record_dir("unit")
     (d / "t02_20990101_000000.json.tmp").write_text("{")                                          # 换名之前断电留下的
     assert "t02_20990101_000000.json.tmp" in trial.unreadable_records(spec)
+
+
+def test_inverted_cup_on_pad_is_not_a_completion(table, tmp_path):
+    """回归 t03。杯子在正确位置但倒扣，人打 2，系统应拒绝，不能给严格成功。"""
+    class InvertedCup(Person):
+        def __call__(self, kind, text, info):
+            if kind == "label" and info["object"] == "cup":
+                w = self.world()
+                assert w["objects"]["cup"]["region"] == "pad"
+                w["objects"]["cup"]["pose"] = "inverted"
+                self.save(w)
+                return "2"
+            return super().__call__(kind, text, info)
+
+    rec = go(spec_with("D0"), InvertedCup(), tmp_path)
+    [cup] = [x for x in rec["labels"] if x["object"] == "cup"]
+    assert (cup["label"], cup["verdict"], cup["reason"]) == ("on_pad_off", "fail", "placement_pose_off")
+    assert not rec["summary"]["strict"] and not rec["summary"]["false_completions"]
+    assert trial.object_reports(rec)["cup"]["system"] == "not_placed"
