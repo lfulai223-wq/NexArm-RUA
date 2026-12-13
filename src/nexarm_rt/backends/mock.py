@@ -88,7 +88,8 @@ class MockBackend(Backend):
             if o.get("hidden_while") and (w["objects"].get(o["hidden_while"]) or {}).get("region") == region:
                 continue
             reach = b["x"][0] <= o["x"] <= b["x"][1] and b["y"][0] <= o["y"] <= b["y"][1]
-            dets.append(Detection(oid, region, dict(x=o["x"], y=o["y"], yaw=o["yaw"]), reach))
+            dets.append(Detection(oid, region, dict(x=o["x"], y=o["y"], yaw=o["yaw"]), reach,
+                                  extra={"pose": o.get("pose", "upright")} if oid == "cup" else {}))
         return Observation(True, detections=dets, camera={"status": "ok", "shift_px": 0.0})
 
     def region_clear(self, region: str) -> dict:

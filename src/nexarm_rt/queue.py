@@ -6,7 +6,7 @@
 - 一件最多试 2 次（自动重来 1 次），还不行就跳过，接着做下一件。
 - 没找到（not_found）的那一件不马上重拍，挪到队尾，等别的做完再试（本人 2026-12-07 定的"连成一块时调顺序"）：
   挨着的两件做差后会连成一块、谁都对不上，先把能找到的那件搬走，剩下的就分开了。重试的次数算在 2 次里；--keep-order 关掉。
-- 默认不验证：放下就算做完，结果写成 done_unverified（"做完了，没验证"），不写成成功。--verify 打开验证。
+- 单件默认验证，多件共用垫面默认只查源区。--verify 和 --no-verify 显式选择。
   不验证时放完停在拍起点区的姿态，原地复查一次起点区（不动机械臂，约 2–3 秒）：物体还在 = 没搬走（夹空了却判成夹住），
   算一次失败（still_at_source），和没找到一样挪到队尾再试（本人 2026-12-07 要的"当场发现，按两次规则重来"）。
 - 需要人处理的情况（相机被碰、运动故障、途中掉了、结果不明）照旧停下整个队列，不跳过。
@@ -125,8 +125,10 @@ def run_item(it: dict, backend: str, make_ctx, verify: bool, on_final=None, plan
     t0 = time.monotonic()
     executor.start(ctx, it["recipe"], verify=verify, max_attempts=max_attempts)
     out, deferred = {}, False
+    last_verification = None
     for _ in range(200):
         out = executor.run_all(ctx, on_step=(lambda o: on_step(it, o)) if on_step else None)
+        last_verification = out.get("verify")
         if out.get("event") == "refused":
             raise SystemExit(f"技能被拒绝，队列停下：{json.dumps(out, ensure_ascii=False)}")
         if out["phase"] != "needs_decision":
@@ -136,7 +138,7 @@ def run_item(it: dict, backend: str, make_ctx, verify: bool, on_final=None, plan
             out = executor.policy_decide(ctx, "abort", "queue: try again after the other items")
             deferred = True
             break
-        if (ex.get("last") or {}).get("reason") in abort_on:
+        if (ex.get("last") or {}).get("reason") in (*abort_on, "placement_pose_off", "placement_pose_uncertain"):
             out = executor.policy_decide(ctx, "abort", f"queue: {ex['last']['reason']} ends this item here")
             break
         if decider is None:
@@ -158,7 +160,7 @@ def run_item(it: dict, backend: str, make_ctx, verify: bool, on_final=None, plan
     ex = log.state()["exec"]
     if on_final and ex["phase"] in executor.FINAL:
         on_final()
-    v = out.get("verify") or {}
+    v = last_verification or {}
     m = v.get("measured") or {}
     return dict(name=it["name"], object=it["object"], recipe=it["recipe"], pos=it.get("pos"), run_id=log.run_id,
                 phase="deferred" if deferred else ex["phase"], attempts=ex["attempt"],
@@ -187,7 +189,7 @@ def _last_source_check(log: RunLog) -> str | None:
     return got[-1] if got else None
 
 
-def run(names: list[str] | None, backend: str, make_ctx, verify: bool, confirm, on_final=None,
+def run(names: list[str] | None, backend: str, make_ctx, verify: bool | None, confirm, on_final=None,
         items: list[dict] | None = None, plan: dict | None = None, decider=None, defer: bool = True, preflight=None,
         on_step=None, after_item=None, may_start=None, abort_on: tuple = ()) -> dict:
     """names：命令行的叫法（rt queue）；或者直接给 items（rt ask：任务层排好的）。defer：没找到的挪到队尾再试。
@@ -197,6 +199,9 @@ def run(names: list[str] | None, backend: str, make_ctx, verify: bool, confirm, 
     may_start(这一件)：每一件开始之前叫一次，返回原因 = 整个队列在这里停下（例如预算用完 budget_exhausted），剩下的写成没跑。"""
     items = items if items is not None else resolve(names)
     items = [dict(it, pos=i) for i, it in enumerate(items, 1)]
+    if verify is None:
+        # 连续多件共用同一垫面，未清走的上一件会污染下一次验证。trial 会显式开启并逐件清垫。
+        verify = len(items) == 1
     bad = blockers(items, backend)
     say(describe(items, backend, verify, defer))
     if bad:

@@ -605,7 +605,7 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("queue", help="按顺序抓放几个物体：rt queue 挂件 瓶子 药盒 杯子")
     p.add_argument("names", nargs="+", help="物体的叫法（物体库里的 id 或 names），按抓的顺序")
-    p.add_argument("--verify", action="store_true", help="每件放下后拍照验证（默认不验证，结果写成\"做完了，没验证\"）")
+    p.add_argument("--verify", action=argparse.BooleanOptionalAction, default=None, help="放下后验证垫面（单件默认开，多件默认关）")
     p.add_argument("--yes", action="store_true", help="不问（只给模拟 / 假硬件后端用；真机不接受）")
     p.add_argument("--speed", type=float, help="运送动作的速度倍率 0.3–1.0（1.0 = 项目二的原速；不给 = 它的默认 0.7）")
     p.add_argument("--keep-order", action="store_true", help="没找到的、放完复查还在原处的不挪到队尾，当场重来一次（原来的规矩）")
@@ -617,7 +617,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--plan-only", action="store_true", help="只规划、打印，不执行（不碰硬件）")
     p.add_argument("--recovery", choices=["policy", "model"], default="policy",
                    help="一件失败、配方说交给任务层时谁来选：policy = 队列的规矩（默认）；model = 规划器（带验证器量的数）")
-    p.add_argument("--verify", action="store_true")
+    p.add_argument("--verify", action=argparse.BooleanOptionalAction, default=None, help="放下后验证垫面（单件默认开，多件默认关）")
     p.add_argument("--yes", action="store_true", help="不问（只给模拟 / 假硬件后端用；真机不接受）")
     p.add_argument("--speed", type=float)
     p.add_argument("--keep-order", action="store_true", help="没找到的、放完复查还在原处的不挪到队尾，当场重来一次")

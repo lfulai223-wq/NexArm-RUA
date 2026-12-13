@@ -1,4 +1,4 @@
-"""rt queue：按顺序抓放几个物体。模拟后端上测规矩（确认一次、最多试 2 次、失败跳过、要人处理就停、默认不验证），假硬件上测一遍通路。"""
+"""rt queue：按顺序抓放几个物体。模拟后端上测规矩（确认一次、最多试 2 次、失败跳过、要人处理就停、多件默认不验证），假硬件上测一遍通路。"""
 
 import json
 
@@ -23,7 +23,7 @@ def test_names_resolve_to_objects_and_recipes_or_the_queue_refuses(rt):
         queue.resolve(["药盒", "手机"])
 
 
-def test_default_is_no_verification_and_says_so(rt):
+def test_multi_item_default_is_no_verification_and_says_so(rt):
     out = rt("queue", "药盒", "药盒", "--yes")
     assert out["ok"] and out["counts"] == {"done_unverified": 2} and out["verify"] is False
     assert len({i["run_id"] for i in out["items"]}) == 2                                    # 每一件是一次自己的运行
@@ -45,7 +45,7 @@ def test_verify_flag_runs_the_verifier(rt):
 def test_one_automatic_retry_then_skip_and_carry_on(rt, monkeypatch):
     monkeypatch.setenv("RT_MOCK_SCENARIO", "empty_grasp_once")
     out = rt("queue", "药盒", "--yes")
-    assert out["items"][0]["phase"] == "done_unverified" and out["items"][0]["attempts"] == 2      # 夹空一次，自动重来一次，成了
+    assert out["items"][0]["phase"] == "succeeded" and out["items"][0]["attempts"] == 2      # 夹空一次，自动重来一次，成了
     monkeypatch.setenv("RT_MOCK_SCENARIO", "always_empty")
     out = rt("queue", "药盒", "药盒", "--yes")
     assert [(i["phase"], i["attempts"], i["reason"]) for i in out["items"]] == [("failed", 2, "empty_grasp")] * 2   # 配方写的是 3 次，队列收紧到 2 次；第二件照跑
@@ -119,7 +119,7 @@ def test_queue_on_fake_hardware_ends_after_the_release(rt, monkeypatch, testbox)
     monkeypatch.setenv("RT_BACKEND", "p2fake")
     monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1800")
     monkeypatch.setenv("RT_P2_FAKE_FRONT_AFTER", str(config.lib_dir() / "scenes/desk_v1/empty_start.png"))   # 放下之后起点区是空的
-    out = rt("queue", "测试盒", "--yes")
+    out = rt("queue", "测试盒", "--yes", "--no-verify")
     assert out["counts"] == {"done_unverified": 1} and out["items"][0]["source_check"] == "left", out
     rows, sent = p2_words(config.runs_dir() / out["items"][0]["run_id"])
     assert sent[sent.index("carry"):] == ["carry", "rtlocate"]               # 放下之后只在原地拍一张复查起点区，没有再动、没有去拍垫子
@@ -139,7 +139,7 @@ def test_fake_hardware_object_still_there_after_the_release_is_retried_then_give
     # 假相机一直是同一张起点区照片：放下之后物体"还在原处"（真机 12-07 毛绒挂件夹空却判成夹住的样子）
     monkeypatch.setenv("RT_BACKEND", "p2fake")
     monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "1800")
-    out = rt("queue", "测试盒", "--yes")
+    out = rt("queue", "测试盒", "--yes", "--no-verify")
     assert [(i["phase"], i["attempts"], i["reason"]) for i in out["items"]] == [("aborted", 2, "still_at_source")], out
     rid = out["items"][0]["run_id"]
     rows, sent = p2_words(config.runs_dir() / rid)
@@ -192,7 +192,7 @@ def test_crowded_objects_are_found_once_the_neighbour_is_gone(rt, monkeypatch):
 
 
 def test_without_verification_the_arm_rests_where_it_can_see_the_next_pickup(rt):
-    out = rt("queue", "药盒", "--yes")
+    out = rt("queue", "药盒", "--yes", "--no-verify")
     place = [e["payload"]["args"] for e in events(out["items"][0]["run_id"]) if e["kind"] == "skill_call" and e["payload"]["skill"] == "place"]
     assert place == [{"slot": "pad_1", "rest_at": "start"}]
     assert rt("skill", "state")["detail"]["pose"] == "park"        # 起点区的拍照姿态，不是起始姿势
@@ -204,7 +204,7 @@ def test_without_verification_the_arm_rests_where_it_can_see_the_next_pickup(rt)
 def test_a_false_hold_is_caught_where_the_arm_rests_and_retried(rt, monkeypatch):
     # 真机 12-07 毛绒挂件：合爪判成夹住，其实是空的，后面照样"放下"。放完在原地复查起点区，它还在：算失败，按两次的规矩重来
     monkeypatch.setenv("RT_MOCK_SCENARIO", "false_hold_once")
-    out = rt("queue", "药盒", "--yes")
+    out = rt("queue", "药盒", "--yes", "--no-verify")
     it = out["items"][0]
     assert (it["phase"], it["attempts"], it["source_check"]) == ("done_unverified", 2, "left"), it
     evs = events(it["run_id"])

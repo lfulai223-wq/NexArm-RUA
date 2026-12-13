@@ -13,7 +13,7 @@ import math
 from . import library
 from .backends.base import Backend
 
-VERSION = 2          # 2：立着的细长物体按"底"的位置量（2026-12-07），不按轮廓中心
+VERSION = 3          # 3：独立检查物体库要求的放置姿态
 
 
 def deviation(pose: dict, slot_pose: dict, mm_per_px: float) -> dict:
@@ -33,7 +33,8 @@ def verify_goal(goal: dict, backend: Backend, scene: dict) -> dict:
     region = scene["regions"][slot["region"]]
     tol = dict(across_mm=slot["tol_mm"]["across"], along_mm=slot["tol_mm"]["along"], angle_deg=slot["tol_deg"])
     # 圆的物体（俯视没有朝向）：轮廓算出的角度没有意义，不查角度。这一项写在物体库里，不是技能告诉验证器的。
-    yaw_free = bool((library.obj(goal["object"]).get("shape") or {}).get("yaw_free"))
+    obj = library.obj(goal["object"])
+    yaw_free = bool((obj.get("shape") or {}).get("yaw_free"))
     if yaw_free:
         tol["angle_deg"] = None
     base = dict(goal=goal, tolerance=tol, method=f"{backend.name}_observe", version=VERSION)
@@ -51,6 +52,19 @@ def verify_goal(goal: dict, backend: Backend, scene: dict) -> dict:
     base_px = (det.extra or {}).get("base_px")
     pose = dict(det.pose_px, **base_px) if base_px else det.pose_px
     m = dict(deviation(pose, slot["pose_px"], det.mm_per_px or region["mm_per_px"]), point="base" if base_px else "center")
+    required = (obj.get("place") or {}).get("required_pose")
+    if required and slot["region"] == "pad":
+        # 原始姿态和为挑抓法选用的姿态可能不同。后者不能证明杯口朝上。
+        extra = det.extra or {}
+        read = extra.get("pose_read", extra.get("pose"))
+        rivals = extra.get("pose_rivals") or []
+        split = bool(extra.get("split"))
+        base.update(required_pose=required, pose_read=read, pose_rivals=rivals, split=split)
+        ambiguous = split or not read or (required in rivals if read != required else bool(rivals))
+        if ambiguous or read != required:
+            return dict(base, verdict="uncertain" if ambiguous else "fail",
+                        reason="placement_pose_uncertain" if ambiguous else "placement_pose_off",
+                        measured=m, evidence=evidence, camera=ob.camera)
     ok = (abs(m["across_mm"]) <= tol["across_mm"] and abs(m["along_mm"]) <= tol["along_mm"]
           and (yaw_free or abs(m["angle_deg"]) <= tol["angle_deg"]))
     return dict(base, verdict="pass" if ok else "fail", reason=None if ok else "placement_off", measured=m,

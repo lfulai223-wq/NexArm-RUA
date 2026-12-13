@@ -494,7 +494,8 @@ class P2Backend(Backend):
         det = Detection(oid, region, dict(x=float(c[0]), y=float(c[1]), yaw=float(r["angle_deg"])), reachable,
                         mm_per_px=(r.get("error") or {}).get("mm_per_px"),
                         extra={"p2_seq": ad["look_seq"], "snapped": bool(r.get("snapped")), "method": r.get("method"),
-                               "pose": pose, "pose_rivals": r.get("pose_rivals", []),
+                               "pose": pose, "pose_read": r.get("pose"), "pose_rivals": r.get("pose_rivals", []),
+                               "split": bool(r.get("split")),
                                # 立着的细长物体：它的底在哪（验证"放在哪"用这个点，不用轮廓中心）
                                **({"base_px": {"x": float(r["base_ref"][0]), "y": float(r["base_ref"][1])}} if r.get("base_ref") else {}),
                                **({"aim": aim} if aim else {})})
