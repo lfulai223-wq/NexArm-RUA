@@ -505,14 +505,17 @@ class P2Backend(Backend):
                   strategy=dict(strategy.explain(od, pose, r, fields), pose_read=r.get("pose"), ambiguous=bool(r.get("pose_rivals")),
                                 split=bool(r.get("split"))) if r.get("found") else None)
         (self.out / "adapter.json").write_text(json.dumps(ad))
+        # 定位器版本和没画线的原图路径带进观测（2026-12-18；只多这一项，别的都不变）：运行日志里能按定位器版本分组、能找到离线重放的那一帧。
+        # 重放要的其余东西（对齐矩阵、输入文件的哈希、参数）在 p2/commands.jsonl 这条 rtlocate 的结果里，_cmd 整条记下了。项目二自己的 look 没有这些，不带
+        loc = {"locator": {"version": r["locator"].get("version"), "raw": r.get("raw")}} if isinstance(r.get("locator"), dict) else {}
         if not r.get("found"):
-            return Observation(True, image=img, camera=cam, detail={"reason": r.get("reason")})
+            return Observation(True, image=img, camera=cam, detail={"reason": r.get("reason"), **loc})
         c = r["center_ref"]
         if od.get("detect", {}).get("method") == "register_diff":
             from ..register import in_bounds
 
             if not in_bounds(c, self.scene["regions"][region]["bounds_px"]):         # 找到了，但中心不在这个区域里：不算这个区域的
-                return Observation(True, image=img, camera=cam, detail={"reason": "outside_region", "center_ref": c})
+                return Observation(True, image=img, camera=cam, detail={"reason": "outside_region", "center_ref": c, **loc})
         c = r["center_ref"]
         reachable, aim = bool(r.get("reachable")), None
         try:
@@ -560,7 +563,7 @@ class P2Backend(Backend):
                                **{k: r[k] for k in ("length", "width", "hist_score") if r.get(k) is not None},
                                # 立着的细长物体：它的底在哪（验证"放在哪"用这个点，不用轮廓中心）
                                **({"base_px": {"x": float(r["base_ref"][0]), "y": float(r["base_ref"][1])}} if r.get("base_ref") else {}),
-                               **({"aim": aim} if aim else {})})
+                               **({"aim": aim} if aim else {}), **loc})
         return Observation(True, detections=[det], image=img, camera=cam)
 
     def pick(self, obs_row: dict) -> Outcome:

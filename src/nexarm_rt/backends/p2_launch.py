@@ -321,13 +321,24 @@ def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: 
     inside = (lambda c, margin: register.in_bounds(vision.apply(A, np.array(c, float)), bounds, margin)) if bounds else None
     got = register.locate(small, cv2.imread(empty), app, roi, rivals=rivals, region=region or None, split=split != "0", vp=vp, inside=inside)
     raw = robot.save_img(small, "locate_raw")          # 没画线的原图：以后离线查认错的问题要用
+    # 离线重放这一帧要的东西（2026-12-18 加；只加输出字段，定位本身和发给机械臂的东西都没变。只在假硬件 p2fake 上测过，2 月之前没上过真机）：
+    # 实际用的对齐矩阵（相机像素 → 基准画面像素）、空桌面照片和外观文件的 sha256（rivals_sha256 和命令里对手的顺序一一对应）、定位器版本和当时的参数。
+    # 注意 raw 是 JPEG：定位是在压缩之前的画面上做的，重放时差一点点是这个原因
+    import hashlib
+
+    def sha(p):
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+    replay = dict(affine=[[float(v) for v in row] for row in A],
+                  inputs=dict(empty_sha256=sha(empty), appearance_sha256=sha(appearance), rivals_sha256=[sha(p) for p in json.loads(rivals_json)]),
+                  locator=dict(version=register.VERSION, params=register.params()))
     over = small.copy()
     cv2.polylines(over, [roi.astype(np.int32)], True, (255, 0, 255), 1)
     if got is not None:
         cv2.drawContours(over, [got["contour"]], -1, (0, 255, 0), 2)
     img = robot.save_img(over, "locate")
     if got is None:
-        return robot.out(ok=True, found=False, align_source=source, camera_check=check, image=img, raw=raw)
+        return robot.out(ok=True, found=False, align_source=source, camera_check=check, image=img, raw=raw, **replay)
     base = register.base_point(got)
     base_ref = None if base is None else [round(float(v), 1) for v in vision.apply(A, np.array(base))]
     d = A[:, :2] @ np.array([np.cos(np.radians(got["angle"])), np.sin(np.radians(got["angle"]))])
@@ -342,7 +353,7 @@ def rtlocate(robot, vision, appearance: str, empty: str, roi_json: str, region: 
               hist_score=got["hist_score"], length=round(got["length"], 1), width=round(got["width"], 1),
               pose=got.get("pose"), pose_photo=got.get("pose_photo"), pose_rivals=got.get("pose_rivals", []), split=bool(got.get("split")),
               **({"merged": int(got["merged"])} if got.get("merged") else {}), **({"thin": True} if got.get("thin") else {}),
-              align_source=source, method="register_diff", camera_check=check, image=img, raw=raw, base_ref=base_ref)
+              align_source=source, method="register_diff", camera_check=check, image=img, raw=raw, base_ref=base_ref, **replay)
 
 
 def rtlookpad(robot, vision, empty: str = "") -> None:
