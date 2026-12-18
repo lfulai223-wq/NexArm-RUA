@@ -62,6 +62,47 @@ def test_first_matching_rule_decides_and_unknown_facts_match_nothing():
     assert new["params"] == dict(start_k=0.35, place_k=0.0)
 
 
+def test_the_hover_rule_fit_writes_is_tall_hover_high():
+    """rt capture fit 问规则时带上 tall_at_demo（本人 2026-12-18 定 fit 自动写悬停）：高的示范给 high、记的规则是 tall_hover_high@1；不高的给 normal。
+    写进物体库的样子（N01 眼药水瓶：k 1.05、hover: high、合到示范的指令）和规则一致。"""
+    base = dict(native=False, has_demo=True, rigidity="rigid")
+    tall = strategy.resolve(dict(base, tall_at_demo=True))
+    assert tall["method"]["hover"] == "high" and tall["by"]["hover"] == "tall_hover_high@1" and tall["method"]["close"] == "demo_command"
+    low = strategy.resolve(dict(base, tall_at_demo=False))
+    assert low["method"]["hover"] == "normal" and low["by"]["hover"] == "default_hover@1"
+    od = dict(id="n01", material="plastic", registered=dict(demo="2026-12-13T19:50:00", demo_grip_max="ceiling"), detect={"method": "register_diff"},
+              align={"mode": "none"}, grip=dict(mode="width", cap=2281, judge="lead", source="demo"), grip_max=2281,
+              grasp=dict(k_up=1.05, source="demo"), place=dict(k_up=1.15), hover="high", hover_rule="tall_hover_high@1",
+              aim_correct="landing_field", aim_correct_rule="tall_landing_correct@1")
+    e = strategy.explain(od, None, None, P2Backend._variant_fields(od, {}, None))
+    assert e["agrees"] and e["facts"]["tall_at_demo"] is True and e["by"]["hover"] == od["hover_rule"], e
+    assert e["by"]["aim_correct"] == od["aim_correct_rule"] and e["pinned"]["aim_correct"] == "landing_field"
+
+
+def test_landing_correction_is_a_rule_and_disagreeing_with_it_is_not_evidence():
+    """落点修正 2026-12-18 进了规则库（本人定：新物体立着时默认开）：立着的摆法有示范 → upright_landing_correct；没分摆法、示范高 → tall_landing_correct。
+    别的情况规则不给这一项（= 不修，也不算 missing）。物体库写的和规则给的不一样，那次抓取就不算任何规则的证据。"""
+    base = dict(native=False, rigidity="rigid", has_demo=True)
+    up = strategy.resolve(dict(base, pose="upright", tall_at_demo=False))                  # 立着的杯子：不高，靠摆法认
+    assert up["method"]["aim_correct"] == "landing_field" and up["by"]["aim_correct"] == "upright_landing_correct@1"
+    both = strategy.resolve(dict(base, pose="upright", tall_at_demo=True))                 # 立着的瓶子：两条都对得上，先匹配的那条算
+    assert both["by"]["aim_correct"] == "upright_landing_correct@1" and "tall_landing_correct@1" not in both["rules"]
+    tall = strategy.resolve(dict(base, tall_at_demo=True))                                 # 没分摆法的新物体，示范高
+    assert tall["by"]["aim_correct"] == "tall_landing_correct@1" and "tall_landing_correct@1" in tall["rules"]
+    for f in (dict(base, tall_at_demo=False), dict(base, pose="lying", tall_at_demo=False), dict(native=False, has_demo=False, pose="upright"),
+              dict(native=True)):
+        r = strategy.resolve(f)
+        assert "aim_correct" not in r["method"] and "aim_correct" not in r["missing"], (f, r)
+    od = dict(id="n01", material="plastic", registered=dict(demo="2026-12-13T19:50:00"), detect={"method": "register_diff"}, align={"mode": "none"},
+              grip=dict(mode="width", cap=2050, judge="lead", source="demo"), grasp=dict(k_up=1.05, source="demo"), place=dict(k_up=1.15), hover="high")
+    off = strategy.explain(od, None, None, P2Backend._variant_fields(od, {}, None))        # 规则要修、物体库没写
+    assert not off["agrees"] and off["method"]["aim_correct"] == "landing_field" and "aim_correct" not in off["pinned"]
+    low = dict(od, grasp=dict(k_up=0.4, source="demo"), place=dict(k_up=0.5), aim_correct="landing_field")
+    low.pop("hover")
+    extra = strategy.explain(low, None, None, P2Backend._variant_fields(low, {}, None))    # 规则不修、物体库手写了要修
+    assert not extra["agrees"] and "aim_correct" not in extra["method"] and extra["pinned"]["aim_correct"] == "landing_field"
+
+
 def test_facts_say_where_each_value_came_from():
     cup = library.obj("cup")
     f, src = strategy.facts(cup, "lying", dict(length=60.0, width=44.0))

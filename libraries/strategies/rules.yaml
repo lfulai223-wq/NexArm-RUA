@@ -5,6 +5,11 @@
 # - 规则从上往下看。when 里每一项都和当前事实相等才算匹配（事实不知道 = 不匹配）；每个决定由**最先匹配**的那条规则给出。
 # - 改一条规则的 when / then / params 就把 version 加 1：证据按"编号@版本"记，改之前和改之后的成败不混在一起。
 # - 物体库里手写的抓法（object.yaml 的 grip / grasp / hover / poses）优先于这里；tests/test_strategy.py 检查两边对现有物体给出的抓法一致。
+#   rt capture fit 写物体库时查这里：合爪方式（close），和 2026-12-18 起的悬停（hover）——tall_hover_high 给 high 就写 hover: high、
+#   hover_rule 记是哪条规则；分了摆法（poses）的物体 fit 不写悬停，手写的 hover（没有 hover_rule）fit 不改、不删，也不补 hover_rule。
+# - 第五项 aim_correct（瞄的点要不要按场景库的落点误差场修，2026-12-18 加）不在上面四个决定里：只有规则给了才有，没有规则给 = 不修。
+#   物体库里写的和规则给的不一样时，那次抓取不算任何规则的证据（strategy.explain 的 agrees）。rt capture fit 给没分摆法的新物体按规则写
+#   aim_correct、aim_correct_rule 记是哪条规则；手写的（没有 aim_correct_rule）fit 不改、不删；分了摆法的物体 fit 不写（写在各摆法里）。
 #
 # descent 的取值：fixed 示范的高度；guarded 限力往下探到碰到；table 这个位置的桌面 + 余量；p2 项目二原生。
 #
@@ -82,7 +87,21 @@ rules:
   when: {has_demo: true, tall_at_demo: true}
   then: {hover: high}
   why: 示范的合爪处比正常悬停位还高：照常悬停会撞到立着的物体，所以悬停抬到项目二的平移高度再过去
-  origin: 2026-12-06 爽肤水瓶立着（示范 1.77 个 UP，正常悬停 0.81）。真机还没跑过
+  origin: 2026-12-06 爽肤水瓶立着（示范 1.77 个 UP，正常悬停 0.81）。2026-12-18 本人定由 rt capture fit 按这条自动把物体库的 hover 写成 high（N01 眼药水瓶示范 1.054 个 UP，当时 hover 是手写的）
+
+- id: upright_landing_correct
+  version: 1
+  when: {has_demo: true, pose: upright}
+  then: {aim_correct: landing_field}
+  why: 立着的物体是从正上方直接夹的，不读尺对正：瞄的点定下来以后，沿合爪方向抵消项目二手教表的开环落点误差（场景库 landing_field.json；|L·n| ≥ 8 px 才修，B、C 格不动，D 格约 15–18 px）
+  origin: 2026-12-12 立着的瓶子、杯子在 D 格第一下夹空，原因定位到手教表的开环落点误差（docs/roadmap.md 2026-12-12 18:40）；12-13 真机 D 格加修正首抓 4/4（瓶子 2、杯子 2，docs/dcell-20261213.csv）。2026-12-18 从物体库里手写的两处（cup、toner 的 poses.upright）总结成规则
+
+- id: tall_landing_correct
+  version: 1
+  when: {has_demo: true, tall_at_demo: true}
+  then: {aim_correct: landing_field}
+  why: 没分摆法的物体认不出"立着"：示范的合爪处比正常悬停位还高，就当它是立着的高物体，和上一条同样处理。落点误差是机械臂和手教表这边的，不是物体的，所以对没见过的物体也成立
+  origin: 2026-12-13 N01 眼药水瓶（示范 1.05 个 UP，没分摆法）：D 格不修那次夹住了但读数只落后指令 26、是斜着夹的，修了以后落后 38，和 C 格一样；当时 aim_correct 是手写的，记了一次手改配置。本人 2026-12-18 定：新物体立着时落点修正默认开，由 rt capture fit 按这条写。不高的立着物体（像杯子，0.35 个 UP）这条认不出来，要标摆法（rt capture label）走上一条
 
 - id: default_hover
   version: 1

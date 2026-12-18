@@ -19,7 +19,9 @@
     rt capture empty --region R       拍空桌面：先到拍照姿态（要动就先问），语音提示，再拍
     rt capture photo --object OBJ [--shots N]   拍物体照片登记外观（1–3 张），流程同上
     rt capture touch                  量一个点"抓取位到桌面"的差量（会动，逐条确认，方向键往下点）
-    rt capture demo --object OBJ      录一条遥操作示范（会动）
+    rt capture demo --object OBJ      录一条遥操作示范（会动）；登记过外观的物体没定位到就不录
+    rt capture fit --object OBJ [--out-of-range clamp|give_up --why "…"]   示范 → 抓放参数（不碰硬件）；高度出了启动器的范围时由本人选，
+                                      终端里当场问，没有终端要带 --out-of-range
     rt capture view --region R        去能拍到这个区域的姿态（会动）；rt capture recover 抬高回停放位（会动）
     rt capture park [--dry-run]       从停放位附近（五个关节都差 500 计数以内、项目二认不出的姿态）慢速走回停放位（会动；--dry-run 只说路线）
     rt capture wristref --object OBJ --pose P   拍手腕参考画面：到示范位置的夹取高度，本人摆瓶子，合爪推正后拍，再标定（会动，本人终端里跑）
@@ -444,9 +446,28 @@ def _confirm(question: str) -> bool:
     return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
 
 
+def _fit_decider(a):
+    """rt capture fit：高度出了启动器的范围时怎么问本人（本人 2026-12-18 定："每次由我决定"）。
+    命令行给了 --out-of-range 就不问；终端里用试验那一套问法（先丢掉已经敲进去的键，直接回车不算，答错了再问）；没有终端返回 None，fit 什么都不写。"""
+    if a.out_of_range is not None or not sys.stdin.isatty():
+        return None
+
+    def decide(text: str, choices: tuple) -> str | None:
+        from . import trial          # 真要问的时候才 import（它带着队列、任务层、验证器）；高度在范围里的 fit 用不着
+
+        try:
+            return trial.Human().ask("fit_k_out_of_range", text, choices=choices, object=a.object)
+        except KeyboardInterrupt:
+            return None              # Ctrl-C：没选，fit 什么都不写
+
+    return decide
+
+
 def cmd_capture(a) -> None:
     if a.slot is not None:
         raise SystemExit("--slot 槽位示教尚未实现，未开始采集。普通物体示范请省略 --slot。")
+    if a.action != "fit" and (a.out_of_range is not None or a.why is not None):
+        raise SystemExit("--out-of-range、--why 只用于 rt capture fit")
     from . import capture       # 采集才用得到 OpenCV 和适配器，别的命令不付这个启动时间
 
     confirm = _confirm
@@ -479,7 +500,7 @@ def cmd_capture(a) -> None:
     if a.action == "fit":
         if not a.object:
             raise SystemExit("fit 要给 --object")
-        return emit(capture.fit_demo(sc, a.object))
+        return emit(capture.fit_demo(sc, a.object, out_of_range=a.out_of_range, why=a.why, decide=_fit_decider(a)))
     if a.action == "label":
         if not a.object or not (a.poses or a.material):
             raise SystemExit("label 要给 --object，以及 --poses 1=名字,2=名字 或 --material")
@@ -676,6 +697,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--yes", action="store_true", help="不在终端里逐条问（调用方已经确认过）；仍然需要 --allow-motion")
     p.add_argument("--slot", help="预留的槽位示教参数，尚未实现，指定时会拒绝采集")
     p.add_argument("--trial", action="store_true", help="demo：试录，不写进库")
+    p.add_argument("--out-of-range", choices=["clamp", "give_up"],
+                   help="fit：算出的高度出了启动器的范围时本人选的办法（clamp 夹到边界 / give_up 放弃这件）；只在本人选过以后带。没出范围时不用")
+    p.add_argument("--why", help="fit：和 --out-of-range 一起，记下为什么这么选")
     p.add_argument("--keep-empty", action="store_true", help="register：已有空桌面照片就不重拍")
     p.add_argument("--shots", type=int, help="photo：连着拍几张，每张之间语音提示换位置（默认 1）；wristref：摆几次瓶子（默认 3）")
     p.add_argument("--delay", type=float, default=5.0, help="语音提示之后等几秒再拍")
