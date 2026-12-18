@@ -269,11 +269,7 @@ def cmd_ask(a) -> None:
     print(f"  {'可以执行' if rec['executable'] else '不执行：' + rec['why']}；记录 {rec.get('file')}", file=sys.stderr)
     if a.plan_only or not rec["executable"]:
         return emit(dict(ok=rec["executable"], started=False, plan=rec))
-    decider = None
-    if a.recovery == "model":
-        def decider(ex, out, events, options):
-            sit = tasklayer.situation(ex, out, events, with_verify=True)
-            return dict(tasklayer.recover(planner, sit, options), input=sit)
+    decider = tasklayer.recovery_decider(planner) if a.recovery == "model" else None
     emit(queue.run(None, name, items=queue.items_for_recipes(rec["out"]["recipes"]), plan=rec, decider=decider, **_queue_hooks(a, name, real)))
 
 
@@ -291,7 +287,8 @@ def cmd_trial(a) -> None:
                 if not (a.external and a.external_cwd):
                     raise SystemExit("外部运行器要 --external（命令）和 --external-cwd（在哪个目录里跑）一起给")
                 runner = dict(kind="external", command=a.external.split(), cwd=a.external_cwd, timeout_s=a.external_timeout)
-            spec = trial.make_spec(a.id, a.seed, a.objects, a.cells, types, pose_object=a.pose_object, task=a.task, runner=runner)
+            spec = trial.make_spec(a.id, a.seed, a.objects, a.cells, types, pose_object=a.pose_object, task=a.task, runner=runner,
+                                   planner=a.planner, recovery=a.recovery)
         except ValueError as e:
             raise SystemExit(str(e)) from None
         errs = trial.check_spec(spec)
@@ -302,7 +299,8 @@ def cmd_trial(a) -> None:
             raise SystemExit(f"{out} 已经有了。规格是预先登记的一部分，不随手重生成；确实要换，加 --replace")
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(spec, ensure_ascii=False, indent=1) + "\n")
-        return emit(dict(ok=True, file=str(out), id=spec["id"], seed=spec["seed"], trials=[(t["id"], t["disturbance"]["type"]) for t in spec["trials"]]))
+        return emit(dict(ok=True, file=str(out), id=spec["id"], seed=spec["seed"], planner=spec.get("planner"), recovery=spec.get("recovery"),
+                         trials=[(t["id"], t["disturbance"]["type"]) for t in spec["trials"]]))
     if not a.spec:
         raise SystemExit(f"{a.action} 要给 --spec 规格文件")
     spec = trial.load_spec(a.spec)
@@ -316,19 +314,41 @@ def cmd_trial(a) -> None:
         done, every = trial.done_trials(spec, a.backend), trial.done_trials(spec)
         bad = trial.unreadable_records(spec)
         keys = ("started", "strict", "void", "stopped", "placed", "expected_placed")
-        rows = []
+        # 进度是按"一组条件"看的：记录的身份是（试验编号，condition_id）。默认看这份规格现在跑会落在的那一组；
+        # 别的组（换过规划器、恢复方式、验证器或定位器版本，或者是没记条件的旧记录）不算"跑过了"，在 arms 里各列各的，--condition 看那一组
+        now = trial.condition_brief(trial.planned_conditions(spec))
+        cid = a.condition or now["condition_id"]
+
+        def first(sums: list) -> dict | None:
+            return next((s for s in sums if s.get("started") and not s.get("void")), None)     # 算数的那一条：第一条开始了、没作废的
+
+        rows, ours = [], {}
         for t in spec["trials"]:
             recs = [json.loads((trial.record_dir(spec["id"]) / n).read_text()) for n in done[t["id"]]]
             # 和汇总脚本同一条规矩：种子、试验卡和这份规格不一样的记录不算（原来这里照算，"跑过了几次"会比汇总里算数的多）
-            sums = [r["summary"] for r in recs if trial.record_mismatch(spec, r) is None]
-            counted = next((s for s in sums if s.get("started") and not s.get("void")), None)     # 算数的那一条：第一条开始了、没作废的
+            ours[t["id"]] = [r for r in recs if trial.record_mismatch(spec, r) is None]
+            sums = [r["summary"] for r in ours[t["id"]] if trial.record_mismatch(spec, r, cid) is None]
+            counted = first(sums)
             rows.append(dict(trial=t["id"], disturbance=t["disturbance"]["type"], records=len(sums),
-                             other_backends=len([n for n in every[t["id"]] if n not in bad]) - len(recs), other_spec=len(recs) - len(sums),
-                             unreadable=[n for n in bad if n.startswith(t["id"] + "_")],
+                             other_backends=len([n for n in every[t["id"]] if n not in bad]) - len(recs), other_spec=len(recs) - len(ours[t["id"]]),
+                             other_conditions=len(ours[t["id"]]) - len(sums), unreadable=[n for n in bad if n.startswith(t["id"] + "_")],
                              counted=counted and {k: counted.get(k) for k in keys}, last=sums[-1] and {k: sums[-1].get(k) for k in keys} if sums else None))
+        arms = [dict(arm, current=arm["condition_id"] == now["condition_id"],
+                     done=sum(bool(first([r["summary"] for r in recs if trial.record_condition_id(r) == arm["condition_id"]])) for recs in ours.values()))
+                for arm in trial.arms([r for recs in ours.values() for r in recs])]
+        if a.condition and a.condition not in {arm["condition_id"] for arm in arms} | {now["condition_id"]}:
+            raise SystemExit(f"没有条件 {a.condition} 的记录。有的：{' '.join(arm['condition_id'] for arm in arms) or '（还没有记录）'}；现在这一组是 {now['condition_id']}")
         if bad:
             print(f"这些记录文件读不出来（不完整？），没有算进去，要人看一下：{' '.join(bad)}", file=sys.stderr)
-        return emit(dict(spec=spec["id"], backend=a.backend, done=sum(bool(r["counted"]) for r in rows), of=len(rows), unreadable=bad, trials=rows))
+        others = [arm for arm in arms if arm["condition_id"] != cid]
+        if others:
+            print("这份规格名下还有别的条件的记录，不算进这一组的进度（每组单独算，不合并）：\n"
+                  + "\n".join(f"  {arm['condition_id']}  {arm['planner']}（{arm['model']}），恢复 {arm['recovery']}"
+                              + ("，旧记录" if arm["legacy"] else "") + ("，现在这一组" if arm["current"] else "")
+                              + f"：{arm['done']}/{len(rows)}；看它：--condition {arm['condition_id']}" for arm in others), file=sys.stderr)
+        return emit(dict(spec=spec["id"], backend=a.backend, condition=dict(next((arm for arm in arms if arm["condition_id"] == cid), now),
+                                                                          current=cid == now["condition_id"]),
+                         done=sum(bool(r["counted"]) for r in rows), of=len(rows), unreadable=bad, arms=arms, trials=rows))
     if a.action == "look":
         # 只拍照、读姿态，不动机械臂。真机上照样要本人放行（硬规则 1），不要 --allow-motion
         name = config.backend_name()
@@ -382,7 +402,8 @@ def cmd_trial(a) -> None:
     print(f"试验 {a.trial}：" + ("没开始" if not sm.get("started") else ("作废" if sm["void"] else "成功（严格）" if sm["strict"] else "没成")
                                + f"，放好 {sm['placed']}/{sm['expected_placed']}，没过的检查 {[k for k, v in sm['checks'].items() if not v]}")
           + f"；记录 {out['file']}", file=sys.stderr)
-    emit(dict(ok=True, trial=a.trial, file=out["file"], stopped=out.get("stopped"), summary={k: v for k, v in sm.items() if k != "objects"}))
+    emit(dict(ok=True, trial=a.trial, file=out["file"], stopped=out.get("stopped"), condition_id=out.get("condition_id"),
+              summary={k: v for k, v in sm.items() if k != "objects"}))
 
 
 def cmd_bridge(a) -> None:
@@ -658,6 +679,10 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--per-type", type=int, default=2, help="make：每种干扰几次试验")
     p.add_argument("--pose-object", help="make：摆法随机的那件物体（D1 换的也是它）")
     p.add_argument("--task", default="T1", help="make：任务的名字（只是记录）")
+    p.add_argument("--planner", default="keyword", help="make：这一组用哪个规划器（keyword 默认，不联网 | claude | deepseek：要凭据、花钱）；写进规格")
+    p.add_argument("--recovery", choices=["policy", "model"], default="policy",
+                   help="make：一件失败、配方说交给任务层时谁来选：policy = 固定规矩（默认）；model = 规划器（要配模型规划器）；写进规格")
+    p.add_argument("--condition", help="status：看哪一组条件的进度（condition_id）；不给 = 这份规格现在跑会落在的那一组")
     p.add_argument("--external", help="make：不走这个仓库的任务层和队列，每次试验跑这条命令（A 组冻结的脚本，例如 ./run_task.sh）")
     p.add_argument("--external-cwd", help="make：那条命令在哪个目录里跑（A 组的工作目录）")
     p.add_argument("--external-timeout", type=float, default=300.0, help="make：那条命令每次最多跑几秒（方案里 T0 每次限时 5 分钟）")

@@ -2,7 +2,10 @@
 最后复查一轮，写一条试验记录。设计和判定标准见 docs/eval-plan.md 和预先登记文件（evals/<规格>/prereg.md）。
 
 这里不做新的决定，只是把已有的东西按试验的规矩串起来：
-- 指令 → 配方顺序：任务层（tasklayer.plan）。
+- 指令 → 配方顺序：任务层（tasklayer.plan），用规格里写的规划器（planner，默认 keyword）。
+- 一件失败、配方说交给任务层时谁来选：规格里的 recovery（policy = 队列的固定规矩，默认；model = 规划器，和 rt ask --recovery model 同一条路）。
+- 每条记录带 conditions（实际用的规划器及配置、恢复方式、验证、次数、验证器和定位器的版本，加出处）和 condition_id。
+  记录的身份是（试验编号，condition_id）：同一份规格名下不同条件的记录，进度和汇总都分开算，不合并。
 - 每一件：队列里的同一套（queue.run：同一个执行器、同一道安全门、同一个验证器），验证打开，按指令的顺序做、不挪到队尾。
 - 最后复查：把指令里的每一件再过一遍，起点区里找不到 = 已经搬走，找得到就再做一次。只复查一轮。
 - 人只在机械臂停着的时候动手：验证之前打标（先打标、后验证，标的时候看不到验证器的结论）、验证之后把垫子上的东西拿走、做规格里写的那一种干扰。
@@ -13,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
@@ -22,11 +26,18 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import config, library, procs, queue, tasklayer, verify
-from .runlog import RunLog
+from . import config, library, procs, queue, register, tasklayer, verify
+from .runlog import RunLog, tree_hash
 
-SPEC_VERSION = 1
-RECORD_VERSION = 1
+SPEC_VERSION = 2            # 2（2026-12-18）：规格带规划器和恢复方式（planner、recovery）；不再写第 1 版那四个没人读的字段（LEGACY_KNOBS）
+SPEC_VERSIONS = (1, 2)      # 第 1 版照旧能读、照旧跑（evals/ 里冻结的那几份）：planner 照用，没有 recovery = 固定规矩
+RECORD_VERSION = 2          # 2（2026-12-18）：记录带 conditions 和 condition_id；没有的是这之前写的，条件按 record_conditions 推
+RECOVERIES = ("policy", "model")
+# 试验里固定的做法，不是规格里的开关：代码里只有这一种，记进每条记录的 conditions。要让哪一项可调，先在 _body 里接上，再写进规格。
+VERIFY = True               # 每一件放下以后都验证（打标的钩子就挂在验证那一步上）
+KEEP_ORDER = True           # 按指令的顺序做，没找到的不挪到队尾
+SWEEP_ROUNDS = 1            # 最后复查一轮（_body 里就是一个 if；这个数只是照实记）
+LEGACY_KNOBS = ("verify", "keep_order", "attempts_per_item", "sweep_rounds")     # 第 1 版规格里写着、没有人读的四个字段
 GENERATOR = "trial-spec-v1"
 D_TYPES = ("D0", "D1", "D2", "D3", "D4")
 D_SUMMARY = {
@@ -67,13 +78,21 @@ def instruction_for(order: list[str]) -> str:
 
 
 def make_spec(spec_id: str, seed: int, objects: list[str], cells: list[str], types: list[str], pose_object: str | None = None,
-              poses: tuple = ("upright", "lying"), budget: dict | None = None, task: str = "T1", runner: dict | None = None) -> dict:
+              poses: tuple = ("upright", "lying"), budget: dict | None = None, task: str = "T1", runner: dict | None = None,
+              planner: str = "keyword", recovery: str = "policy") -> dict:
     """由种子生成全部试验的规格：每次的指令顺序、每件物体放在哪一格、会换摆法的那件怎么摆、哪一种干扰落在哪一件上。
 
     types：每次试验的干扰类型（例如每种 2 次），顺序由种子打乱。同一个种子、同样的参数，生成的规格逐字相同。
     约束（不满足就重抽顺序）：D1 的物体（pose_object）不能排第一——它要在前一件做完以后才被动；D2 的物体不能排第一——挪去的格子是第一件空出来的那格；
     D3 的物体不能排最后——它在后面一件做完时被放回来。
+    planner / recovery：这一组用哪个规划器、一件失败时谁来选怎么办（policy = 固定规矩，model = 规划器）。它们不进随机数：
+    同一个种子、换一个规划器，试验卡逐字相同，两组比的是同样的摆法。外部运行器（A 组）不走任务层，规格里没有这两项。
     """
+    if runner and (planner, recovery) != ("keyword", "policy"):
+        raise ValueError("外部运行器不走任务层，planner / recovery 对它不起作用，不能一起给")
+    bad = arm_problems(planner, recovery)
+    if bad:
+        raise ValueError("；".join(bad))
     if len(cells) < len(objects):
         raise ValueError(f"格子（{len(cells)}）比物体（{len(objects)}）少")
     bad = [t for t in types if t not in D_TYPES]
@@ -112,14 +131,47 @@ def make_spec(spec_id: str, seed: int, objects: list[str], cells: list[str], typ
                            expect={o: ("reported_not_placed" if dt == "D4" and o == d["object"] else "placed") for o in sorted(objects)}))
     return dict(spec_version=SPEC_VERSION, id=spec_id, task=task, generator=GENERATOR, seed=seed, scene="desk_v1",
                 objects=sorted(objects), cells=sorted(cells), pose_object=pose_object, poses=list(poses), types=sorted(types),
-                verify=True, keep_order=True, attempts_per_item=queue.MAX_ATTEMPTS, sweep_rounds=1, planner="keyword",
+                **({} if runner else dict(planner=planner, recovery=recovery)),
                 budget=dict(budget or DEFAULT_BUDGET), trials=trials, **({"runner": runner} if runner else {}))
+
+
+def spec_arm(spec: dict) -> tuple[str, str]:
+    """规格要的规划器和恢复方式。第 1 版规格没有 recovery：那时试验里只有固定规矩。"""
+    return spec.get("planner", "keyword"), spec.get("recovery", "policy")
+
+
+def arm_problems(planner: str, recovery: str) -> list[str]:
+    errs = []
+    if planner not in tasklayer.PLANNERS:
+        errs.append(f"没有规划器 {planner!r}，可选 {sorted(tasklayer.PLANNERS)}")
+    if recovery not in RECOVERIES:
+        errs.append(f"recovery 只能是 {' / '.join(RECOVERIES)}，不是 {recovery!r}")
+    elif recovery == "model" and planner == "keyword":
+        # keyword 的"恢复"就是那条固定规矩：写成 model，记录里多出一组名字不同、做法一样的条件
+        errs.append("recovery=model 要配一个模型规划器；keyword 规划器选恢复办法用的就是固定规矩，和 policy 没有区别")
+    return errs
+
+
+def fixed_knobs() -> dict:
+    return dict(verify=VERIFY, keep_order=KEEP_ORDER, attempts_per_item=queue.MAX_ATTEMPTS, sweep_rounds=SWEEP_ROUNDS)
+
+
+def knob_problems(spec: dict) -> list[str]:
+    """规格里写着、代码里没接上的开关（第 1 版的四个字段，或者手加的）：值和代码实际做的不一样就不能跑——
+    不然规格说"不验证"，试验照样验证，记录还挂在这份规格名下。只在跑之前查；读规格做汇总不查（旧数据永远要读得出来）。"""
+    real = fixed_knobs()
+    return [f"规格里 {k} = {spec[k]!r}，但试验里这一项是固定的 {real[k]!r}（这个字段没有接上，改它不起作用）" for k in LEGACY_KNOBS
+            if k in spec and spec[k] != real[k]]
 
 
 def check_spec(spec: dict) -> list[str]:
     errs = []
-    if spec.get("spec_version") != SPEC_VERSION:
-        errs.append(f"spec_version 是 {spec.get('spec_version')}，这里认 {SPEC_VERSION}")
+    if spec.get("spec_version") not in SPEC_VERSIONS:
+        errs.append(f"spec_version 是 {spec.get('spec_version')}，这里认 {' / '.join(str(v) for v in SPEC_VERSIONS)}")
+    if not spec.get("runner"):
+        errs += arm_problems(*spec_arm(spec))
+    elif spec.get("spec_version") != 1 and ("planner" in spec or "recovery" in spec):
+        errs.append("外部运行器的规格不该有 planner / recovery（它不走任务层，这两项不起作用）")
     ids = [t["id"] for t in spec.get("trials", [])]
     if len(set(ids)) != len(ids):
         errs.append("试验编号有重复")
@@ -242,6 +294,108 @@ def git_state() -> dict:
 
     head, status = git("rev-parse", "HEAD"), git("status", "--porcelain", "--", *CODE_PATHS)
     return dict(head=head.strip() if head else None, dirty=None if status is None else [ln[3:] for ln in status.splitlines() if ln.strip()])
+
+
+# ---------- 条件（这次试验是在什么设置下跑的）----------
+
+# 哪几项算"实验的一组"（condition_id 只由它们算）。别的（速度、库和 machine.yaml 的哈希、模型看到的清单、种子）是出处：记下来，
+# 汇总时不一样会提醒，但不拆组。以后加新的实验开关（记忆、主动感知……）：**用了才**往 conditions 里加键，并把键名加到这里——
+# 没有那个键的旧记录，condition_id 不变。
+ARM_KEYS = ("runner", "planner", "recovery", "verify", "keep_order", "attempts_per_item", "sweep_rounds", "verifier_version", "locator_version")
+PLANNER_PROVENANCE = ("sdk",)       # 规划器配置里只算出处的：SDK 包的版本（ready() 之前还不知道）
+# 这之前写的记录（没有 conditions）当时的固定做法：恢复只有固定规矩，验证开着，按指令顺序，一件最多 2 次，复查一轮
+LEGACY = dict(recovery="policy", verify=True, keep_order=True, attempts_per_item=2, sweep_rounds=1)
+
+
+def planner_settings(planner) -> dict:
+    """规划器实际的配置，建它的时候从环境变量读到的（模型 id、effort、思考开关）也在里面。发提示的规划器再带上提示模板的哈希。"""
+    if hasattr(planner, "settings"):
+        s = dict(planner.settings())
+    else:
+        s = {k: getattr(planner, k) for k in ("model", "effort", "max_tokens") if getattr(planner, k, None) is not None}
+    if planner.name == "keyword":
+        s.setdefault("model", tasklayer.KEYWORD_VERSION)
+    if hasattr(planner, "plan_prompt"):
+        s["prompt_template"] = tasklayer.prompt_template_sha()
+    return dict(name=planner.name, **s)
+
+
+def conditions(spec: dict, planner=None, recovery: str | None = None) -> dict:
+    """这次试验**实际用的**条件，记进试验记录。外部运行器（A 组）不走任务层、队列和验证器，只有 runner 一项加出处
+    （它冻结的代码的哈希在记录的 runner 里，改没改由汇总的 frozen_code 查）。"""
+    # machine.yaml 的哈希和每次运行的 run.yaml 里记的是同一个算法（runlog.RunLog.create）
+    prov = dict(machine_hash=hashlib.sha256((config.REPO / "machine.yaml").read_bytes()).hexdigest()[:12], seed=spec["seed"])
+    if spec.get("runner"):
+        return dict(runner="external", **prov)
+    return dict(planner=planner_settings(planner), recovery=recovery, **fixed_knobs(),
+                verifier_version=verify.VERSION, locator_version=register.VERSION, speed_k=queue.speed_k(),
+                libraries_hash=tree_hash(config.lib_dir()), catalog_hash=tasklayer.catalog_hash(tasklayer.catalog()), **prov)
+
+
+def planned_conditions(spec: dict) -> dict:
+    """这份规格现在跑的话是什么条件（建规划器只读环境变量，不读钥匙、不联网）。rt trial status 用它定"现在这一组"。"""
+    if spec.get("runner"):
+        return conditions(spec)
+    name, recovery = spec_arm(spec)
+    return conditions(spec, tasklayer.get_planner(name), recovery)
+
+
+def condition_id(cond: dict) -> str:
+    """实验的一组的记号：ARM_KEYS 那几项按固定写法排成 JSON 再取哈希。记录的身份是（试验编号，condition_id）。"""
+    arm = {k: cond[k] for k in ARM_KEYS if k in cond}
+    if isinstance(arm.get("planner"), dict):
+        arm["planner"] = {k: v for k, v in arm["planner"].items() if k not in PLANNER_PROVENANCE}
+    return hashlib.sha256(json.dumps(arm, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:10]
+
+
+def record_conditions(rec: dict) -> dict:
+    """一条记录的条件。有 conditions 的照用。这之前写的记录没有：规划器看它自己记的（plan.planner / plan.model），别的按当时的固定做法
+    （LEGACY），标 legacy。验证器和定位器的版本当时没记，这里不猜——所以旧记录和现在同样设置跑出来的不是同一组。"""
+    if isinstance(rec.get("conditions"), dict):
+        return rec["conditions"]
+    if rec.get("runner"):
+        return dict(runner="external", legacy=True)
+    plan = rec.get("plan") or {}
+    return dict(planner=dict(name=plan.get("planner") or "keyword", model=plan.get("model") or tasklayer.KEYWORD_VERSION), **LEGACY, legacy=True)
+
+
+def record_condition_id(rec: dict) -> str:
+    return condition_id(record_conditions(rec))
+
+
+def condition_brief(cond: dict) -> dict:
+    """给人看、给汇总的行用的几项。"""
+    p = cond.get("planner") or {}
+    return dict(condition_id=condition_id(cond), planner="external" if cond.get("runner") else p.get("name"), model=p.get("model"),
+                recovery=cond.get("recovery"), legacy=bool(cond.get("legacy")))
+
+
+def condition_text(cond: dict) -> str:
+    b, p = condition_brief(cond), cond.get("planner") or {}
+    more = "".join(f"，{k} {p[k]}" for k in ("effort", "thinking") if p.get(k) is not None)
+    what = "外部脚本（不走任务层）" if cond.get("runner") else f"规划器 {b['planner']}（{b['model']}{more}），恢复 {b['recovery']}"
+    return f"条件 {b['condition_id']}：{what}" + ("；旧记录，没有记条件，按当时的固定做法推的" if b["legacy"] else "")
+
+
+def arms(recs: list[dict]) -> list[dict]:
+    """这些记录分属哪几组条件，按第一次出现的先后。只看开始了的记录（没确认、排不出计划的不算试验，不为它单列一组）。"""
+    out: dict = {}
+    for r in recs:
+        if not r.get("started_run"):
+            continue
+        b = condition_brief(record_conditions(r))
+        out.setdefault(b["condition_id"], dict(b, records=0))["records"] += 1
+    return list(out.values())
+
+
+def cost_note(planner, recovery: str) -> str | None:
+    """用了花钱的规划器（或者让它选恢复办法）时，开始之前要让人看到的那句话；不花钱的是 None。"""
+    if not getattr(planner, "paid", False):
+        return None
+    p = planner_settings(planner)
+    return (f"这次试验用 {p['name']} 规划器（{p.get('model')}）：要联网、花钱。规划调用 1 次；"
+            + (f"恢复方式是 model：每次失败停下等决定时再调用 1 次（一件最多试 {queue.MAX_ATTEMPTS} 次，复查那一遍也算）"
+               if recovery == "model" else "恢复按固定规矩，不再调用模型"))
 
 
 # ---------- 人 ----------
@@ -489,8 +643,10 @@ def unreadable_records(spec: dict) -> list[str]:
     return bad + (sorted(p.name for p in d.glob("*.json.tmp")) if d.exists() else [])
 
 
-def record_mismatch(spec: dict, rec: dict) -> str | None:
-    """这条记录是不是这份规格的：种子一样、试验卡一样才算。汇总和进度用同一条规矩。"""
+def record_mismatch(spec: dict, rec: dict, condition: str | None = None) -> str | None:
+    """这条记录是不是这份规格的：种子一样、试验卡一样才算。汇总和进度用同一条规矩。
+    condition 给了（一个 condition_id）就再看是不是那一组条件的：记录的身份是（试验编号，condition_id），
+    同一份规格名下换了规划器、恢复方式、验证器或定位器版本跑的是另一组，不算"这个试验跑过了"，也不合在一起算。"""
     cards = {t["id"]: t for t in spec["trials"]}
     if rec.get("trial") not in cards:
         return "不是这份规格里的试验"
@@ -498,6 +654,8 @@ def record_mismatch(spec: dict, rec: dict) -> str | None:
         return "规格种子不一样"
     if rec.get("row") != cards[rec["trial"]]:
         return "试验卡和这份规格里的不一样（规格重新生成过？）"
+    if condition is not None and record_condition_id(rec) != condition:
+        return f"是另一组条件的记录（{record_condition_id(rec)}）"
     return None
 
 
@@ -509,9 +667,21 @@ def run_trial(spec: dict, tid: str, backend: str, make_ctx, human: Human, be, on
     if config.is_real(backend) and not allow_dirty and (code["head"] is None or code["dirty"] is None or code["dirty"]):
         raise SystemExit("真机试验要从干净的提交跑（代码和库不能有没提交的改动）：\n  "
                          + ("读不到 git 状态" if code["dirty"] is None or code["head"] is None else "\n  ".join(code["dirty"][:20])))
+    bad = knob_problems(spec)
+    if bad:
+        raise SystemExit("这份规格不能跑：\n  " + "\n  ".join(bad))
+    planner, recovery = None, None
+    if not spec.get("runner"):
+        name, recovery = spec_arm(spec)
+        planner = tasklayer.get_planner(name)
+        if hasattr(planner, "ready"):
+            planner.ready()         # 缺包、缺凭据在任何提问、任何调用之前就停（不联网）；之后配置里才有 SDK 的版本
+    cond = conditions(spec, planner, recovery)
     rec: dict = dict(record_version=RECORD_VERSION, spec=spec["id"], spec_seed=spec["seed"], trial=tid, task=spec.get("task"), row=row, backend=backend,
-                     code=code, speed_k=queue.speed_k(), started=datetime.now().isoformat(timespec="seconds"), started_run=False,
+                     code=code, speed_k=queue.speed_k(), conditions=cond, condition_id=condition_id(cond),
+                     started=datetime.now().isoformat(timespec="seconds"), started_run=False,
                      budget=dict(spec.get("budget") or DEFAULT_BUDGET))
+    print(condition_text(cond), file=sys.stderr, flush=True)
     path = record_dir(spec["id"])
     path.mkdir(parents=True, exist_ok=True)
     path = _fresh(path, f"{tid}_{datetime.now():%Y%m%d_%H%M%S}")
@@ -533,7 +703,11 @@ def run_trial(spec: dict, tid: str, backend: str, make_ctx, human: Human, be, on
 
     if spec.get("runner"):
         return _run_external(spec, row, backend, human, rec, finish, started)
-    plan = tasklayer.plan(row["instruction"], tasklayer.get_planner(spec.get("planner", "keyword")))
+    cost = cost_note(planner, recovery)
+    # 花钱的规划器：规划这一步在摆物体之前就要调用，所以先问一次。不答 y 就一次调用都不发，这次不算试验
+    if cost and human.ask("paid", f"【花钱】{cost}\n输入 y 继续；别的都不调用模型、这次不算试验", speak=False) != "y":
+        return finish(stopped="not_confirmed")
+    plan = tasklayer.plan(row["instruction"], planner)
     rec["plan"] = dict(planner=plan["planner"], model=plan["call"].get("model"), executable=plan["executable"], why=plan.get("why"),
                        recipes=(plan["out"] or {}).get("recipes"), file=plan.get("file"),
                        tokens={k: plan["call"].get(k) for k in ("input_tokens", "output_tokens") if plan["call"].get(k) is not None})
@@ -545,12 +719,15 @@ def run_trial(spec: dict, tid: str, backend: str, make_ctx, human: Human, be, on
     if bad:
         raise SystemExit("不能开始：\n  " + "\n  ".join(bad))
     human.ask("setup", card(spec, row) + "\n【摆物体】按上面的起点摆好，垫子清空。摆好按回车", speak=f"试验 {tid[1:].lstrip('0') or '0'}，按卡片摆好物体")
-    if human.ask("start", f"【开始】指令：{row['instruction']}\n开始以后中间不再问能不能动。输入 y 开始", speak="准备开始") != "y":
+    if human.ask("start", f"【开始】指令：{row['instruction']}\n" + (f"{cost}\n" if cost else "") + "开始以后中间不再问能不能动。输入 y 开始",
+                 speak="准备开始") != "y":
         return finish(stopped="not_confirmed")
+    # 恢复方式是 model：一件失败、配方说交给任务层时由规划器选（和 rt ask --recovery model 同一个函数）；policy 不给 decider，队列按规矩选
+    decider = tasklayer.recovery_decider(planner) if recovery == "model" else None
     st = _Run(spec, row, human, be, sc)
     started()
     try:
-        return finish(**_body(spec, row, backend, make_ctx, human, st, items, plan, on_final, preflight))
+        return finish(**_body(spec, row, backend, make_ctx, human, st, items, plan, on_final, preflight, decider))
     except BaseException as e:
         # 开始以后不管怎么断的（打标时 Ctrl-C、代码出错）都留一条记录：它算一次没成的试验，不会悄悄消失。
         # 结尾那几个问题没问到（closed = False）；确实是设备故障的，事后用 rt trial void 标作废。
@@ -564,16 +741,18 @@ def run_trial(spec: dict, tid: str, backend: str, make_ctx, human: Human, be, on
         raise
 
 
-def _body(spec: dict, row: dict, backend: str, make_ctx, human: Human, st: "_Run", items: list, plan: dict, on_final, preflight) -> dict:
+def _body(spec: dict, row: dict, backend: str, make_ctx, human: Human, st: "_Run", items: list, plan: dict, on_final, preflight, decider=None) -> dict:
     """开始以后的部分：主流程、最后复查、结尾的三个问题。返回要写进记录的字段。"""
     rec: dict = {}
-    hooks = dict(on_final=on_final, on_step=st.on_step, after_item=st.after_item, may_start=st.may_start)
-    main = queue.run(None, backend, make_ctx, True, lambda q: True, items=[dict(it) for it in items], plan=plan, defer=False, preflight=preflight, **hooks)
+    hooks = dict(on_final=on_final, on_step=st.on_step, after_item=st.after_item, may_start=st.may_start, decider=decider)
+    main = queue.run(None, backend, make_ctx, VERIFY, lambda q: True, items=[dict(it) for it in items], plan=plan, defer=not KEEP_ORDER,
+                     preflight=preflight, **hooks)
     sweep = None
     if main.get("started") and main.get("stopped") is None:
         # 最后复查：把指令里的每一件再过一遍。找不到 = 已经搬走；找得到（被放回来了，或者前面没做成）就再做
         st.stage = "sweep"
-        sweep = queue.run(None, backend, make_ctx, True, lambda q: True, items=[dict(it) for it in items], defer=False, abort_on=("not_found",), **hooks)
+        sweep = queue.run(None, backend, make_ctx, VERIFY, lambda q: True, items=[dict(it) for it in items], defer=not KEEP_ORDER,
+                          abort_on=("not_found",), **hooks)
     total = round(time.monotonic() - st.t0, 2)
     waited = human.seconds_since(st.t0)
     stopped = (None if main.get("started") else main.get("reason")) or main.get("stopped") or (sweep or {}).get("stopped")
@@ -981,7 +1160,7 @@ def mark_void(spec: dict, tid: str, why: str, backend: str | None = None) -> dic
     rec.update(void=why.strip(), void_marked=dict(t=datetime.now().isoformat(timespec="seconds"), after_the_fact=True))
     rec["summary"] = summarize(rec)
     _write_json(path, rec)
-    return dict(file=str(path), void=rec["void"], stopped=rec.get("stopped"))
+    return dict(file=str(path), void=rec["void"], stopped=rec.get("stopped"), condition_id=record_condition_id(rec))
 
 
 # ---------- 判定 ----------

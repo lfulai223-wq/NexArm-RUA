@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from nexarm_rt import config, library, stats, trial
+from nexarm_rt import config, library, stats, tasklayer, trial
 from nexarm_rt.backends import get_backend
 
 from test_trial import Person, Stops, go, spec_with
@@ -199,15 +199,24 @@ def test_compare_two_groups_and_main_writes_next_to_the_spec(tmp_path, monkeypat
 
 def test_the_registered_specs_are_what_their_seeds_generate():
     """规格文件是预先登记的一部分：手改过、或者生成器变了没重新登记，这里会不过。"""
+    def seeded(spec, made):
+        """登记的是第 1 版规格：由种子定的部分（试验卡和别的字段）要和现在生成的逐字相同。第 2 版多了 recovery、少了那四个没人读的字段；
+        旧文件里那四个字段的值要和代码实际做的一样（不然文件说的和跑的不是一回事）。"""
+        assert spec["spec_version"] == 1 and made["spec_version"] == trial.SPEC_VERSION == 2
+        assert {k: spec[k] for k in trial.LEGACY_KNOBS} == trial.fixed_knobs() and trial.knob_problems(spec) == []
+        assert trial.spec_arm(spec) == trial.spec_arm(made) == ("keyword", "policy") and not set(trial.LEGACY_KNOBS) & set(made)
+        drop = ("spec_version", "recovery", *trial.LEGACY_KNOBS)
+        return {k: v for k, v in spec.items() if k not in drop} == {k: v for k, v in made.items() if k not in drop}
+
     t1 = trial.load_spec(config.REPO / "evals/t1_1212/spec.json")
     types = [t for t in trial.D_TYPES for _ in range(2)]
-    assert t1 == trial.make_spec("t1_1212_bcd", 20261212, ["medbox_a", "cup", "toner"], list("BCD"), types, pose_object="toner")
+    assert seeded(t1, trial.make_spec("t1_1212_bcd", 20261212, ["medbox_a", "cup", "toner"], list("BCD"), types, pose_object="toner"))
     # 热身规格也登记了（2026-12-12 减到三件、三格时一起重新生成的，见 evals/t1_1212/prereg.md 第 2 节）
     warm = trial.load_spec(config.REPO / "evals/t1_1212/warmup_spec.json")
-    assert warm == trial.make_spec("t1_warm_1212_bcd", 20261211, ["medbox_a", "cup", "toner"], list("BCD"), ["D0", "D2", "D3"], pose_object="toner",
-                                   task="T1-warmup")
+    assert seeded(warm, trial.make_spec("t1_warm_1212_bcd", 20261211, ["medbox_a", "cup", "toner"], list("BCD"), ["D0", "D2", "D3"], pose_object="toner",
+                                        task="T1-warmup"))
     t0 = trial.load_spec(config.REPO / "evals/t0_1212/b_spec.json")
-    assert t0 == trial.make_spec("t0b_1212", 20261213, ["medbox_a"], list("ABCD"), ["D0"] * 10, task="T0")
+    assert seeded(t0, trial.make_spec("t0b_1212", 20261213, ["medbox_a"], list("ABCD"), ["D0"] * 10, task="T0"))
 
 
 def test_the_registered_t1_spec_runs_through_on_mock_when_everything_works(tmp_path, monkeypatch):
@@ -220,3 +229,92 @@ def test_the_registered_t1_spec_runs_through_on_mock_when_everything_works(tmp_p
     assert {d: (v["k"], v["n"]) for d, v in res["by_disturbance"].items()} == {d: (2, 2) for d in trial.D_TYPES}
     assert res["recovery_under_disturbance"]["k"] == 8 and res["recovery_under_disturbance"]["n"] == 8 and res["false_completion"]["objects"] == 0
     assert res["objects_placed"]["k"] == 28 and res["objects_placed"]["n"] == 28          # 三件 × 10，两次 D4 各有一件本来就该报"没放好"
+
+
+# ---------- 条件：不同条件的记录不合在一起算 ----------
+
+def scripted(monkeypatch, spec):
+    """同一份规格换一个规划器（测试用的 scripted，排出来的顺序和 keyword 一样）：试验卡逐字相同，条件不同。"""
+    plans = {t["instruction"]: {"recipes": [f"{o.split('_')[0]}_to_pad" for o in t["order"]], "unsupported": [], "clarify": ""} for t in spec["trials"]}
+    monkeypatch.setitem(tasklayer.PLANNERS, "scripted", lambda: tasklayer.ScriptedPlanner(plans=plans))
+    return dict(spec, planner="scripted")
+
+
+def legacy(path):
+    """把一条记录改回这次改动之前的样子：没有 conditions、condition_id。"""
+    rec = json.loads(path.read_text())
+    path.write_text(json.dumps({k: v for k, v in rec.items() if k not in ("conditions", "condition_id")}, ensure_ascii=False))
+
+
+def test_two_arms_under_one_spec_id_are_reported_apart_never_pooled(tmp_path, monkeypatch, capsys, rt):
+    spec = several(("D0", "D0"))
+    other = scripted(monkeypatch, spec)
+    run(spec, "t01", Person(label="2"), tmp_path, monkeypatch)                      # keyword 组：t01 没成
+    time.sleep(1.05)
+    a = run(other, "t01", Person(), tmp_path, monkeypatch)                          # 另一组：同一个试验编号，不是"重复跑"
+    run(other, "t02", Person(), tmp_path, monkeypatch)
+    kw, sc = trial.condition_id(trial.planned_conditions(spec)), a["condition_id"]
+    assert kw != sc and a["conditions"]["planner"] == dict(name="scripted") and trial.record_mismatch(spec, a) is None
+    assert "另一组条件" in trial.record_mismatch(spec, a, kw) and trial.record_mismatch(spec, a, sc) is None
+    with pytest.raises(at.MixedConditions):                                         # 不给条件就不算：不替人挑，也不合并
+        at.analyze(spec, "mock")
+    k, s = at.by_condition(spec, "mock")
+    assert (k["condition"]["condition_id"], k["counted"], k["strict_success"]["k"], k["missing"], k["extra"]) == (kw, 1, 0, ["t02"], [])
+    assert (s["condition"]["condition_id"], s["counted"], s["strict_success"]["k"], s["missing"]) == (sc, 2, 2, [])
+    assert [(r["planner"], r["model"], r["recovery"], r["condition_id"]) for r in s["trials"]] == [("scripted", None, "policy", sc)] * 2
+    assert k["trials"][0]["planner"] == "keyword" and k["trials"][0]["model"] == tasklayer.KEYWORD_VERSION
+    assert any("别的条件" in w and sc in w for w in k["warnings"]) and [x["condition_id"] for x in s["other_conditions"]] == [kw]
+    assert at.by_condition(spec, "mock", condition=sc)[0]["counted"] == 2
+    with pytest.raises(SystemExit, match="没有条件"):
+        at.by_condition(spec, "mock", condition="0000000000")
+    f = tmp_path / "e" / "spec.json"
+    f.parent.mkdir()
+    f.write_text(json.dumps(spec))
+    capsys.readouterr()
+    assert at.main(["--spec", str(f), "--backend", "mock"]) == 0
+    printed = capsys.readouterr().out
+    assert "不合在一起算" in printed and printed.count("## unit（mock") == 2 and f"条件 {kw}：规划器 keyword" in printed and f"条件 {sc}：规划器 scripted" in printed
+    saved = json.loads(next((f.parent / "results").glob("analysis_mock_*.json")).read_text())
+    assert saved["mixed_conditions"] and [x["condition"]["condition_id"] for x in saved["arms"]] == [kw, sc] and "strict_success" not in saved
+    with pytest.raises(SystemExit, match="--condition"):                            # 比较也一样：先说清是哪一组
+        at.main(["--spec", str(f), "--compare", str(f), "--backend", "mock", "--no-save"])
+    with pytest.raises(SystemExit, match="--compare-condition"):
+        at.main(["--spec", str(f), "--condition", kw, "--compare", str(f), "--backend", "mock", "--no-save"])
+    assert at.main(["--spec", str(f), "--condition", kw, "--compare", str(f), "--compare-condition", sc, "--backend", "mock", "--no-save"]) == 0
+    assert "严格成功 0/1 对 2/2" in capsys.readouterr().out                           # 同一份规格的两组直接比
+    # 进度也按组：默认看这份规格现在跑会落在的那一组，另一组跑过的不算"跑过了"
+    st = rt("trial", "status", "--spec", str(f), "--backend", "mock")
+    assert (st["done"], st["of"], st["condition"]["condition_id"], st["condition"]["current"]) == (1, 2, kw, True)
+    assert [(r["records"], r["other_conditions"]) for r in st["trials"]] == [(1, 1), (0, 1)] and st["trials"][1]["counted"] is None
+    assert [(x["condition_id"], x["planner"], x["done"], x["records"], x["current"]) for x in st["arms"]] == [(kw, "keyword", 1, 1, True), (sc, "scripted", 2, 2, False)]
+    st = rt("trial", "status", "--spec", str(f), "--backend", "mock", "--condition", sc)
+    assert (st["done"], st["condition"]["planner"], st["condition"]["current"]) == (2, "scripted", False)
+    with pytest.raises(SystemExit, match="没有条件"):
+        rt("trial", "status", "--spec", str(f), "--backend", "mock", "--condition", "0000000000")
+
+
+def test_records_from_before_conditions_were_recorded_form_their_own_legacy_arm(tmp_path, monkeypatch, capsys):
+    spec = several(("D0", "D0"))
+    run(spec, "t01", Person(), tmp_path, monkeypatch)
+    run(spec, "t02", Person(label="2"), tmp_path, monkeypatch)
+    before = at.analyze(spec, "mock")
+    for p in trial.record_dir("unit").glob("t0*.json"):
+        legacy(p)
+    res = at.analyze(spec, "mock")                                                  # 只有旧记录：照旧是一份，数字和带条件时一样
+    old = res["condition"]["condition_id"]
+    assert res["condition"] == dict(condition_id="6b152fd10c", planner="keyword", model="keyword-v1", recovery="policy", legacy=True, records=2)
+    assert res["conditions"] == dict(planner=dict(name="keyword", model="keyword-v1"), **trial.LEGACY, legacy=True)
+    assert all(res[k] == before[k] for k in ("counted", "strict_success", "by_disturbance", "objects_placed", "false_completion", "verifier"))
+    assert [(r["trial"], r["strict"], r["planner"], r["recovery"]) for r in res["trials"]] == [("t01", True, "keyword", "policy"), ("t02", False, "keyword", "policy")]
+    assert "旧记录" in at.text(res) and not any("条件" in w for w in res["warnings"]) and res["provenance"]["libraries_hash"] == []
+    # 现在同样的设置再跑：验证器、定位器的版本旧记录没记，不当成同一组（不是"重复跑"，也不补进旧的那一组）
+    time.sleep(1.05)
+    new = run(spec, "t02", Person(), tmp_path, monkeypatch)
+    assert new["condition_id"] != old and new["conditions"]["verifier_version"] and new["conditions"]["locator_version"]
+    o, n = at.by_condition(spec, "mock")
+    assert (o["condition"]["legacy"], o["counted"], o["strict_success"]["k"], o["extra"]) == (True, 2, 1, [])
+    assert (n["condition"]["legacy"], n["counted"], n["strict_success"]["k"], n["missing"]) == (False, 1, 1, ["t01"])
+    # A 组（外部脚本）的旧记录：一组，和现在的外部记录同一个记号（它冻结的代码改没改由 frozen_code 查，不拆组）
+    ext = dict(runner=dict(kind="external"), plan=dict(planner="external"), started_run=True)
+    assert trial.record_conditions(ext) == dict(runner="external", legacy=True)
+    assert trial.record_condition_id(ext) == trial.condition_id(trial.conditions(dict(spec, runner=dict(kind="external")))) != old

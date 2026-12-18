@@ -556,6 +556,14 @@ def get_planner(name: str):
     return PLANNERS[name]()
 
 
+def recovery_decider(planner, with_verify: bool = True):
+    """queue.run 的 decider：一件失败、配方说交给任务层时，把情况摘要交给规划器选。rt ask --recovery model 和 rt trial（规格里 recovery=model）共用。"""
+    def decider(ex: dict, out: dict, events: list[dict], options: list[str]) -> dict:
+        sit = situation(ex, out, events, with_verify=with_verify)
+        return dict(recover(planner, sit, options), input=sit)
+    return decider
+
+
 def recover(planner, sit: dict, options: list[str]) -> dict:
     """让规划器在 options 里选一个。没给出有效答案（网络、拒答、格式）时按规矩选，并且记下来是规矩选的。"""
     res = planner.recover(sit, options)
