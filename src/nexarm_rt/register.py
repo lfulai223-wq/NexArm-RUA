@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import cv2
 import numpy as np
 
@@ -18,6 +20,47 @@ DIFF_T = 28                     # 三个通道里差得最多的那个超过它�
 ROI_PAD = 40                    # 区域范围是"物体中心"能到的范围；找轮廓时四边各放宽这么多像素，免得靠边的物体被切掉一截
 AREA = (150, 12000)             # 轮廓面积范围（像素）；比它小的当噪声，比它大的多半是手臂或人。下限原来是 300（按药盒定的）：
                                 # 2026-12-06 真相机上金属小杯子倒扣在垫子上只有 274，被当成噪声丢了；同一批 7 张真照片里下限降到 60 也没有多出别的块
+MIN_HIST = 0.5                  # 颜色分（直方图交集）到这个数才算对得上；原来是 match 的默认参数，2026-12-18 提成常数（数没变），好记进定位结果
+
+# 决定"哪一块是物体"的常数的名字（定义散在这个文件各处）。params() 把现在的值收成一份，rtlocate 记进每次定位的结果；
+# 离线回放（scripts/replay_locate.py）用 locate(params=…) 只在那一次调用里换掉其中几个。改这些常数的默认值要把 VERSION 加 1。
+# ROI_PAD 在这里只是记录：范围是适配器按它算好放进 rtlocate 命令里的，回放时已经定了。
+# 登记时才用的（FRAGMENT_*、build_appearance 的 margin）不在这里：它们改的是外观记录，不是这一次定位。
+PARAM_NAMES = ("DIFF_T", "ROI_PAD", "AREA", "MIN_HIST", "IN_BOUNDS_MARGIN", "THIN_BOUNDS_MARGIN", "THIN_MIN_HIST", "THIN_MIN_ELONG",
+               "MERGE_MAX_SEGS", "MERGE_ANGLE_DEG", "MERGE_OFF_PX", "MERGE_GAP_PX", "MERGE_SEG_MAX_WIDTH",
+               "POSE_TIE", "AXIS_MIN_ELONG", "AXIS_TOL_DEG", "REGION_MIN_PHOTOS")
+
+
+def params() -> dict:
+    """现在生效的定位参数（上面那些常数），普通的数和列表，能直接写进 JSON。"""
+    g = globals()
+    return {k: list(g[k]) if isinstance(g[k], tuple) else g[k] for k in PARAM_NAMES}
+
+
+@contextlib.contextmanager
+def _params_overridden(over: dict):
+    """只在这一段里把几个常数换掉，出来时（包括出错时）换回去。只给离线回放用：真机路径（启动器的 rtlocate）不传 params，走不到这里。
+    做法是临时改模块里的常数，所以不能在多线程里用。名字不认识、类型对不上都报错，不猜。"""
+    g = globals()
+    new = {}
+    for k, v in over.items():
+        if k not in PARAM_NAMES:
+            raise ValueError(f"没有这个定位参数：{k}（有的：{', '.join(PARAM_NAMES)}）")
+        old = g[k]
+        if isinstance(old, tuple):
+            if not isinstance(v, (list, tuple)) or len(v) != len(old) or not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v):
+                raise ValueError(f"{k} 要 {len(old)} 个数，给的是 {v!r}")
+            new[k] = tuple(v)
+        elif isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"{k} 要一个数，给的是 {v!r}")
+        else:
+            new[k] = float(v) if isinstance(old, float) else int(v) if float(v).is_integer() else v
+    saved = {k: g[k] for k in new}
+    g.update(new)
+    try:
+        yield
+    finally:
+        g.update(saved)
 
 
 def small(img: np.ndarray) -> np.ndarray:
@@ -128,7 +171,7 @@ def fragments_near(img: np.ndarray, empty: np.ndarray, contour: np.ndarray, gap:
 
 
 def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None = None, rivals: list[dict] | None = None,
-           region: str | None = None, split: bool = True, vp=None, inside=None) -> dict | None:
+           region: str | None = None, split: bool = True, vp=None, inside=None, params: dict | None = None) -> dict | None:
     """在一张新照片里找登记过的物体：所有变化块里，尺寸对得上、颜色最像的那一块。没有就是 None。
 
     rivals 是库里别的物体的外观：一块轮廓如果更像别的物体（那个物体的尺寸也对得上、颜色分更高），就不算这个物体的。
@@ -138,7 +181,12 @@ def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None
     vp：这张照片（相机像素）里竖直线的消失点，认"立着"用（见 _pose_by_axis）。不给就用登记照片里的竖直方向。
     inside(center, margin)：这个中心（相机像素）在不在区域范围里（区域的 bounds_px 外扩 margin）。给了就先把范围外的块去掉再挑：
     调用方本来也不要范围外的（p2 的 observe 报 outside_region），但它先被挑中会让后面几步退路不跑（2026-12-13 复查：垫子边那一条挡掉了斜着的筷子）。
+    params：只在这一次调用里换掉几个定位参数（{名字: 值}，名字见 PARAM_NAMES）。离线回放比变体用；不给（真机路径）就是模块里的常数，什么都不变。
     """
+    if params:
+        with _params_overridden(params):
+            return locate(img, empty, app, roi, rivals=rivals, region=region, split=split, vp=vp, inside=inside)
+
     def mine(c, part=False):
         return claim(c, app, rivals, region, part, vp=vp)
 
@@ -427,7 +475,7 @@ def base_point(fp: dict) -> list[float] | None:
     return [float(c[0]), float(c[1])]
 
 
-def match(fp: dict, app: dict, min_hist: float = 0.5, region: str | None = None, vp=None, thin: bool = False) -> dict:
+def match(fp: dict, app: dict, min_hist: float | None = None, region: str | None = None, vp=None, thin: bool = False) -> dict:
     """一块轮廓是不是登记过的这个物体：尺寸在范围内，颜色分布够像（直方图交集，0–1）。
 
     颜色和每一张登记照片分别比，取最像的那张（外观记录里有 hists 时）。原来是和几张的平均比：同一个物体在木桌面和白垫子上
@@ -435,6 +483,8 @@ def match(fp: dict, app: dict, min_hist: float = 0.5, region: str | None = None,
     thin=True（细长物体的细线，见 locate）：面积和宽的下限都不查（做差只剩多宽的一条线看朝向和光照，21:31 那条量出 4.8 px，合成的 2 px 线 3.4），
     改查够不够细长（长宽比到 8）；长度范围、宽的上限照查。
     """
+    if min_hist is None:
+        min_hist = MIN_HIST             # 不给就是模块常数（0.5，和原来的默认值一样）
     if thin:
         size_ok = (size_range(app, "length", region)[0] <= fp["length"] <= size_range(app, "length", region)[1]
                    and fp["width"] <= size_range(app, "width", region)[1] and elongation(fp) >= THIN_MIN_ELONG)
