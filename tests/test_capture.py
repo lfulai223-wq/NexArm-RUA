@@ -1180,3 +1180,88 @@ def test_fit_cli_asks_in_the_terminal_with_typed_answers(rt, monkeypatch):
     assert decide("高度出了范围", capture.FIT_RANGE_CHOICES) is None
     rt("capture", "fit", "--object", "cup", "--out-of-range", "clamp")      # 带了开关：不问
     assert fit.call_args.kwargs["decide"] is None
+
+
+# ---- 登记质量评价（2026-12-18，从 _process_photo 里拆出来的只读函数） ----
+def test_registration_quality_is_read_only_and_feeds_the_capture_result(sandbox):
+    """assess_registration 只读库：两张好照片 → ok；它的三个"找回"数和 _process_photo 报的自查是同一套；status 里带每个物体的结论。库里的文件一个字节不变。"""
+    sc, shoot = _photo_box(sandbox)
+    one = shoot(300, 232)
+    assert one["quality"]["recommendation"] == "recapture" and one["quality"]["problems"] == ["photo_rule_unmet"], one["quality"]
+    two = shoot(320, 170)
+    assert two["quality"] == dict(recommendation="ok", problems=[], found_back_rivals=dict(n=2, of=2, misses=[])), two["quality"]
+    assert _log_rows("photo_accepted")[1]["quality"] == two["quality"]
+    lib = sandbox / "lib"
+    before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in sorted(lib.rglob("*")) if p.is_file()}
+    q = capture.assess_registration(sc, "newthing")
+    assert {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in sorted(lib.rglob("*")) if p.is_file()} == before
+    assert q["recommendation"] == "ok" and q["photos"] == 2 and q["by_region"] == {"start": 2} and q["photo_rule"]["ok"] is True
+    assert q["found_back"] == q["found_back_rivals"] == q["found_back_current_empty"] == dict(n=2, of=2, misses=[])
+    assert q["confusable"] == {} and "empty_as_of_photo" not in q and "missing" not in q
+    st = capture.status(sc)
+    assert st["registration_quality"]["newthing"] == dict(recommendation="ok", problems=[])
+    assert "medbox_a" not in st["registration_quality"]                                     # 没有登记照片的物体不列
+    assert capture.assess_registration(sc, "medbox_a")["recommendation"] == "not_applicable"   # 药盒不靠登记照片
+    assert st["object_warnings"] == {}
+
+
+def test_registration_quality_names_what_is_wrong(sandbox):
+    """碎块 → review；外观对不上登记的那一块 → recapture；照片或外观读不到 → cannot_assess，并说缺哪个。都不抛异常。"""
+    import cv2
+
+    sc, shoot = _photo_box(sandbox)
+    shoot(300, 232, fragment=12)
+    shoot(320, 170)
+    q = capture.assess_registration(sc, "newthing")
+    assert q["problems"] == ["fragments"] and q["recommendation"] == "review" and list(q["fragments"]) == ["photos/01.png"], q
+
+    odir = sandbox / "lib/objects/newthing"
+    reg = json.loads((odir / "registration.json").read_text())
+    reg["photos"][1]["center"] = [reg["photos"][1]["center"][0] + 40, reg["photos"][1]["center"][1]]      # 登记记下的位置和照片里的对不上了
+    (odir / "registration.json").write_text(json.dumps(reg))
+    q = capture.assess_registration(sc, "newthing")
+    assert q["found_back"] == dict(n=1, of=2, misses=["photos/02.png"]) and "not_found_back" in q["problems"] and q["recommendation"] == "recapture", q
+
+    (odir / "photos/02.png").unlink()
+    q = capture.assess_registration(sc, "newthing")
+    assert q["recommendation"] == "cannot_assess" and q["missing"] == ["photos/02.png"], q
+    cv2.imwrite(str(odir / "photos/02.png"), np.zeros((360, 640, 3), np.uint8))
+    (odir / "appearance.npz").unlink()
+    q = capture.assess_registration(sc, "newthing")
+    assert q["recommendation"] == "cannot_assess" and q["missing"] == ["appearance.npz"], q
+    assert capture.assess_registration(sc, "nobody")["problems"] == ["no_photos"]
+
+
+def test_registration_quality_compares_each_photo_with_the_empty_table_of_its_day(sandbox):
+    """空桌面重拍过以后（旧的改名留着），老登记照片要和**拍它那时候**的空桌面比：不然桌面上多出来的东西会被当成"找不回"。
+    和现在的空桌面比的结果单独报（found_back_current_empty），不算登记质量的问题。2026-12-18 在真库上：按当时的 33/33，按现在的 23/33。"""
+    import cv2
+
+    sc, shoot = _photo_box(sandbox)
+    shoot(300, 232)
+    shoot(320, 170)
+    sdir = sandbox / "lib/scenes/desk_v1"
+    reg_p = sandbox / "lib/objects/newthing/registration.json"
+    reg = json.loads(reg_p.read_text())
+    for ph in reg["photos"]:
+        ph["time"] = "2026-12-10T12:00:00"
+    reg_p.write_text(json.dumps(reg))
+    rec = json.loads((sdir / "empty_start.json").read_text())
+    (sdir / "empty_start.json").write_text(json.dumps(dict(rec, recorded="2026-12-09T08:00:00")))
+    assert capture._empty_as_of(sc, "start", "2026-12-10T12:00:00") == sdir / "empty_start.png"
+
+    # 12-12 重拍：旧的按它自己的拍摄时间改名留着；新的空桌面上多了一大块东西，正好盖住第一张照片里物体的位置
+    (sdir / "empty_start.png").rename(sdir / "empty_start.20261209_080000.png")
+    new = np.full((360, 640, 3), 120, np.uint8)
+    cv2.rectangle(new, (250, 200), (350, 260), (200, 200, 40), -1)
+    cv2.imwrite(str(sdir / "empty_start.png"), new)
+    (sdir / "empty_start.json").write_text(json.dumps(dict(rec, recorded="2026-12-12T09:00:00")))
+    assert capture._empty_as_of(sc, "start", "2026-12-10T12:00:00").name == "empty_start.20261209_080000.png"
+    assert capture._empty_as_of(sc, "start", "2026-12-13T00:00:00").name == "empty_start.png"
+    assert capture._empty_as_of(sc, "start", "2026-12-01T00:00:00").name == "empty_start.png"      # 没有更早的：用现在这张
+    assert capture._empty_as_of(sc, "start", None).name == "empty_start.png"                       # 照片没记时间：用现在这张
+
+    q = capture.assess_registration(sc, "newthing")
+    assert q["found_back"]["n"] == 2 and q["recommendation"] == "ok", q
+    assert q["found_back_current_empty"]["n"] < 2 and "photos/01.png" in q["found_back_current_empty"]["misses"], q
+    assert q["empty_as_of_photo"] == {"photos/01.png": "empty_start.20261209_080000.png", "photos/02.png": "empty_start.20261209_080000.png"}

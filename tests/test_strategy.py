@@ -283,3 +283,27 @@ def test_a_grasp_of_the_wrong_object_can_be_marked_and_stops_counting_as_evidenc
     assert new["pick"] == rec["pick"] and "挂件" not in new["note"] and "plush" in new["note"]
     assert next(r for r in strategy.stats() if r["rule"] == used)["n"] == 0
     assert strategy.sync()["added"] == 0                                  # 已经在文件里：不会再收一次
+
+
+def test_object_files_are_checked_for_unknown_keys_and_the_library_is_clean():
+    """object.yaml 的键写错了以前没人报（读的地方都是 .get，写错的键等于没写）。check_object 只报不拦；库里现在的物体都没有问题。"""
+    import copy
+
+    for oid in ("cup", "medbox_a", "plush", "toner"):
+        assert library.object_warnings(oid) == [], oid
+    od = copy.deepcopy(library.obj("toner"))
+    assert library.check_object(od, "toner") == []
+    od["poses"]["upright"]["hover_extra"] = 1.0             # 该是 hover_extra_k
+    od["poses"]["upright"]["grasp"]["kup"] = 1.5            # 该是 k_up
+    od["algin"] = {"mode": "none"}
+    od["material"] = "glass"
+    od["registered"]["demo_pose"] = "standing"
+    got = library.check_object(od, "bottle")
+    assert any("'hover_extra'" in e and "'hover_extra_k'" in e for e in got), got
+    assert any("poses.upright.grasp." in e and "'kup'" in e and "'k_up'" in e for e in got), got
+    assert any("'algin'" in e and "'align'" in e for e in got), got
+    assert any("material" in e for e in got) and any("demo_pose" in e and "standing" in e for e in got), got
+    assert any("目录名是 'bottle'" in e for e in got), got
+    assert library.check_object([1, 2]) == ["不是一个映射"]
+    assert "poses.lying 应该是一个映射" in library.check_object(dict(id="x", names=["x"], poses={"lying": "guarded"}), "x")
+    assert library.object_warnings("no_such_object")[0].startswith("读不了")

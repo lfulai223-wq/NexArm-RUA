@@ -41,6 +41,79 @@ def obj(object_id: str) -> dict:
     return _load(config.lib_dir() / "objects" / object_id / "object.yaml")
 
 
+# object.yaml 里认识的键（2026-12-18，架构审计 3.2：原来读的人各读各的，拼错的键悄悄被忽略）。
+# 来历：库里现有的物体、RT-New 试点的两件、rt capture 建条目和 fit 会写的、适配器和规则会读的。加新键时在这里登记。
+_METHOD_KEYS = {"hover", "hover_extra_k", "aim", "aim_correct", "align", "grasp", "grip", "place"}        # 抓法：顶层和每个摆法里都能写
+OBJECT_KEYS = {
+    "": {"schema_version", "id", "names", "material", "material_source", "registered", "detect", "shape", "poses", "size_mm", "stats",
+         "grip_max", "grip_max_source", "hover_rule", "aim_correct_rule", "fit_decision", "unusable"} | _METHOD_KEYS,
+    "registered": {"scene", "date", "by", "demo", "demo_pose", "pose_note", "demo_grip_max", "photo_rule"},
+    "detect": {"method"},
+    "align": {"mode", "act", "wrist_rel", "wrist_rel_source", "tol_ref_px", "step_max_ref_px", "total_max_ref_px", "calls_max", "min_score",
+              "probe_ref_px"},
+    "grip": {"mode", "cap", "judge", "source", "pin", "demo_command"},
+    "grasp": {"mode", "k_up", "fit_k_up", "hold_reading", "source", "note", "residual_counts", "res_counts", "start_k", "clearance_k",
+              "wrist_photo"},
+    "place": {"k_up", "rule", "source", "note", "required_pose", "demo_release_k", "demo_release_residual", "at"},
+    "shape": {"yaw_free"},
+    "size_mm": {"length", "width", "height"},
+    "stats": {"attempts", "successes", "last_failure"},
+}
+
+
+def check_object(od, object_id: str | None = None) -> list[str]:
+    """一份 object.yaml 里不认识的键和几样明显不对的值。返回问题列表，空表示没看出问题。**只报不拦**：值合不合法仍由用它的地方各自检查。"""
+    import difflib
+
+    if not isinstance(od, dict):
+        return ["不是一个映射"]
+    errs: list[str] = []
+
+    def keys(d: dict, where: str, allowed: set) -> None:
+        for k in d:
+            if k not in allowed:
+                near = difflib.get_close_matches(str(k), sorted(allowed), n=1)
+                errs.append(f"{where}不认识的键 {k!r}" + (f"（是不是 {near[0]!r}）" if near else ""))
+
+    def sections(d: dict, where: str) -> None:
+        for name, allowed in OBJECT_KEYS.items():
+            if name and name in d and d[name] is not None:
+                if isinstance(d[name], dict):
+                    keys(d[name], f"{where}{name}.", allowed)
+                else:
+                    errs.append(f"{where}{name} 应该是一个映射")
+
+    keys(od, "", OBJECT_KEYS[""])
+    sections(od, "")
+    poses = od.get("poses")
+    if poses is not None and not isinstance(poses, dict):
+        errs.append("poses 应该是一个映射")
+    for pose, var in (poses or {}).items() if isinstance(poses, dict) else ():
+        if not isinstance(var, dict):
+            errs.append(f"poses.{pose} 应该是一个映射")
+            continue
+        keys(var, f"poses.{pose}.", _METHOD_KEYS)
+        sections(var, f"poses.{pose}.")
+    if object_id is not None and od.get("id") != object_id:
+        errs.append(f"id 是 {od.get('id')!r}，目录名是 {object_id!r}")
+    names = od.get("names")
+    if not (isinstance(names, list) and names and all(isinstance(n, str) and n for n in names)):
+        errs.append("names 应该是非空的名字列表")
+    if od.get("material") is not None and od["material"] not in MATERIALS:
+        errs.append(f"material 只认 {sorted(MATERIALS)}，现在是 {od['material']!r}")
+    demo_pose = (od.get("registered") or {}).get("demo_pose") if isinstance(od.get("registered"), dict) else None
+    if demo_pose is not None and isinstance(poses, dict) and demo_pose not in poses:
+        errs.append(f"registered.demo_pose 是 {demo_pose!r}，poses 里没有这个摆法")
+    return errs
+
+
+def object_warnings(object_id: str) -> list[str]:
+    try:
+        return check_object(obj(object_id), object_id)
+    except (Missing, yaml.YAMLError) as e:
+        return [f"读不了：{e}"]
+
+
 def recipe_path(recipe_id: str) -> Path:
     return config.lib_dir() / "recipes" / f"{recipe_id}.yaml"
 
