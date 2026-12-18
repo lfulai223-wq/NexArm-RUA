@@ -4,9 +4,13 @@
     .venv/bin/python scripts/analyze_trials.py --spec evals/t1_1212/spec.json --compare evals/t0_1212/a_spec.json
     … --backend mock        拿模拟后端的记录试脚本（结果不是评测数字，文件名里带后端名）
     … --no-save             只打印
+    … --condition ID        只算这一组条件（condition_id）；--compare-condition ID 是 --compare 那份规格的
 
 口径（和 evals/<规格>/prereg.md 一致，改口径要改那份文件并写明日期）：
   - 每个试验编号只算**第一条**"开始了、没作废"的记录；后面再跑的不算，列在 extra 里。没开始的（没确认、排不出计划）不算试验。
+  - **不同条件的记录不合在一起算**（2026-12-18）：记录的身份是（试验编号，condition_id）——规划器及其配置、恢复方式、验证、次数、复查、
+    验证器和定位器的版本（trial.ARM_KEYS）。一份规格名下有几组条件的记录时每组各报一份并提醒；"第一条"是每组里的第一条。
+    这之前写的记录没有记条件，按当时的固定做法推（trial.record_conditions，标 legacy）。速度、提交、库的哈希不拆组，不一样时提醒。
   - 作废的列出原因，不进分母。作废只限设备故障，由本人在试验结束时当场定。
   - 成功 = trial.summarize 的 strict，用这个脚本运行时的判定代码重算；和记录里存的不一样时列在 rejudged 里。
   - rt trial look 只在定格子时用；第一次算数的试验开始以后再用的次数会列出来。
@@ -30,11 +34,16 @@ sys.path.insert(0, str(REPO / "src"))
 
 from nexarm_rt import config, stats, trial  # noqa: E402
 
-ANALYSIS_VERSION = 1
+ANALYSIS_VERSION = 2        # 2（2026-12-18）：按条件分组，结果和每一行带条件
+
+
+class MixedConditions(ValueError):
+    """这份规格名下有几组条件的记录，又没说算哪一组。analyze 不替人挑，也不合在一起算。"""
 
 
 def load_records(spec: dict, backend: str, runs: Path | None = None) -> dict:
-    """{试验编号: [记录, …]}（按文件名里的时间排），只留指定后端、同一个规格种子的。"""
+    """{试验编号: [记录, …]}（按文件名里的时间排），只留指定后端、同一个规格种子的。每条带上它的条件（_cid、_conditions）；
+    arms：这些记录分属哪几组条件。"""
     d = (runs or config.runs_dir()) / "trials" / spec["id"]
     out: dict = {t["id"]: [] for t in spec["trials"]}
     skipped = []
@@ -49,10 +58,11 @@ def load_records(spec: dict, backend: str, runs: Path | None = None) -> dict:
         if why:
             skipped.append(dict(file=p.name, why=why))
             continue
-        out[rec["trial"]].append(dict(rec, _file=p.name, _sha256=hashlib.sha256(p.read_bytes()).hexdigest()))
+        cond = trial.record_conditions(rec)
+        out[rec["trial"]].append(dict(rec, _file=p.name, _sha256=hashlib.sha256(p.read_bytes()).hexdigest(), _conditions=cond, _cid=trial.condition_id(cond)))
     # 写到一半留下的临时文件：旁边那条记录是旧的（多半是开始时留的底），完整的内容可能在这里面
     skipped += [dict(file=p.name, why="写到一半留下的临时文件（旁边那条记录可能是旧的）", unreadable=True) for p in sorted(d.glob("*.json.tmp"))] if d.exists() else []
-    return dict(by_trial=out, skipped=skipped)
+    return dict(by_trial=out, skipped=skipped, arms=trial.arms([r for recs in out.values() for r in recs]))
 
 
 def pick(recs: list[dict]) -> dict:
@@ -70,6 +80,9 @@ def pick(recs: list[dict]) -> dict:
         else:
             extra.append(dict(file=r["_file"], strict=sm["strict"]))
     return dict(counted=counted, void=void, not_started=not_started, extra=extra)
+
+
+PROVENANCE = ("libraries_hash", "machine_hash", "catalog_hash")       # 不拆组的出处：一组里不一样时提醒（旧记录没有，是 None）
 
 
 def rate(k: int, n: int) -> dict:
@@ -91,11 +104,16 @@ def verdict_class(v: str | None) -> str:
     return "pass" if v == "pass" else "fail" if v == "fail" else "other"
 
 
-def analyze(spec: dict, backend: str, runs: Path | None = None) -> dict:
+def analyze(spec: dict, backend: str, runs: Path | None = None, condition: str | None = None) -> dict:
+    """一组条件的汇总。condition 不给：记录都是同一组时照算；有几组就不算（MixedConditions），由调用方每组各算一次。"""
     loaded = load_records(spec, backend, runs)
+    arms = loaded["arms"]
+    if condition is None and len(arms) > 1:
+        raise MixedConditions(f"{spec['id']} 名下有 {len(arms)} 组条件的记录（{' '.join(a['condition_id'] for a in arms)}），不合在一起算：给 condition")
+    by_trial = loaded["by_trial"] if condition is None else {k: [r for r in v if r["_cid"] == condition] for k, v in loaded["by_trial"].items()}
     rows, voids, extras, not_started, rejudged = [], [], [], [], []
     for t in spec["trials"]:
-        got = pick(loaded["by_trial"][t["id"]])
+        got = pick(by_trial[t["id"]])
         voids += [dict(trial=t["id"], **v) for v in got["void"]]
         extras += [dict(trial=t["id"], **v) for v in got["extra"]]
         not_started += [dict(trial=t["id"], **v) for v in got["not_started"]]
@@ -114,7 +132,9 @@ def analyze(spec: dict, backend: str, runs: Path | None = None) -> dict:
                          code_files=(r.get("runner") or {}).get("code_files"), code_links=(r.get("runner") or {}).get("code_links") or [],
                          machine_s=(sm["seconds"] or {}).get("machine"), human_s=(sm["seconds"] or {}).get("human"), skill_calls=sm["skill_calls"],
                          faults=sm["faults"], refusals=sm["refusals"], model_calls=sm["model_calls"], verify_vs_label=sm["verify_vs_label"],
-                         code=(r.get("code") or {}).get("head"), dirty=bool((r.get("code") or {}).get("dirty")), speed_k=r.get("speed_k")))
+                         code=(r.get("code") or {}).get("head"), dirty=bool((r.get("code") or {}).get("dirty")), speed_k=r.get("speed_k"),
+                         **{k: v for k, v in trial.condition_brief(r["_conditions"]).items() if k != "legacy"},
+                         **{k: r["_conditions"].get(k) for k in PROVENANCE}))
 
     n = len(rows)
     ok = [r for r in rows if r["strict"]]
@@ -131,6 +151,12 @@ def analyze(spec: dict, backend: str, runs: Path | None = None) -> dict:
     good = [x for x in vl if x["label"] == "on_slot"]
     out = dict(
         analysis_version=ANALYSIS_VERSION, spec=spec["id"], spec_seed=spec["seed"], task=spec.get("task"), backend=backend,
+        # 这一份算的是哪一组条件。conditions 是这一组第一条算数的记录里记的全文（出处那几项各次试验可能不一样，见 provenance）
+        condition=next((a for a in arms if a["condition_id"] == (condition or (arms[0]["condition_id"] if arms else None))), None),
+        conditions=next((r["_conditions"] for want in ([rows[0]["file"]] if rows else [None]) for recs in by_trial.values() for r in recs
+                         if r.get("started_run") and want in (None, r["_file"])), None),
+        other_conditions=[a for a in arms if condition is not None and a["condition_id"] != condition],
+        provenance={k: sorted({str(r[k]) for r in rows if r[k] is not None}) for k in PROVENANCE},
         made=datetime.now().isoformat(timespec="seconds"), judge=dict(record_version=trial.RECORD_VERSION, code=trial.git_state()["head"]),
         planned=len(spec["trials"]), counted=n, missing=[t["id"] for t in spec["trials"] if t["id"] not in {r["trial"] for r in rows}],
         strict_success=rate(len(ok), n), by_disturbance=by_type,
@@ -147,7 +173,7 @@ def analyze(spec: dict, backend: str, runs: Path | None = None) -> dict:
         frozen_code=frozen_code([dict(started=r.get("started"), code_files=(r.get("runner") or {}).get("code_files"),
                                       code_links=(r.get("runner") or {}).get("code_links") or [],
                                       code_sha256=(r.get("runner") or {}).get("code_sha256"), script_sha256=(r.get("runner") or {}).get("script_sha256"))
-                                 for recs in loaded["by_trial"].values() for r in recs if r.get("runner") and r.get("started_run")]),
+                                 for recs in by_trial.values() for r in recs if r.get("runner") and r.get("started_run")]),
         verifier=dict(
             kind="self_report" if any(r["external"] for r in rows) else "verifier",
             checks=len(vl), table={f"{lab}/{v}": c for (lab, v), c in sorted(table.items())},
@@ -204,6 +230,13 @@ def frozen_code(rows: list[dict]) -> dict:
 
 def warnings(res: dict) -> list[str]:
     w = []
+    if res.get("other_conditions"):
+        w.append(f"这份规格名下还有 {len(res['other_conditions'])} 组别的条件的记录（"
+                 + "；".join(f"{a['condition_id']} {a['planner']}（{a['model']}）恢复 {a['recovery']}，{a['records']} 条" for a in res["other_conditions"])
+                 + "）。它们没有算进这一份：不同条件的试验不合在一起报。")
+    diff = {k: v for k, v in (res.get("provenance") or {}).items() if len(v) > 1}
+    if diff:
+        w.append(f"这一组的试验之间出处不一样（库、machine.yaml 或模型看到的清单变过）：{diff}")
     bad = [x["file"] for x in res["skipped_files"] if x.get("unreadable")]
     if bad:
         w.append(f"有 {len(bad)} 个记录文件读不出来（不完整？），没有算进去：{' '.join(bad)}。它可能是某次试验该算数的第一条记录，要人看一下。")
@@ -262,6 +295,8 @@ def compare(a: dict, b: dict) -> dict:
 def text(res: dict) -> str:
     s = res["strict_success"]
     lines = [f"## {res['spec']}（{res['backend']}，算数的 {res['counted']}/{res['planned']}）", ""]
+    if res.get("conditions"):
+        lines.append(f"- {trial.condition_text(res['conditions'])}")
     lines += [f"- {w}" for w in res["warnings"]] + ([""] if res["warnings"] else [])
     if not res["counted"]:
         return "\n".join([*lines, "还没有算数的记录。"])
@@ -304,6 +339,18 @@ def compare_text(c: dict) -> str:
     return "\n".join(lines)
 
 
+def by_condition(spec: dict, backend: str, runs: Path | None = None, condition: str | None = None) -> list[dict]:
+    """这份规格的汇总，每组条件一份（通常就一份）。condition 给了就只算那一组；没有那一组的记录就停下，不拿别的组顶上。"""
+    arms = load_records(spec, backend, runs)["arms"]
+    if condition is not None:
+        if condition not in {a["condition_id"] for a in arms}:
+            raise SystemExit(f"{spec['id']}（{backend}）没有条件 {condition} 的记录。有的：{' '.join(a['condition_id'] for a in arms) or '（还没有开始了的记录）'}")
+        return [analyze(spec, backend, runs, condition)]
+    if len(arms) <= 1:
+        return [analyze(spec, backend, runs)]
+    return [analyze(spec, backend, runs, a["condition_id"]) for a in arms]
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--spec", required=True)
@@ -311,15 +358,29 @@ def main(argv=None) -> int:
     ap.add_argument("--backend", default="p2", choices=sorted(config.BACKENDS))
     ap.add_argument("--runs", help="记录所在的 runs 目录（默认是这个仓库的 runs/）")
     ap.add_argument("--no-save", action="store_true")
+    ap.add_argument("--condition", help="只算这一组条件（condition_id）。规格名下有几组条件的记录时，不给就每组各报一份")
+    ap.add_argument("--compare-condition", help="--compare 那份规格算哪一组条件")
     a = ap.parse_args(argv)
 
     runs = Path(a.runs) if a.runs else None
     spec = trial.load_spec(a.spec)
-    res = analyze(spec, a.backend, runs)
-    print(text(res))
-    out = dict(res)
+    got = by_condition(spec, a.backend, runs, a.condition)
+    if len(got) > 1:
+        note = (f"{spec['id']} 名下有 {len(got)} 组条件的记录。下面每组各报一份，**不合在一起算**；只看一组：--condition "
+                + " / ".join(r["condition"]["condition_id"] for r in got))
+        print(f"## 注意\n\n- {note}\n")
+        if a.compare:
+            raise SystemExit("两组比较要先说清是哪一组条件：加 --condition")
+    print("\n\n".join(text(r) for r in got))
+    res = got[0]
+    out = dict(res) if len(got) == 1 else dict(analysis_version=ANALYSIS_VERSION, spec=spec["id"], backend=a.backend, made=res["made"],
+                                               mixed_conditions=True, warnings=[note], arms=got)
     if a.compare:
-        other = analyze(trial.load_spec(a.compare), a.backend, runs)
+        others = by_condition(trial.load_spec(a.compare), a.backend, runs, a.compare_condition)
+        if len(others) > 1:
+            raise SystemExit(f"{others[0]['spec']} 名下有 {len(others)} 组条件的记录，比较要说清是哪一组：--compare-condition "
+                             + " / ".join(r["condition"]["condition_id"] for r in others))
+        other = others[0]
         print("\n" + text(other))
         out["compare"] = dict(compare(res, other), other=other)
         print("\n" + compare_text(out["compare"]))

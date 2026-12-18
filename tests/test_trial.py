@@ -703,3 +703,153 @@ def test_inverted_cup_on_pad_is_not_a_completion(table, tmp_path):
     assert (cup["label"], cup["verdict"], cup["reason"]) == ("on_pad_off", "fail", "placement_pose_off")
     assert not rec["summary"]["strict"] and not rec["summary"]["false_completions"]
     assert trial.object_reports(rec)["cup"]["system"] == "not_placed"
+
+
+# ---------- 条件：规划器、恢复方式进规格和记录 ----------
+
+def test_spec_carries_planner_and_recovery_and_no_knob_that_does_nothing(rt, sandbox):
+    made = trial.make_spec("s", 1, OBJECTS, list("ABCD"), ["D0", "D2"], pose_object="toner", planner="deepseek", recovery="model")
+    assert (made["spec_version"], made["planner"], made["recovery"]) == (2, "deepseek", "model") and trial.check_spec(made) == []
+    assert not set(trial.LEGACY_KNOBS) & set(made)                                   # 没人读的四个字段不再写
+    base = trial.make_spec("s", 1, OBJECTS, list("ABCD"), ["D0", "D2"], pose_object="toner")
+    assert trial.spec_arm(base) == ("keyword", "policy") and base["trials"] == made["trials"]       # 换规划器不动试验卡：两组摆法一样
+    for kw, word in ((dict(planner="gpt"), "没有规划器"), (dict(recovery="llm"), "recovery"), (dict(recovery="model"), "模型规划器")):
+        with pytest.raises(ValueError, match=word):
+            trial.make_spec("s", 1, OBJECTS, list("ABCD"), ["D0"], **kw)
+        assert any(word in e for e in trial.check_spec(dict(base, **kw)))            # 手改的规格文件一样拦
+    with pytest.raises(ValueError, match="外部运行器"):
+        trial.make_spec("s", 1, ["medbox_a"], list("ABCD"), ["D0"], runner=dict(kind="external", command=["./x"], cwd=".", timeout_s=60), planner="claude")
+    ext = trial.make_spec("s", 1, ["medbox_a"], list("ABCD"), ["D0"], runner=dict(kind="external", command=["./x"], cwd=".", timeout_s=60))
+    assert "planner" not in ext and "recovery" not in ext and any("planner" in e for e in trial.check_spec(dict(ext, planner="keyword")))
+    # 第 1 版规格照旧能读、照旧是 keyword + 固定规矩；第 3 版不认
+    old = spec_with("D0")
+    assert old["spec_version"] == 1 and trial.check_spec(old) == [] and trial.spec_arm(old) == ("keyword", "policy")
+    assert any("spec_version" in e for e in trial.check_spec(dict(old, spec_version=3)))
+    # 命令行
+    f = sandbox / "spec.json"
+    out = rt("trial", "make", "--id", "cli", "--seed", "3", "--objects", *OBJECTS, "--cells", "A", "B", "C", "D", "--types", "D0", "--per-type", "1",
+             "--planner", "deepseek", "--recovery", "model", "--out", str(f))
+    assert (out["planner"], out["recovery"]) == ("deepseek", "model") and json.loads(f.read_text())["recovery"] == "model"
+    with pytest.raises(SystemExit, match="模型规划器"):
+        cli.main(["trial", "make", "--id", "cli", "--seed", "3", "--objects", *OBJECTS, "--cells", "A", "B", "C", "D", "--recovery", "model", "--out", str(sandbox / "x.json")])
+
+
+def test_a_spec_field_the_code_does_not_honour_stops_the_run(table, tmp_path):
+    who = Person()
+    spec = dict(spec_with("D0"), verify=False)                                       # 规格说不验证，试验里验证是固定开着的
+    assert trial.check_spec(spec) == [] and trial.knob_problems(spec)                # 读得出来（旧数据的汇总不受影响），但不能跑
+    with pytest.raises(SystemExit, match="没有接上"):
+        go(spec, who, tmp_path)
+    assert who.asked == [] and not trial.record_dir("unit").exists()
+    assert trial.knob_problems(dict(spec_with("D0"), attempts_per_item=queue.MAX_ATTEMPTS, sweep_rounds=1)) == []
+
+
+def test_record_says_what_was_actually_used_and_the_condition_id_only_follows_the_arm(table, tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_SPEED_K", "0.5")
+    rec = go(spec_with("D0"), Person(), tmp_path)
+    c = rec["conditions"]
+    assert c == dict(planner=dict(name="keyword", model=tasklayer.KEYWORD_VERSION), recovery="policy", verify=True, keep_order=True,
+                     attempts_per_item=queue.MAX_ATTEMPTS, sweep_rounds=1, verifier_version=trial.verify.VERSION, locator_version=trial.register.VERSION,
+                     speed_k=0.5, libraries_hash=tree_hash(config.lib_dir()), catalog_hash=rec["conditions"]["catalog_hash"],
+                     machine_hash=c["machine_hash"], seed=0)
+    assert len(c["machine_hash"]) == 12 and c["catalog_hash"] == tasklayer.catalog_hash(tasklayer.catalog())
+    cid = rec["condition_id"]
+    assert cid == trial.condition_id(c) == trial.record_condition_id(rec) == trial.condition_id(trial.planned_conditions(spec_with("D0"))) and len(cid) == 10
+    assert json.loads(open(rec["file"]).read())["condition_id"] == cid and rec["record_version"] == 2
+    # 出处不拆组：速度、库、machine.yaml、清单、种子变了还是同一组
+    assert trial.condition_id(dict(c, speed_k=1.0, libraries_hash="x", machine_hash="y", catalog_hash="z", seed=9)) == cid
+    # 实验的一组里的每一项变了都是另一组
+    others = [dict(c, recovery="model"), dict(c, planner=dict(c["planner"], model="keyword-v2")), dict(c, verify=False), dict(c, keep_order=False),
+              dict(c, attempts_per_item=3), dict(c, sweep_rounds=2), dict(c, verifier_version=99), dict(c, locator_version=99)]
+    assert len({trial.condition_id(x) for x in others} | {cid}) == len(others) + 1
+    assert trial.condition_id(dict(c, memory="v1")) == cid                           # 不在 ARM_KEYS 里的键不算；以后加开关要同时加进去
+    # 模型规划器：建它时从环境变量读到的模型、思考开关都进记录和记号；SDK 版本只是出处
+    monkeypatch.setenv("RT_DEEPSEEK_MODEL", "deepseek-pro")
+    monkeypatch.setenv("RT_DEEPSEEK_THINKING", "off")
+    ds = tasklayer.DeepSeekPlanner(client=object())
+    d = trial.conditions(spec_with("D0"), ds, "model")
+    assert (d["planner"]["name"], d["planner"]["model"], d["planner"]["thinking"], d["recovery"]) == ("deepseek", "deepseek-pro", "off", "model")
+    assert d["planner"]["prompt_template"] == tasklayer.prompt_template_sha() and d["planner"]["sdk"] is None
+    ds.sdk = "openai 9.9.9"
+    assert trial.conditions(spec_with("D0"), ds, "model")["planner"]["sdk"] == "openai 9.9.9"
+    assert trial.condition_id(trial.conditions(spec_with("D0"), ds, "model")) == trial.condition_id(d)
+    monkeypatch.setenv("RT_DEEPSEEK_THINKING", "on")
+    assert trial.condition_id(trial.conditions(spec_with("D0"), tasklayer.DeepSeekPlanner(client=object()), "model")) != trial.condition_id(d)
+    cl = trial.conditions(spec_with("D0"), tasklayer.ClaudePlanner(model="claude-x", effort="low", client=object()), "policy")
+    assert cl["planner"] == dict(name="claude", model="claude-x", effort="low", max_tokens=16000, prompt_template=tasklayer.prompt_template_sha())
+    assert "claude-x，effort low" in trial.condition_text(cl) and trial.condition_text(c).startswith(f"条件 {cid}：规划器 keyword（keyword-v1），恢复 policy")
+
+
+def test_model_recovery_in_a_trial_asks_the_planner_what_to_do(table, tmp_path, monkeypatch):
+    base = spec_with("D0")
+    plan = {"recipes": ["medbox_to_pad", "cup_to_pad", "toner_to_pad", "plush_to_pad"], "unsupported": [], "clarify": ""}
+    asked = []
+
+    class Scripted(tasklayer.ScriptedPlanner):
+        def recover(self, sit, options):
+            asked.append((sit["recipe"]["id"], sit["failure"]["reason"], sit["attempt"], options))
+            return super().recover(sit, options)
+
+    class NoCup(Person):
+        """开始之前杯子就不在桌上：locate 报 not_found，配方把这种失败交给任务层。"""
+
+        def __call__(self, kind, text, info):
+            if kind == "start":
+                w = self.world()
+                w["objects"]["cup"]["region"] = "taken"
+                self.save(w)
+            return super().__call__(kind, text, info)
+
+    monkeypatch.setitem(tasklayer.PLANNERS, "scripted", lambda: Scripted(plans={base["trials"][0]["instruction"]: plan},
+                                                                         recoveries={"not_found": {"option": "abort", "why": "测试：不重来"}}))
+    policy = go(dict(base, planner="scripted"), NoCup(), tmp_path)                   # 固定规矩：不问规划器，重来一次再放弃
+    cup = next(i for i in policy["items"] if i["object"] == "cup" and i["stage"] == "main")
+    assert asked == [] and (cup["phase"], cup["attempts"], cup["reason"]) == ("aborted", 2, "not_found") and policy["conditions"]["recovery"] == "policy"
+    monkeypatch.setenv("RT_MOCK_SHARED", "t2")
+    rec = go(dict(base, planner="scripted", recovery="model"), NoCup(), tmp_path)
+    cup = next(i for i in rec["items"] if i["object"] == "cup" and i["stage"] == "main")
+    assert asked == [("cup_to_pad", "not_found", 1, ["restart", "abort"])]
+    assert (cup["phase"], cup["attempts"], cup["reason"]) == ("aborted", 1, "not_found")       # 规矩会重来一次；这里是规划器选的放弃
+    calls = [e["payload"] for e in RunLog(config.runs_dir() / cup["run_id"]).read_events() if e["kind"] == "llm_call" and e["payload"]["purpose"] == "choose_recovery"]
+    assert [(c["choice"], c["why"]) for c in calls] == [("abort", "测试：不重来")] and calls[0]["call"]["input"]["failure"]["reason"] == "not_found"
+    assert rec["conditions"]["recovery"] == "model" and rec["condition_id"] != policy["condition_id"] and not rec["summary"]["strict"]
+    assert json.loads(open(rec["main"]["summary_file"]).read())["recovery"] == "task_layer"
+    assert json.loads(open(policy["main"]["summary_file"]).read())["recovery"] == "policy"
+
+
+def test_a_paid_planner_is_announced_and_asked_before_any_model_call(table, tmp_path, monkeypatch):
+    from test_tasklayer import DSClient, ds_resp
+
+    for k in ("RT_DEEPSEEK_MODEL", "RT_DEEPSEEK_THINKING", "DEEPSEEK_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    plan = {"recipes": ["medbox_to_pad", "cup_to_pad", "toner_to_pad", "plush_to_pad"], "unsupported": [], "clarify": ""}
+    fake = DSClient(ds_resp(json.dumps(plan)))
+    monkeypatch.setitem(tasklayer.PLANNERS, "deepseek", lambda: tasklayer.DeepSeekPlanner(client=fake))
+    spec = dict(spec_with("D0"), planner="deepseek", recovery="model")
+
+    class Payer(Person):
+        def __init__(self, pay):
+            super().__init__()
+            self.pay, self.texts = pay, {}
+
+        def __call__(self, kind, text, info):
+            self.texts[kind] = text
+            if kind == "paid":
+                self.asked.append((kind, None))
+                return self.pay
+            return super().__call__(kind, text, info)
+
+    who = Payer("")
+    rec = go(spec, who, tmp_path)                                                    # 没答 y：一次调用都不发，这次不算试验
+    assert fake.sent == [] and who.asked == [("paid", None)] and rec["stopped"] == "not_confirmed" and not rec["summary"]["started"]
+    assert "花钱" in who.texts["paid"] and "deepseek-flash" in who.texts["paid"] and "恢复方式是 model" in who.texts["paid"]
+    who = Payer("y")
+    rec = go(spec, who, tmp_path)
+    assert who.asked[:3] == [("paid", None), ("setup", None), ("start", None)] and len(fake.sent) == 1          # 规划 1 次；没有失败就不再调用
+    assert "花钱" in who.texts["start"] and "恢复方式是 model" in who.texts["start"]                             # 确认开始的那一问里也写着
+    assert rec["summary"]["strict"] and rec["plan"]["planner"] == "deepseek" and rec["summary"]["model_calls"] == 1
+    assert (rec["conditions"]["planner"]["model"], rec["conditions"]["planner"]["thinking"], rec["conditions"]["recovery"]) == ("deepseek-flash", "on", "model")
+    quiet = Payer("never asked")
+    go(spec_with("D0"), quiet, tmp_path)                                             # 不花钱的（默认的 keyword）：不多问，开始那一问的话不变
+    assert "paid" not in quiet.texts and "花钱" not in quiet.texts["start"]
+    assert quiet.texts["start"] == f"【开始】指令：{spec_with('D0')['trials'][0]['instruction']}\n开始以后中间不再问能不能动。输入 y 开始"
