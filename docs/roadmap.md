@@ -2561,7 +2561,7 @@ hover → descend（到开始高度）→ `rtguard --guard-stay`（碰到后退�
 
 ## 2026-12-18 仓库改名 NexArm RUA；"商家 URDF 正运动学误差 1–4 cm"这个数的出处（只读核对，没碰硬件）
 
-**改名。** 本人定：仓库改名 NexArm RUA。GitHub 仓库名改成 `nexarm-rua`（仓库名不能带空格，小写和另外两个仓库一致；旧地址 `…/nexarm-retasking` 自动跳转），本地 `origin` 跟着换了，README 标题和开头按 `docs/positioning.md` 的定位重写，
+**改名。** 本人定：仓库改名 NexArm RUA。GitHub 仓库名改成 `NexArm-RUA`（仓库名不能带空格；Claude 先改成了小写的 `nexarm-rua`，本人当天定用 `NexArm-RUA`；旧地址 `…/nexarm-retasking` 自动跳转），本地 `origin` 跟着换了，README 标题和开头按 `docs/positioning.md` 的定位重写，
 状态那一行原来还写着"没有上过真机"（12-06 的），改成现在的情况。本地目录 `~/nexarm-retasking`、Python 包 `nexarm_rt`、命令 `rt` 不改。
 
 **"1–4 cm"是什么。** 本人转来第二份外部建议（系统辨识不等于数字孪生；先查清 URDF 那 1–4 cm 是怎么来的），让"思考"。查的结果：

@@ -1,6 +1,6 @@
 # NexArm RUA
 
-GitHub 仓库 2026-12-18 改名为 `nexarm-rua`（原名 `nexarm-retasking`，旧链接自动跳转）。本地目录仍是 `~/nexarm-retasking`，Python 包 `nexarm_rt` 和命令 `rt` 都没改：虚拟环境、工作树、A 组目录的 `MANIFEST.json` 都按这个路径记着，不要改目录名。
+GitHub 仓库 2026-12-18 改名为 `NexArm-RUA`（原名 `nexarm-retasking`，旧链接自动跳转）。本地目录仍是 `~/nexarm-retasking`，Python 包 `nexarm_rt` 和命令 `rt` 都没改：虚拟环境、工作树、A 组目录的 `MANIFEST.json` 都按这个路径记着，不要改目录名。
 
 在 NexArm 六轴主从臂上做"语言指令 + 一次示范"的快速换型：新物体、新任务靠登记一份配方完成，执行层是确定性技能。背景见 `docs/nexarm-fast-retasking-plan.md`，接口定义见 `docs/contracts.md`，逐日记录见 `docs/roadmap.md`。
 
