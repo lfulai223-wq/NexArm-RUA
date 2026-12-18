@@ -2311,3 +2311,44 @@ def test_full_close_is_refused_with_a_widened_grip_limit(tmp_path):
     assert not (tmp_path / "a" / "fake_pose.json").exists()                 # 串口都没开
     code, res = launch(tmp_path / "b", "rtgrip", flags=("--grip-full", "--grip-cap", "none"))
     assert res["ok"], res
+
+
+def test_rtlocate_result_carries_what_an_offline_replay_needs(rt, monkeypatch, testbox, sandbox):
+    """定位结果带上重放要的东西（对齐矩阵、输入文件的哈希、定位器版本和参数），发给启动器的命令不变；用这些在存下的原图上重放，得到同一个结果。
+    只在假硬件上：真机上这几个字段 2 月之前没法验。"""
+    import importlib.util
+
+    from nexarm_rt import register
+
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    assert [rt("run", "next")["result"]["status"] for _ in range(2)] == ["succeeded"] * 2          # view（已经在 park）、locate
+    run_dir = RunLog.current().dir
+    rows, sent = p2_words(run_dir)
+    assert sent == ["rtlocate"]
+    row = next(r for r in rows if r["words"][0] == "rtlocate")
+    words, loc = row["words"], row["result"]
+    assert len(words) == 9                                                 # 命令还是原来那 8 个参数
+    lib = sandbox / "lib"
+    sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()       # noqa: E731
+    assert loc["found"] and np.asarray(loc["affine"]).shape == (2, 3)
+    assert loc["inputs"] == dict(empty_sha256=sha(lib / "scenes/desk_v1/empty_start.png"), appearance_sha256=sha(lib / "objects/testbox/appearance.npz"),
+                                 rivals_sha256=[sha(p) for p in json.loads(words[5])])
+    assert loc["locator"] == json.loads(json.dumps(dict(version=register.VERSION, params=register.params())))
+    # 适配器把版本和原图路径带进观测，别的不动
+    obs = json.loads((run_dir / "observations.jsonl").read_text().splitlines()[-1])
+    assert obs["extra"]["locator"] == {"version": register.VERSION, "raw": loc["raw"]} and obs["extra"]["method"] == "register_diff"
+
+    spec = importlib.util.spec_from_file_location("replay_locate", config.REPO / "scripts" / "replay_locate.py")
+    rl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rl)
+    assert rl.manifest(config.runs_dir()) == []                            # 假硬件的运行不算存档
+    (fr,) = rl.manifest(config.runs_dir(), include_fake=True)
+    assert fr["klass"] == "A" and fr["object"] == "testbox" and fr["raw"] == loc["raw"], fr
+    got = rl.replay(fr)
+    assert rl.compare(fr["logged"], got)["verdict"] == "same", (fr["logged"], got)      # 原图是 JPEG，中心允许差一点（默认 3 px）
+    # 外观在那次定位之后被改了：哈希对不上，降成"可能变了"，不装作还是那份
+    app = dict(np.load(lib / "objects/testbox/appearance.npz"))
+    np.savez(lib / "objects/testbox/appearance.npz", **dict(app, margin=np.asarray(0.5)))
+    rl._EMPTY.clear()
+    (fr,) = rl.manifest(config.runs_dir(), include_fake=True)
+    assert fr["klass"] == "C" and "外观 testbox" in fr["reasons"][0], fr["reasons"]
