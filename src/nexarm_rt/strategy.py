@@ -19,6 +19,7 @@ from .runlog import RunLog
 
 DECISIONS = ("descent", "close", "hover", "orient")
 EXECUTED = ("descent", "close", "hover")     # 现在真正决定执行的三项；orient 只记录（手腕一律按轮廓长轴转）
+AIM_CORRECT = "aim_correct"                  # 第五项，不在 DECISIONS 里（没有规则给 = 不修，不算 missing）：瞄的点要不要按落点误差场修，见 rules.yaml 开头
 ELONG_MIN = 1.5            # 轮廓长宽比到这个数算细长；和 register.AXIS_MIN_ELONG（log 1.5）是同一个门槛，测试里核对
 NORMAL_K_MAX = 0.8         # 示范抓取高度超过它就得抬高悬停；和启动器 p2_launch.K_RANGE 的上限是同一个数，测试里核对
 # 2（2026-12-07）：加 source_check（不验证的运行放完复查起点区）和结果 not_moved（"放下"了，但复查时它还在起点区：其实没夹住）。
@@ -103,8 +104,12 @@ def explain(od: dict, pose: str | None, det: dict | None, fields: dict) -> dict:
     f, src = facts(od, pose, det)
     res = resolve(f)
     pinned = method_of_fields(od, fields)
+    # aim_correct（落点修正，2026-12-18 进规则库）不在 DECISIONS 里：只有规则给了、或者物体库写了才出现；两边不一样就不算证据
+    if fields.get("aim_correct") is not None:
+        pinned["aim_correct"] = fields["aim_correct"]
     return dict(facts=f, sources=src, rules=res["rules"], method=res["method"], by=res["by"], params=res["params"], missing=res["missing"],
-                pinned=pinned, agrees=all(res["method"].get(k) == pinned[k] for k in EXECUTED))
+                pinned=pinned, agrees=all(res["method"].get(k) == pinned[k] for k in EXECUTED)
+                and res["method"].get(AIM_CORRECT) == pinned.get(AIM_CORRECT))
 
 
 def for_object(oid: str, pose: str | None = None) -> dict:

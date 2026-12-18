@@ -250,3 +250,28 @@ def test_merging_a_dashed_row_stays_cheap():
     t = time.time()
     register.merge_collinear(cands)
     assert time.time() - t < 0.5
+
+
+def test_fragments_next_to_the_chosen_blob_are_reported():
+    """登记时的碎块提醒（本人 2026-12-18 定）：选中的那一块旁边 12 像素以内还有别的变化块就报出来——哪怕它小到不算候选（N01 的瓶盖 93 像素）。
+    离得远的、选中的那一块自己不报。"""
+    empty = table()
+    img = empty.copy()
+    cv2.rectangle(img, (300, 180), (322, 202), (250, 250, 250), -1)           # 瓶身：够大，是候选
+    cv2.rectangle(img, (335, 186), (344, 195), (250, 250, 250), -1)           # 瓶盖：隔 13 像素，面积不到 AREA 的下限
+    cv2.rectangle(img, (420, 120), (428, 128), (250, 250, 250), -1)           # 远处的另一小块：不报
+    cands = register.candidates(img, empty)
+    assert len(cands) == 1 and cands[0]["area"] >= register.AREA[0]           # 小的两块都不是候选
+    frags = register.fragments_near(img, empty, cands[0]["contour"])
+    assert len(frags) == 1 and frags[0]["area"] < register.AREA[0], frags
+    assert abs(frags[0]["center"][0] - 339.5) < 3 and abs(frags[0]["center"][1] - 190.5) < 3, frags
+    alone = empty.copy()
+    cv2.rectangle(alone, (300, 180), (322, 202), (250, 250, 250), -1)
+    assert register.fragments_near(alone, empty, register.candidates(alone, empty)[0]["contour"]) == []
+    # 隔得更近的（这里 8 像素）做差的闭运算已经并成一块，不是碎块：登记进去的就是整个物体
+    close = empty.copy()
+    cv2.rectangle(close, (300, 180), (322, 202), (250, 250, 250), -1)
+    cv2.rectangle(close, (330, 186), (339, 195), (250, 250, 250), -1)
+    one = register.candidates(close, empty)
+    assert len(one) == 1 and one[0]["length"] > 35 and register.fragments_near(close, empty, one[0]["contour"]) == []
+

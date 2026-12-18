@@ -96,6 +96,36 @@ def candidates(img: np.ndarray, empty: np.ndarray, roi: np.ndarray | None = None
     return out
 
 
+FRAGMENT_GAP_PX = 12       # 选中的那一块旁边这么多像素以内的别的变化块算"碎块"。Claude 定的，见 fragments_near。
+                           # 更近的（画面里隔约 11 像素以内）change_mask 的闭运算已经并成一块，所以实际报的是隔约 12–15 像素的。
+                           # 2026-12-18 在库里和 RT-New 试点的 28 张登记照片上回放：12 报 4 张（N01 01 的瓶盖 93 像素，就是要抓的那次；
+                           # plush 03、plush 06、n02 02 各有几十像素的小块）；放到 20 多报 2 张、28 再多报 2 张，多出来的都不是物体的一部分
+FRAGMENT_MIN_AREA = 10     # 比这还小的不报（噪点）。Claude 定的
+
+
+def fragments_near(img: np.ndarray, empty: np.ndarray, contour: np.ndarray, gap: int = FRAGMENT_GAP_PX,
+                   min_area: int = FRAGMENT_MIN_AREA) -> list[dict]:
+    """登记时用：选中的那一块（contour，candidates 给的）旁边 gap 像素以内，还有没有别的变化块——包括小到不算候选的。
+
+    起因（2026-12-13 N01 眼药水瓶）：白瓶子在浅色桌面上做差被切成两块，瓶身 22.8 px 长，瓶盖那块 93 像素、不到 AREA 的下限被丢掉；
+    登记进去的只是瓶身，换个位置整只瓶子连成一块（43.8 px）就超出尺寸范围，认不出来。只报、不拦：挂件的绳、影子也会报
+    （库里现有登记照片里 plush 03 旁边有 128 像素的一块），由人看 overlay 决定要不要换个位置重拍。
+    不限区域范围（整幅画面的差分）：物体的另一半伸到范围外也算。返回 [{area, center}]，大的在前。
+    """
+    mask = change_mask(img, empty, None)
+    n, lab, st, cen = cv2.connectedComponentsWithStats(mask)
+    blob = np.zeros_like(mask)
+    cv2.drawContours(blob, [contour], -1, 255, -1)
+    near = cv2.dilate(blob, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * gap + 1, 2 * gap + 1)))
+    out = []
+    for j in range(1, n):
+        comp = lab == j
+        if int(st[j, cv2.CC_STAT_AREA]) < min_area or (blob[comp] > 0).any() or not (near[comp] > 0).any():
+            continue                         # 噪点 / 就是选中的那一块（或者包着它的那一块）/ 离得远
+        out.append(dict(area=int(st[j, cv2.CC_STAT_AREA]), center=[round(float(cen[j][0]), 1), round(float(cen[j][1]), 1)]))
+    return sorted(out, key=lambda f: -f["area"])
+
+
 def locate(img: np.ndarray, empty: np.ndarray, app: dict, roi: np.ndarray | None = None, rivals: list[dict] | None = None,
            region: str | None = None, split: bool = True, vp=None, inside=None) -> dict | None:
     """在一张新照片里找登记过的物体：所有变化块里，尺寸对得上、颜色最像的那一块。没有就是 None。

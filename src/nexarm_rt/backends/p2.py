@@ -63,7 +63,9 @@ class P2Backend(Backend):
         self.timeout = float(m.get("command_timeout_s", 120))
         self.flipped = {True: "true", False: "false", None: "null"}[m.get("follower_shoulder_flipped")]
         self.park_cfg = m.get("park")                  # 停靠姿态覆盖（machine.yaml，本人给的数）；None = 用项目二的。不叫 park：那是下面的方法
-        self.grip_ceiling = m.get("grip_max_ceiling")  # 物体库 grip_max 最多放到这里（本人 2026-12-13 定 2573）；None = 没定，写了 grip_max 的物体拒绝
+        # 物体库 grip_max 最多放到这里，新物体录示范时夹爪也放到这里（machine.yaml 的 p2.grip_max_ceiling：本人 2026-12-13 先定 2573，
+        # 同日给筷子改成 2601）；None = 没定，写了 grip_max 的物体拒绝，新物体不录示范
+        self.grip_ceiling = m.get("grip_max_ceiling")
         self.out = Path(run_dir) / "p2"
         self._state: tuple[float, dict] | None = None      # (读的时刻, arm_state 的结果)
         if not self.root.exists() or not self.python.exists():
@@ -240,10 +242,12 @@ class P2Backend(Backend):
                     # aim：base = 瞄瓶底点（rtlocate 的 base_ref），不瞄轮廓中心（本人 2026-12-09 为立着的瓶子定）
                     aim=od.get("aim", "center"),
                     # aim_correct：landing_field = 悬停之前沿合爪方向抵消项目二手教表的开环落点误差（场景库 landing_field.json，2026-12-12 加）。
-                    # 只写在立着的瓶子、杯子上；不认识的值在 observe 里报 unsupported_object，不忽略
+                    # 库里手写在立着的瓶子、杯子上；2026-12-18 起 capture fit 按规则 tall_landing_correct 给示范高的新物体写（带 aim_correct_rule）。
+                    # 不认识的值在 observe 里报 unsupported_object，不忽略
                     aim_correct=od.get("aim_correct"),
                     # grip_max：窄物体（眼药水瓶、筷子）项目二的夹爪上限 2100 合到底还留缝，放宽到这个指令（本人 2026-12-13 定，上限 machine.yaml 的 p2.grip_max_ceiling）。
-                    # 写在物体库顶层，不写在 grip 里：capture fit 会整个换掉 grip
+                    # 写在物体库顶层，不写在 grip 里：capture fit 会整个换掉 grip。2026-12-18 起 capture fit 在示范合爪指令超过 2100 时自己写
+                    #（= 那个指令，grip_max_source.by 记着是 fit 写的）；grip.cap 超过它（没写就是 2100）的物体在 observe 里拒绝，见 grip_cap_ok
                     grip_max=od.get("grip_max"))
 
     def _table_depth(self, fields: dict, center) -> dict:
@@ -412,12 +416,32 @@ class P2Backend(Backend):
         if v > int(ceiling):
             raise ValueError(f"grip_max {v} 超过 machine.yaml 的 p2.grip_max_ceiling {ceiling}（本人定的数）")
 
+    @staticmethod
+    def grip_cap_ok(fields: dict) -> None:
+        """合到示范指令（width）的合爪上限 grip.cap 不能超过这次带给启动器的夹爪上限（物体库 grip_max，没写就是项目二的 2100）。
+        超了项目二不报错，悄悄合到上限就停（2026-12-18 假模式查出：--grip-cap 2281 不带 --grip-max 时合到 2100）：合得比示范松，
+        读数又跟到指令，被判成夹空。这里拒绝，不截。"""
+        cap = fields.get("grip_cap")
+        if isinstance(cap, bool) or not isinstance(cap, int):
+            return                                  # "none"（力道 / 限力 / 合到底）、不写（项目二的默认）：没有固定的合爪指令
+        limit = fields.get("grip_max") if fields.get("grip_max") is not None else GRIP_MAX_STOCK
+        if cap > int(limit):
+            raise ValueError(f"合爪上限 grip.cap {cap} 超过夹爪上限 {limit}（" + ("物体库的 grip_max" if fields.get("grip_max") is not None
+                             else f"没写 grip_max，项目二的 {GRIP_MAX_STOCK}") + "）：项目二会悄悄合到上限就停，不替它截。要放宽就写 grip_max（rt capture fit 会写）")
+
     def observe(self, region: str, objects: list[str], whole_only: bool = False) -> Observation:
         known = self.scene.get("p2", {}).get("detects", [])
         oid = objects[0]
         if len(objects) != 1:
             return Observation(False, "unsupported_object", detail={"error": "项目二适配器一次只找一个物体"})
         od = library.obj(oid)
+        if od.get("unusable"):
+            # rt capture fit 时本人选了放弃这件（示范算出的高度出了启动器的范围，2026-12-18 定）：不定位、不写 adapter.json，自动流程到这里就停
+            u = od["unusable"]
+            return Observation(False, "unsupported_object", detail={
+                "code": "object_unusable", "unusable": u,
+                "error": f"物体库 {oid} 标了不能用（unusable: {u.get('reason') if isinstance(u, dict) else u}）。"
+                         "要再用它：重新录示范以前先删掉 object.yaml 里的 unusable，再 rt capture demo、rt capture fit"})
         if oid in known and region == "pad" and self.scene["regions"]["pad"]["view_pose"] != "start":
             # 放置垫不在起始姿势拍（2026-12-12 起在 park 拍）：项目二的 look --pad 只认起始姿势、用它自己在起始姿势拍的空垫照片，
             # 换成 rtlookpad：同一套找药盒的代码，空垫照片用场景库的（先和它的记录核对，对不上就停下等人重拍）
@@ -465,6 +489,7 @@ class P2Backend(Backend):
                 self.hover_extra_ok(f)
                 self.aim_correct_ok(f.get("aim_correct"))
                 self.grip_max_ok(f, self.grip_ceiling)
+                self.grip_cap_ok(f)
             if fields.get("aim_correct") and oid in known:
                 # 项目二自己检测的药盒走 look：它有自己的 hover_bias 和对正，再叠一层落点修正就修了两遍
                 raise ValueError("aim_correct 不能用在项目二自己检测的物体上（它走 look，有自己的 hover_bias 和对正）")
@@ -529,6 +554,10 @@ class P2Backend(Backend):
                         extra={"p2_seq": ad["look_seq"], "snapped": bool(r.get("snapped")), "method": r.get("method"),
                                "pose": pose, "pose_read": r.get("pose"), "pose_rivals": r.get("pose_rivals", []),
                                "split": bool(r.get("split")),
+                               # 轮廓中心在不在手教覆盖范围里（rtlocate / look 自己的判断）。上面的 reachable 是瞄的点的（瞄瓶底点、落点修正以后），
+                               # 录示范要的是中心：fit 拿中心对照手教表（capture.record_demo，2026-12-18）
+                               "center_reachable": bool(r.get("reachable")),
+                               **{k: r[k] for k in ("length", "width", "hist_score") if r.get(k) is not None},
                                # 立着的细长物体：它的底在哪（验证"放在哪"用这个点，不用轮廓中心）
                                **({"base_px": {"x": float(r["base_ref"][0]), "y": float(r["base_ref"][1])}} if r.get("base_ref") else {}),
                                **({"aim": aim} if aim else {})})

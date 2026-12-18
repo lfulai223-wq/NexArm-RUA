@@ -79,7 +79,10 @@ def test_photos_register_an_object_that_the_recipe_then_finds(rt, fake, monkeypa
     od = library.obj("probecase")
     assert od["names"] == ["耳机盒"] and od["detect"]["method"] == "register_diff" and od["grip"]["mode"] == "force"
     st = rt("capture", "status")
-    assert st["objects"]["probecase"] == dict(photos=3, appearance=True, demo=False, detect="register_diff") and st["empty"] == dict(start=True, pad=True)
+    # 新物体带登记照片的规矩（起点区至少两张、不在同一行）：这三张手教照片在第 195、246、238 行，满足
+    assert st["objects"]["probecase"] == dict(photos=3, appearance=True, demo=False, detect="register_diff",
+                                              photo_rule=dict(ok=True, rows=[195.2, 246.3, 238.2], spread=51.1)) and st["empty"] == dict(start=True, pad=True)
+    assert od["registered"]["photo_rule"] == "start_two_rows"
     sent = words(capture.backend(fake))
     # 两个区域都在 park 拍（2026-12-12 起放置垫也是）：假臂一开始就在 park，从头到尾不动
     assert sent.count("rtsnap") == 5 and sent.count("rtsay") == 10 and set(sent) == {"rtstate", "rtsay", "rtsnap"}
@@ -310,7 +313,8 @@ def test_demo_cli_saves_only_compatible_observations(rt, monkeypatch, trial, pad
 
     def observe(region, objects):
         calls.append(region + "_photo")
-        return SimpleNamespace(ok=True, detections=[SimpleNamespace(pose_px={"x": 42})])
+        return SimpleNamespace(ok=True, detections=[SimpleNamespace(pose_px={"x": 42}, reachable=True, extra=dict(
+            center_reachable=True, length=50.0, width=20.0, hist_score=0.9))])
 
     backend = SimpleNamespace(arm_state=lambda: dict(ok=True, pose="park"), _cmd=command, observe=observe)
     monkeypatch.setattr(capture, "backend", lambda _: backend)
@@ -328,6 +332,9 @@ def test_demo_cli_saves_only_compatible_observations(rt, monkeypatch, trial, pad
     saved = json.loads((od / "demo.json").read_text())
     assert saved == json.loads((od / "demos/01.json").read_text())
     assert saved["located_px"] == {"x": 42}
+    assert saved["located_detail"] == dict(center=[42, None], length=50.0, width=20.0, hist_score=0.9, center_reachable=True)
+    # 杯子：合爪方式来自示范（width + source: demo），录示范带 --grip-lead 40；原来记成 None（2026-12-18 修）。老物体没有新物体的标记：2100
+    assert saved["grip_limit"] == dict(mode="width", lead=capture.TELEOP_GRIP_LEAD, grip_max=2100, grip_max_source="stock")
     if want_pad:
         assert saved["placed_px"] == {"x": 42}
     else:
@@ -433,6 +440,8 @@ def test_fit_writes_grasp_and_place_height_from_a_demo(fake, sandbox):
     assert got["ok"] and abs(got["grasp_k"] - 0.4) < 0.25 and got["place_k"] == pytest.approx(got["grasp_k"] + 0.1)
     saved = yaml.safe_load((od / "object.yaml").read_text())
     assert saved["grasp"]["k_up"] == got["grasp_k"] and saved["grasp"]["hold_reading"] == 1800 and saved["place"]["k_up"] == got["place_k"]
+    # 不高的示范（约 0.4，规则给 normal）：fit 不写悬停；高度在范围里，没有要本人选的
+    assert got["hover"] is None and "hover" not in saved and "hover_rule" not in saved and "fit_decision" not in saved and "fit_k_up" not in saved["grasp"]
     # 软材质：不合到示范的指令，改用限力合爪
     saved.update(material="soft")
     (od / "object.yaml").write_text(yaml.safe_dump(saved, allow_unicode=True, sort_keys=False))
@@ -486,9 +495,13 @@ def test_empty_photo_record_catches_a_swapped_photo_and_a_changed_park_pose(sand
     assert "拍照姿态" in library.empty_photo_problem(sc2, "start") or "用 start" in library.empty_photo_problem(sc2, "start")
 
 
-@pytest.mark.parametrize("grip_max,ceiling,ok", [(2573, 2573, True), (None, 2573, True), (2600, 2573, False), (2573, None, False)])
-def test_demo_passes_grip_max_to_teleop_and_refuses_before_moving(monkeypatch, grip_max, ceiling, ok):
-    """物体库顶层 grip_max（窄物体放宽夹爪上限，本人 2026-12-13 定）：遥操作那条命令带 --grip-max；超过 machine.yaml 的上限或上限没定 → 一条命令都不发。"""
+@pytest.mark.parametrize("grip_max,ceiling,marker,want", [
+    (2573, 2573, None, 2573), (None, 2573, None, None), (2600, 2573, None, "config"), (2573, None, None, "config"),
+    # 新物体（registered.demo_grip_max: ceiling，本人 2026-12-18 定）：放到 machine.yaml 的上限；比 fit 写过的 grip_max 优先；上限没定就不录
+    (None, 2601, "ceiling", 2601), (2281, 2601, "ceiling", 2601), (None, None, "ceiling", "config"), (None, 2601, "wide", "config")])
+def test_demo_passes_grip_max_to_teleop_and_refuses_before_moving(monkeypatch, grip_max, ceiling, marker, want):
+    """物体库顶层 grip_max（窄物体放宽夹爪上限，本人 2026-12-13 定）：遥操作那条命令带 --grip-max；超过 machine.yaml 的上限或上限没定 → 一条命令都不发。
+    新物体的标记 registered.demo_grip_max: ceiling：带 machine.yaml 的上限（去起始姿势那一条也带），确认的话里说上限是多少。"""
     import yaml
 
     p = capture._objdir("cup") / "object.yaml"
@@ -497,22 +510,28 @@ def test_demo_passes_grip_max_to_teleop_and_refuses_before_moving(monkeypatch, g
     od["grip"] = {"mode": "force"}
     if grip_max is not None:
         od["grip_max"] = grip_max
+    if marker is not None:
+        od["registered"]["demo_grip_max"] = marker
     p.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
-    calls = []
+    calls, asked = [], []
 
     def command(name, **kwargs):
         calls.append((name, kwargs.get("flags", ())))
-        return dict(ok=False, error="测试到这里为止")
+        return dict(ok=name == "start", error="测试到这里为止")
 
-    backend = SimpleNamespace(arm_state=lambda: dict(ok=True, pose="start"), _cmd=command, grip_ceiling=ceiling,
+    backend = SimpleNamespace(arm_state=lambda: dict(ok=True, pose="table"), _cmd=command, grip_ceiling=ceiling,
                               observe=lambda *_: SimpleNamespace(ok=False, detections=[]))
     monkeypatch.setattr(capture, "backend", lambda _: backend)
-    got = capture.record_demo(library.scene("desk_v1"), "cup", lambda q: True)
-    if not ok:
-        assert got["stopped_at"] == "config" and "grip_max" in got["error"] and calls == []
+    got = capture.record_demo(library.scene("desk_v1"), "cup", lambda q: asked.append(q) or True)
+    if want == "config":
+        assert got["stopped_at"] == "config" and ("grip_max" in got["error"]) and calls == [], got
         return
+    start = next(f for n, f in calls if n == "start")
     teleop = next(f for n, f in calls if n == "teleop")
-    assert ("--grip-max=2573" in teleop) == (grip_max is not None) and "--grip-cap" in teleop
+    flag = f"--grip-max={want}"
+    assert (flag in teleop) == (want is not None) and (flag in start) == (want is not None) and "--grip-cap" in teleop
+    assert sum(str(f).startswith("--grip-max") for f in teleop) == (want is not None)            # 只带一个上限
+    assert f"夹爪最多合到 {want or 2100}" in asked[-1], asked
 
 
 @has_p2
@@ -563,3 +582,601 @@ def test_capture_backend_does_not_inherit_another_objects_grip_max(fake):
     be._cmd("rtstate")
     row = json.loads((be.out / "commands.jsonl").read_text().splitlines()[-1])
     assert not any("--grip-max" in f for f in row["flags"])
+
+
+# ---- 录示范之前没定位到物体就停下（本人 2026-12-18 定）----
+def _located(ok=True, dets=(), error=None, detail=None):
+    return SimpleNamespace(ok=ok, error=error, detections=list(dets), image="img.png", camera={"status": "ok"}, detail=detail or {})
+
+
+def _det(center_reachable=True, reachable=True):
+    return SimpleNamespace(pose_px={"x": 300.0, "y": 200.0, "yaw": 10.0}, reachable=reachable,
+                           extra=dict(center_reachable=center_reachable, length=80.0, width=20.0, hist_score=0.8))
+
+
+def _demo_backend(monkeypatch, obs):
+    od = capture._objdir("cup")
+    (od / "appearance.npz").touch()
+    calls = []
+
+    def command(name, **kwargs):
+        calls.append(name)
+        if name == "teleop":
+            Path(kwargs["env"]["AGENT_JOINT_LOG"]).write_text("test log")
+        return dict(ok=True, ended="released", seconds=10)
+
+    def observe(region, objects):
+        calls.append(region + "_photo")
+        return obs
+
+    monkeypatch.setattr(capture, "backend", lambda _: SimpleNamespace(arm_state=lambda: dict(ok=True, pose="park"), _cmd=command, observe=observe))
+    monkeypatch.setattr(demo, "summarise", lambda _: dict(ok=True, hold_reading=1800, hold_command=1830, gripper_open=1200, grasp_joints=[], release_joints=[]))
+    return od, calls
+
+
+@pytest.mark.parametrize("obs,code,word", [
+    (_located(), "demo_object_not_located", "not_found"),
+    (_located(detail={"reason": "outside_region", "center_ref": [100, 50]}), "demo_object_not_located", "outside_region"),
+    (_located(ok=False, error="empty_photo_stale", detail={"error": "空桌面照片和记录对不上"}), "demo_locate_failed", "empty_photo_stale"),
+    (_located(ok=False, error="camera_moved"), "demo_locate_failed", "camera_moved"),
+    (_located(dets=[_det(center_reachable=False)]), "demo_object_out_of_coverage", "覆盖"),
+    (_located(dets=[SimpleNamespace(pose_px={"x": 1.0, "y": 2.0}, reachable=True, extra={})]), "demo_object_out_of_coverage", "没有"),
+])
+def test_demo_refuses_before_teleop_when_object_not_located(rt, monkeypatch, sandbox, obs, code, word):
+    """N02 两次（2026-12-13）：定位没找到筷子照样录完，示范里 located_px 是空的，fit 时才发现。现在拍照之后、去起始姿势之前就停下：不录、不存。"""
+    from nexarm_rt import cli
+
+    od, calls = _demo_backend(monkeypatch, obs)
+    monkeypatch.setattr(cli, "_confirm", YES)
+    got = rt("capture", "demo", "--object", "cup")
+    assert not got["ok"] and got["stopped_at"] == "locate" and got["code"] == code and word in got["error"] + str(got.get("observe_error")), got
+    assert calls == ["start_photo"] and got["image"] == "img.png" and "rt capture demo" in got["next"]
+    assert not (od / "demo.json").exists() and not (od / "demos").exists()
+    rows = [json.loads(line) for line in (capture.session() / "capture.jsonl").read_text().splitlines()]
+    assert [r["kind"] for r in rows] == ["demo_refused"] and rows[0]["code"] == code and rows[0]["object"] == "cup"
+
+
+def test_trial_demo_still_runs_without_a_location(rt, monkeypatch, sandbox):
+    """试录（--trial，不进库）照旧：没定位到也能空着夹爪走一遍。"""
+    from nexarm_rt import cli
+
+    od, calls = _demo_backend(monkeypatch, _located())
+    monkeypatch.setattr(cli, "_confirm", YES)
+    got = rt("capture", "demo", "--object", "cup", "--trial")
+    assert got["ok"] and got["trial"] and got["located_px"] is None and calls == ["start_photo", "start", "teleop"]
+    assert not (od / "demo.json").exists()
+
+
+def test_demo_judges_coverage_by_the_centre_not_by_the_aim_point(rt, monkeypatch, sandbox):
+    """瞄瓶底点 / 落点修正的物体：瞄的点出了覆盖范围（det.reachable false），轮廓中心还在里面。fit 用的是中心：照样录，记下定位的细节。"""
+    from nexarm_rt import cli
+
+    od, calls = _demo_backend(monkeypatch, _located(dets=[_det(center_reachable=True, reachable=False)]))
+    monkeypatch.setattr(cli, "_confirm", YES)
+    got = rt("capture", "demo", "--object", "cup")
+    assert got["ok"] and calls == ["start_photo", "start", "teleop"], got
+    saved = json.loads((od / "demo.json").read_text())
+    assert saved["located_px"] == {"x": 300.0, "y": 200.0, "yaw": 10.0}
+    assert saved["located_detail"] == dict(center=[300.0, 200.0], length=80.0, width=20.0, hist_score=0.8, center_reachable=True)
+
+
+# ---- 老物体录示范的开关不变（新物体的标记只有 _process_photo 写）----
+OLD_OBJECTS = {"medbox_a": (), "cup": ("--grip-cap", "none", "--grip-lead", 40), "toner": ("--grip-cap", "none", "--grip-lead", 40),
+               "plush": ("--grip-cap", "none", "--grip-lead", 40)}
+
+
+@pytest.mark.parametrize("oid", sorted(OLD_OBJECTS))
+def test_old_objects_record_demos_with_the_same_flags_as_before(monkeypatch, oid):
+    import yaml
+
+    real = yaml.safe_load((config.REPO / "libraries/objects" / oid / "object.yaml").read_text())
+    assert "demo_grip_max" not in (real.get("registered") or {}) and "grip_max" not in real      # 仓库里的物体库没被改
+    calls, asked = [], []
+    backend = SimpleNamespace(arm_state=lambda: dict(ok=True, pose="start"), grip_ceiling=2601, observe=lambda *_: pytest.fail("老物体在沙盒里没有外观，不该拍"),
+                              _cmd=lambda name, **kw: calls.append((name, kw.get("flags", ()))) or dict(ok=False, error="测试到这里为止"))
+    monkeypatch.setattr(capture, "backend", lambda _: backend)
+    got = capture.record_demo(library.scene("desk_v1"), oid, lambda q: asked.append(q) or True)
+    assert got["stopped_at"] == "teleop" and calls == [("teleop", OLD_OBJECTS[oid])], calls
+    assert "夹爪最多合到 2100（项目二原来的上限）" in asked[-1]
+
+
+def test_new_objects_are_marked_for_the_demo_grip_ceiling_when_created(sandbox):
+    """_process_photo 是唯一建 object.yaml 的地方：新物体写 registered.demo_grip_max: ceiling。已有的物体库条目不改。"""
+    import cv2
+    import yaml
+
+    sc = library.scene("desk_v1")
+    empty = np.full((360, 640, 3), 120, np.uint8)
+    cv2.imwrite(str(sandbox / "lib/scenes/desk_v1/empty_start.png"), empty)
+    library.record_empty_photo(sc, "start", None, by="test")
+    img = empty.copy()
+    cv2.rectangle(img, (280, 190), (340, 215), (30, 60, 200), -1)
+    photo = sandbox / "shot.png"
+    cv2.imwrite(str(photo), img)
+    got = capture._process_photo(sc, "newthing", "start", photo, None, None, ["新东西"])
+    assert got["ok"] and got["accepted"], got
+    od = yaml.safe_load((sandbox / "lib/objects/newthing/object.yaml").read_text())
+    assert od["registered"]["demo_grip_max"] == "ceiling" and od["registered"]["demo"] is None
+    before = (sandbox / "lib/objects/newthing/object.yaml").read_text()
+    photo2 = sandbox / "shot2.png"
+    cv2.imwrite(str(photo2), img)
+    assert capture._process_photo(sc, "newthing", "start", photo2, None, None, None)["accepted"]       # 第二张：不重建 object.yaml
+    assert (sandbox / "lib/objects/newthing/object.yaml").read_text() == before
+
+
+def _photo_box(sandbox):
+    """空桌面 + 一个往指定位置画一块（可带一小块碎块）再登记的函数。"""
+    import cv2
+
+    sc = library.scene("desk_v1")
+    empty = np.full((360, 640, 3), 120, np.uint8)
+    cv2.imwrite(str(sandbox / "lib/scenes/desk_v1/empty_start.png"), empty)
+    library.record_empty_photo(sc, "start", None, by="test")
+    seq = iter(range(100))
+
+    def shoot(cx, cy, affine=None, fragment=None, oid="newthing"):
+        img = empty.copy()
+        cv2.rectangle(img, (cx - 30, cy - 12), (cx + 30, cy + 12), (30, 60, 200), -1)
+        if fragment:
+            cv2.rectangle(img, (cx + 30 + fragment, cy - 4), (cx + 30 + fragment + 8, cy + 4), (30, 60, 200), -1)
+        photo = sandbox / f"shot{next(seq)}.png"
+        cv2.imwrite(str(photo), img)
+        return capture._process_photo(sc, oid, "start", photo, affine, None, ["新东西"])
+
+    return sc, shoot
+
+
+def test_new_objects_need_two_start_photos_in_different_rows_before_fit(sandbox, monkeypatch):
+    """本人 2026-12-18 定（RT-New 冻结前）：新物体起点区的登记照片至少两张、不在同一行（基准画面差 40 行以上），fit 之前查。
+    不满足时 fit 什么都不写（photo_rule_unmet），补拍一张就行，示范不用重录。只换左右不算；行按拍照时的相机对齐换回基准画面算。"""
+    import yaml
+
+    sc, shoot = _photo_box(sandbox)
+    got = shoot(300, 232)
+    assert got["accepted"] and got["photo_rule"]["ok"] is False and "1 张" in got["photo_rule"]["need"] and "换一行" in got["next"], got
+    p = sandbox / "lib/objects/newthing/object.yaml"
+    assert yaml.safe_load(p.read_text())["registered"]["photo_rule"] == "start_two_rows"
+    (sandbox / "lib/objects/newthing/demo.json").write_text(json.dumps(dict(
+        grasp_joints=[2000, 1600, 1500, 2100, 2065], release_joints=[1700, 1650, 2500, 2850, 1600], hold_reading=1800, hold_command=1830,
+        recorded="2026-12-18T10:00:00", located_px=dict(x=300.0, y=232.0, yaw=0.0))))
+    monkeypatch.setattr(capture, "P2Backend", type("B", (_FitBackend,), dict(K=0.4)))
+    before = p.read_bytes()
+    fit = capture.fit_demo(sc, "newthing")
+    assert not fit["ok"] and fit["code"] == "photo_rule_unmet" and p.read_bytes() == before and "示范不用重录" in fit["next"], fit
+
+    got = shoot(360, 240)                                         # 换了左右，行只差 8：还是不算
+    assert got["photo_rule"]["ok"] is False and got["photo_rule"]["spread"] == 8.0 and "同一行" in got["photo_rule"]["need"], got
+    assert capture.fit_demo(sc, "newthing")["code"] == "photo_rule_unmet" and p.read_bytes() == before
+    st = capture.status(sc)["objects"]["newthing"]["photo_rule"]
+    assert st["ok"] is False and st["rows"] == [232.0, 240.0]
+
+    got = shoot(320, 170)                                         # 换到另一行（差 70）
+    assert got["photo_rule"]["ok"] is True and got["photo_rule"]["spread"] == 70.0 and "换一行" not in got["next"], got
+    fit = capture.fit_demo(sc, "newthing")
+    assert fit["ok"] and yaml.safe_load(p.read_text())["grasp"]["k_up"] == 0.4, fit
+
+    # 行按拍照时的相机对齐换回基准画面算：照片里差 70 行，对齐是 y → 0.5 y + 100，基准画面只差 35 行，不算；差 140 行的才算
+    half = [[1.0, 0.0, 0.0], [0.0, 0.5, 100.0]]
+    assert shoot(300, 150, affine=half, oid="squashed")["photo_rule"]["ok"] is False
+    got = shoot(320, 220, affine=half, oid="squashed")
+    assert got["photo_rule"]["rows"] == [175.0, 210.0] and got["photo_rule"]["ok"] is False, got
+    got = shoot(310, 290, affine=half, oid="squashed")
+    assert got["photo_rule"]["rows"] == [175.0, 210.0, 245.0] and got["photo_rule"]["ok"] is True, got
+
+
+def test_old_objects_and_unknown_photo_rules(fitbox):
+    """老物体（没有 registered.photo_rule）照旧：fit 不查照片。规矩写了不认识的值：不猜，fit 拒绝。"""
+    got, od = fitbox.fit(0.4)
+    assert got["ok"] and "photo_rule" not in od["registered"]
+    fitbox.write(registered=dict(scene="desk_v1", date="2026-12-18", by="rt capture", demo=None, photo_rule="three_rows"))
+    before = fitbox.path.read_bytes()
+    got, _ = fitbox.fit(0.4)
+    assert got["code"] == "photo_rule_unmet" and "只认 start_two_rows" in got["error"] and fitbox.path.read_bytes() == before
+
+
+def test_registration_warns_about_fragments_next_to_the_object_but_accepts_the_photo(sandbox):
+    """碎块提醒（本人 2026-12-18 定，只提醒、不拦）：选中的那一块旁边 12 像素以内还有变化块，照片照收，结果里带 warning、登记记录里记下碎块。"""
+    sc, shoot = _photo_box(sandbox)
+    got = shoot(300, 232, fragment=12)
+    assert got["ok"] and got["accepted"] and len(got["fragments"]) == 1 and "黄圈" in got["warning"], got
+    reg = json.loads((sandbox / "lib/objects/newthing/registration.json").read_text())
+    assert reg["photos"][0]["fragments"] == got["fragments"] and got["fragments"][0]["area"] < 150
+    clean = shoot(320, 170)
+    assert clean["accepted"] and "fragments" not in clean and "warning" not in clean
+    assert "fragments" not in json.loads((sandbox / "lib/objects/newthing/registration.json").read_text())["photos"][1]
+    assert capture.status(sc)["objects"]["newthing"]["photo_fragments"] == {"photos/01.png": [got["fragments"][0]["area"]]}
+    assert _log_rows("photo_accepted")[0]["fragments"] == got["fragments"] and _log_rows("photo_accepted")[1]["fragments"] == []
+
+
+# ---- fit：悬停、夹爪上限、高度出范围（本人 2026-12-18 定）。不起启动器：rtdemofit 的结果直接给 ----
+class _FitBackend(capture.P2Backend):
+    K, CEILING = 0.4, 2601
+
+    def __init__(self, run_dir, scene, fake=False):          # 不查项目二在不在：fit 只用 rtdemofit 的数和 machine.yaml 的上限
+        self.out, self.grip_ceiling, self.fake = Path(run_dir) / "p2", self.CEILING, fake
+
+    def _cmd(self, *words, **kw):
+        assert words[0] == "rtdemofit"
+        return dict(ok=True, grasp_k=self.K, grasp_residual=[1, -2, 3, 0], hover_k=0.81)
+
+
+@pytest.fixture
+def fitbox(sandbox, monkeypatch):
+    """一个新物体 probecase（_process_photo 建的样子）和它的一条示范；fit(k) 按给的抓取高度跑一次 fit。"""
+    import yaml
+
+    d = sandbox / "lib/objects/probecase"
+    d.mkdir()
+    scene = library.scene("desk_v1")
+
+    class Box:
+        path = d / "object.yaml"
+
+        def write(self, **extra):
+            od = dict(schema_version=1, id="probecase", names=["测试件"], material="plastic",
+                      registered=dict(scene="desk_v1", date="2026-12-18", by="rt capture", demo=None, demo_grip_max="ceiling"),
+                      detect={"method": "register_diff"}, align={"mode": "none"}, grip={"mode": "force"})
+            od.update(extra)
+            self.path.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
+
+        def demo(self, hold_reading=1800, hold_command=1830, demo_limit=2601, recorded="2026-12-18T10:00:00"):
+            (d / "demo.json").write_text(json.dumps(dict(
+                grasp_joints=[2000, 1600, 1500, 2100, 2065], release_joints=[1700, 1650, 2500, 2850, 1600], hold_reading=hold_reading,
+                hold_command=hold_command, recorded=recorded, located_px=dict(x=300.0, y=200.0, yaw=0.0),
+                grip_limit=dict(mode="force", lead=40, grip_max=demo_limit, grip_max_source="ceiling"))))
+
+        def od(self):
+            return yaml.safe_load(self.path.read_text())
+
+        def fit(self, k, ceiling=2601, **kw):
+            monkeypatch.setattr(capture, "P2Backend", type("B", (_FitBackend,), dict(K=k, CEILING=ceiling)))
+            got = capture.fit_demo(scene, "probecase", **kw)
+            return got, self.od()
+
+    b = Box()
+    b.write()
+    b.demo()
+    return b
+
+
+def _log_rows(kind):
+    p = capture.session() / "capture.jsonl"
+    rows = [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+    return [r for r in rows if r["kind"] == kind]
+
+
+@pytest.mark.parametrize("k,hover", [(0.7, None), (0.81, "high"), (1.054, "high")])
+def test_fit_writes_hover_high_from_the_rule_only_for_tall_demos(fitbox, k, hover):
+    """示范高度超过 NORMAL_K_MAX（0.8）→ 规则 tall_hover_high 给 high：fit 写 hover: high 和 hover_rule。写出来的物体库和规则一致（N01：1.054）。"""
+    from nexarm_rt import strategy
+    from nexarm_rt.backends.p2 import P2Backend
+
+    got, od = fitbox.fit(k)
+    assert got["ok"] and od.get("hover") == hover and got["hover"] == hover and "fit_decision" not in od, got
+    assert od.get("hover_rule") == got["hover_rule"] == ("tall_hover_high@1" if hover else None)
+    assert od["grasp"]["k_up"] == round(k, 2) and "fit_k_up" not in od["grasp"] and od["place"]["k_up"] == round(round(k, 2) + 0.1, 2)
+    e = strategy.explain(od, None, None, P2Backend._variant_fields(od, {}, None))
+    assert e["agrees"], (e["method"], e["pinned"])
+
+
+def test_refit_removes_only_the_hover_that_fit_wrote(fitbox):
+    got, od = fitbox.fit(1.054)
+    assert od["hover"] == "high" and od["hover_rule"] == "tall_hover_high@1"
+    got, od = fitbox.fit(0.4)                              # 重新录了一条不高的示范：fit 写的那个删掉
+    assert got["ok"] and "hover" not in od and "hover_rule" not in od and any("hover" in n for n in got["notes"]), got
+
+    fitbox.write(hover="high", hover_extra_k=0.5)          # 手写的（没有 hover_rule）：留着，说一声
+    got, od = fitbox.fit(0.4)
+    assert od["hover"] == "high" and "hover_rule" not in od and any("手写" in n for n in got["notes"]), got
+    fitbox.write(hover_extra_k=0.5)
+    got, od = fitbox.fit(0.4)                              # 不抬高悬停又写着 hover_extra_k：定位时会被拒绝，提前说
+    assert "hover" not in od and any("hover_extra_k" in n for n in got["notes"]), got
+
+
+@pytest.mark.parametrize("k,want", [(0.7, None), (0.81, "landing_field"), (1.054, "landing_field")])
+def test_fit_turns_the_landing_correction_on_for_tall_new_objects(fitbox, sandbox, k, want):
+    """本人 2026-12-18 定：新物体立着时落点修正默认开。没分摆法的物体靠"示范高"认（规则 tall_landing_correct）：fit 写 aim_correct 和 aim_correct_rule，
+    适配器认这个值，写出来的物体库和规则一致（N01 当时是手写的，记了一次手改配置）。不高的不写。"""
+    from nexarm_rt import strategy
+    from nexarm_rt.backends.p2 import LANDING_FIELD_FILE, P2Backend
+
+    assert (sandbox / "lib/scenes/desk_v1" / LANDING_FIELD_FILE).exists()            # 场在场景库里、进 git，测试的库拷了一份
+    got, od = fitbox.fit(k)
+    assert got["ok"] and od.get("aim_correct") == got["aim_correct"] == want, got
+    assert od.get("aim_correct_rule") == got["aim_correct_rule"] == ("tall_landing_correct@1" if want else None)
+    assert not any("landing_field" in n for n in got.get("notes", [])), got
+    fields = P2Backend._variant_fields(od, {}, None)
+    P2Backend.aim_correct_ok(fields["aim_correct"])
+    assert fields["aim_correct"] == want and strategy.explain(od, None, None, fields)["agrees"]
+    assert _log_rows("fit")[-1]["aim_correct"] == want
+
+
+def test_fit_owns_only_the_landing_correction_it_wrote(fitbox, sandbox):
+    """归属和悬停一样：fit 写的（带 aim_correct_rule）重新 fit 出不高的示范时删掉；手写的不动、不接管；分了摆法的不写，只提示写在哪。
+    场景库里没有落点误差场时照写，但说一声定位时会被拒绝（不悄悄不写，也不悄悄不修）。"""
+    (sandbox / "lib/scenes/desk_v1/landing_field.json").unlink()            # 例如 RT-New 的隔离库忘了拷场
+    got, od = fitbox.fit(1.054)
+    assert od["aim_correct"] == "landing_field" and any("landing_field_missing" in n for n in got["notes"]), got
+    got, od = fitbox.fit(0.4)
+    assert "aim_correct" not in od and "aim_correct_rule" not in od and any("aim_correct" in n for n in got["notes"]), got
+
+    fitbox.write(aim_correct="landing_field")                              # 手写的：不高的示范也留着，说一声
+    got, od = fitbox.fit(0.4)
+    assert od["aim_correct"] == "landing_field" and "aim_correct_rule" not in od and any("手写" in n and "aim_correct" in n for n in got["notes"]), got
+    got, od = fitbox.fit(1.054)                                            # 手写的和规则一致：不补 aim_correct_rule
+    assert od["aim_correct"] == "landing_field" and "aim_correct_rule" not in od
+    got, od = fitbox.fit(0.4)
+    assert od["aim_correct"] == "landing_field"                           # 所以下一次不高的示范也不会删它
+
+    fitbox.write(registered=dict(scene="desk_v1", date="2026-12-18", by="rt capture", demo=None, demo_pose="upright"),
+                 poses=dict(upright=dict(hover="high"), lying=dict(grasp=dict(mode="guarded", start_k=0.35))))
+    got, od = fitbox.fit(1.054)
+    assert got["ok"] and "aim_correct" not in od and "poses.upright" in got["aim_hint"] and "aim_correct: landing_field" in got["aim_hint"], got
+    fitbox.write(registered=dict(scene="desk_v1", date="2026-12-18", by="rt capture", demo=None, demo_pose="upright"),
+                 poses=dict(upright=dict(hover="high", aim_correct="landing_field"), lying=dict(grasp=dict(mode="guarded", start_k=0.35))))
+    got, od = fitbox.fit(1.054)
+    assert got["ok"] and "aim_hint" not in got and "aim_correct" not in od
+
+
+def test_fit_never_takes_over_a_hand_written_hover(fitbox):
+    """审查 1：手写的 hover: high 碰上高示范，fit 不补 hover_rule（补了就成了 fit 写的，下一次不高的示范会把它删掉）。"""
+    fitbox.write(hover="high", hover_extra_k=0.5)
+    got, od = fitbox.fit(1.054)
+    assert got["ok"] and od["hover"] == "high" and "hover_rule" not in od and got["hover_rule"] is None, got
+    assert any("一致" in n and "手写" in n for n in got["notes"]) and od["grasp"]["k_up"] == 1.05
+    got, od = fitbox.fit(0.4)                              # 重新 fit 出不高的：手写的照样留着
+    assert got["ok"] and od["hover"] == "high" and od["hover_extra_k"] == 0.5 and "hover_rule" not in od, got
+    assert not any("去掉了上一次 fit 写的 hover" in n for n in got["notes"])
+
+
+def test_fit_keeps_a_hand_written_hover_that_disagrees_with_the_rule_and_says_how_to_change_it(fitbox):
+    """手写的不是 high、规则要 high：留着手写的，范围按它算；出范围时问题和结果里说可以改成 high 再 fit。"""
+    fitbox.write(hover="normal")
+    before = fitbox.path.read_bytes()
+    got, _ = fitbox.fit(1.054)
+    assert got["code"] == "k_out_of_range" and got["range"] == [-0.3, 0.8] and fitbox.path.read_bytes() == before
+    assert "hover: normal" in got["hover_hint"] and "改成 high" in got["hover_hint"] and got["hover_hint"] in got["next"]
+    asked = []
+    got, od = fitbox.fit(1.054, decide=lambda text, choices: (asked.append(text), "clamp")[1])
+    assert got["ok"] and od["hover"] == "normal" and "hover_rule" not in od and od["grasp"]["k_up"] == 0.8, got
+    assert got["hover_hint"] in asked[0]
+
+
+def test_fit_leaves_the_hover_of_objects_with_poses_alone(fitbox):
+    """分了摆法的物体（瓶子）：顶层的 hover 会合并到每个摆法上（躺着的往下探也会抬高），fit 不写；高度范围按示范那个摆法的悬停算。"""
+    fitbox.write(registered=dict(scene="desk_v1", date="2026-12-06", by="rt capture", demo="2026-12-06T23:01:42", demo_pose="upright"),
+                 poses=dict(upright=dict(hover="high"), lying=dict(grasp=dict(mode="guarded", start_k=0.35))))
+    got, od = fitbox.fit(1.77)
+    assert got["ok"] and "hover" not in od and "hover_rule" not in od and "poses" in got["hover_skipped"], got
+    assert od["grasp"]["k_up"] == 1.77 and "fit_decision" not in od and "hover_hint" not in got
+
+
+def test_fit_out_of_range_on_an_object_with_poses_says_the_rule_wanted_a_high_hover(fitbox):
+    """审查 3：分了摆法、示范那个摆法没写 hover: high 的高示范：规则的抬高悬停被跳过，范围只到 0.8。
+    除了夹到边界（比示范低约 5 cm），另一条路是在 poses.<示范的摆法> 写 hover: high 再 fit：问题和结果里都要说。"""
+    fitbox.write(registered=dict(scene="desk_v1", date="2026-12-18", by="rt capture", demo=None, demo_pose="upright"),
+                 poses=dict(upright=dict(), lying=dict(grasp=dict(mode="guarded", start_k=0.35))))
+    before = fitbox.path.read_bytes()
+    got, _ = fitbox.fit(1.054)
+    assert got["code"] == "k_out_of_range" and got["range"] == [-0.3, 0.8] and fitbox.path.read_bytes() == before
+    assert "poses" in got["hover_skipped"] and "poses.upright" in got["hover_hint"] and "hover: high" in got["hover_hint"], got
+    asked = []
+    got, od = fitbox.fit(1.054, decide=lambda text, choices: (asked.append(text), "give_up")[1])
+    assert got["gave_up"] and "poses.upright" in got["hover_hint"] and "poses" in got["hover_skipped"] and "poses.upright" in asked[0]
+
+
+def test_fit_widens_the_grip_limit_to_the_demo_command_only_above_2100(fitbox):
+    """合到示范的指令、指令超过 2100：写 grip_max = 这个指令（N01：2281）。之后定位时 grip_cap_ok、grip_max_ok 都过。"""
+    from nexarm_rt.backends.p2 import P2Backend
+
+    fitbox.demo(hold_reading=2241, hold_command=2281)
+    got, od = fitbox.fit(0.4)
+    assert od["grip"] == dict(mode="width", cap=2281, judge="lead", source="demo") and od["grip_max"] == got["grip_max"] == 2281
+    assert od["grip_max_source"] == dict(by="rt capture fit", demo_command=2281, demo_limit=2601, at_limit=False)
+    f = P2Backend._variant_fields(od, {}, None)
+    P2Backend.grip_cap_ok(f)
+    P2Backend.grip_max_ok(f, 2601)
+
+    fitbox.demo(hold_reading=2575, hold_command=2601)       # N02：示范被上限挡住
+    got, od = fitbox.fit(0.4)
+    assert od["grip_max"] == 2601 and od["grip_max_source"]["at_limit"] is True and any("上限" in n for n in got["notes"])
+
+    fitbox.demo(hold_reading=2010, hold_command=2050)       # 重录以后 2100 以内：删掉 fit 写的
+    got, od = fitbox.fit(0.4)
+    assert "grip_max" not in od and "grip_max_source" not in od and od["grip"]["cap"] == 2050 and got["grip_max"] is None
+
+
+def test_fit_handles_a_hand_written_grip_max(fitbox):
+    fitbox.write(grip_max=2573)
+    fitbox.demo(hold_command=2050)
+    got, od = fitbox.fit(0.4)
+    assert od["grip_max"] == 2573 and "grip_max_source" not in od and any("手写" in n for n in got["notes"])      # 用不上也不删
+    fitbox.demo(hold_reading=2241, hold_command=2281)
+    got, od = fitbox.fit(0.4)
+    assert od["grip_max"] == 2281 and od["grip_max_source"]["by"] == "rt capture fit" and any("2573" in n for n in got["notes"])
+
+
+@pytest.mark.parametrize("ceiling,hold,code", [(2601, 2700, "grip_above_ceiling"), (None, 2281, "grip_ceiling_invalid")])
+def test_fit_refuses_a_demo_command_above_the_ceiling_and_writes_nothing(fitbox, ceiling, hold, code):
+    fitbox.demo(hold_reading=hold - 40, hold_command=hold)
+    before = fitbox.path.read_bytes()
+    got, _ = fitbox.fit(0.4, ceiling=ceiling)
+    assert not got["ok"] and got["code"] == code and str(hold) in got["error"] and fitbox.path.read_bytes() == before
+
+
+def test_fit_soft_objects_never_get_a_grip_max_and_too_narrow_ones_stop(fitbox):
+    """软的（合到底）：不写 grip_max（启动器不许 --grip-full 带 --grip-max），fit 写过的删掉。示范夹住时读数已经到合到底算夹空的门槛 → 停下等人。"""
+    from nexarm_rt.backends import p2_launch
+
+    assert capture._launcher_consts()[1] == p2_launch.FULL_EMPTY_MIN == 2091
+    fitbox.write(material="soft", grip_max=2281, grip_max_source=dict(by="rt capture fit", demo_command=2281, demo_limit=2601, at_limit=False))
+    fitbox.demo(hold_reading=2073, hold_command=2100)       # 挂件的示范
+    got, od = fitbox.fit(0.01)
+    assert got["ok"] and od["grip"]["mode"] == "full" and "grip_max" not in od and "grip_max_source" not in od, got
+    fitbox.demo(hold_reading=2095, hold_command=2130)
+    before = fitbox.path.read_bytes()
+    got, _ = fitbox.fit(0.01)
+    assert not got["ok"] and got["status"] == "needs_operator" and got["code"] == "soft_too_narrow_for_full_close" and fitbox.path.read_bytes() == before
+
+
+def test_fit_out_of_range_without_a_decision_writes_nothing(fitbox):
+    """N02（筷子）：抓取 −0.39、松手 −0.29，下限 −0.3。没有终端、没带 --out-of-range：什么都不写，告诉人两个选项和重跑的命令。"""
+    before = fitbox.path.read_bytes()
+    got, _ = fitbox.fit(-0.386)
+    assert not got["ok"] and got["code"] == "k_out_of_range" and fitbox.path.read_bytes() == before
+    assert got["grasp_k_fit"] == -0.39 and got["place_k_fit"] == -0.29 and got["range"] == [-0.3, 0.8] and got["hover_high"] is False
+    assert set(got["options"]) == {"clamp", "give_up"} and "-0.3" in got["options"]["clamp"] and "-0.2" in got["options"]["clamp"]
+    assert any("--out-of-range clamp" in c for c in got["rerun"]) and any("--out-of-range give_up" in c for c in got["rerun"])
+    assert all("--object probecase" in c for c in got["rerun"]) and _log_rows("fit_decision") == []
+
+
+def test_fit_rerun_commands_carry_the_library_and_backend_they_ran_with(fitbox, sandbox, monkeypatch):
+    """审查 5：RT-New 试点各用各的库（RT_LIB_DIR）：打印的重跑命令要带上，照抄才读得到同一份库；默认的库和后端不带。"""
+    import shlex
+
+    got, _ = fitbox.fit(-0.386)
+    for c in got["rerun"]:
+        words = shlex.split(c)
+        assert words[0] == f"RT_LIB_DIR={sandbox / 'lib'}" and words[1] == "RT_BACKEND=mock" and words[2] == ".venv/bin/rt", c
+        assert "RT_ALLOW_HARDWARE" not in c
+    monkeypatch.setenv("RT_LIB_DIR", str(capture.config.REPO / "libraries"))
+    monkeypatch.delenv("RT_BACKEND")
+    assert capture._rerun_prefix() == ""
+
+
+def test_fit_clamp_reproduces_the_n02_numbers_and_records_the_decision(fitbox):
+    got, od = fitbox.fit(-0.386, out_of_range="clamp", why="本人：筷子贴着桌面，夹到下限")
+    assert got["ok"] and od["grasp"]["k_up"] == -0.3 and od["grasp"]["fit_k_up"] == -0.39
+    assert od["place"]["k_up"] == -0.2 and od["place"]["fit_k_up"] == -0.29 and got["grasp_k"] == -0.3 and got["place_k"] == -0.2
+    dec = od["fit_decision"]
+    assert dec["code"] == "k_out_of_range" and dec["action"] == "clamp" and dec["by"] == "operator" and dec["via"] == "flag"
+    assert dec["demo"] == "2026-12-18T10:00:00" and dec["range"] == [-0.3, 0.8] and dec["hover_high"] is False and dec["why"].startswith("本人")
+    assert dec["grasp"] == dict(fit=-0.39, used=-0.3) and dec["place"] == dict(fit=-0.29, used=-0.2) and dec["at"]
+    rows = _log_rows("fit_decision")
+    assert len(rows) == 1 and rows[0]["object"] == "probecase" and rows[0]["action"] == "clamp"
+
+    got, od = fitbox.fit(0.2, out_of_range="clamp")         # 重录以后在范围里：带了也不用，上一次的决定删掉
+    assert got["ok"] and "fit_decision" not in od and od["grasp"]["k_up"] == 0.2 and "fit_k_up" not in od["grasp"]
+    assert any("没用上" in n for n in got["notes"]) and any("fit_decision" in n for n in got["notes"])
+    got, od = fitbox.fit(0.3, why="只给了理由")             # 审查 2：只带 --why、高度在范围里：也说一声没记下
+    assert got["ok"] and "fit_decision" not in od and any("--why" in n and "没用上" in n for n in got["notes"]), got
+
+
+@pytest.mark.parametrize("k,hover,grasp,place", [(2.45, "high", 2.4, 2.4), (0.75, None, 0.75, 0.8), (0.8, None, 0.8, 0.8)])
+def test_fit_clamp_also_covers_the_place_height(fitbox, k, hover, grasp, place):
+    """松手高度 = 抓取 + 0.1 也要在范围里：高的（2.45，抬高悬停上限 2.4）两个都夹到 2.4；不高的 0.75 / 0.8 松手 0.85 / 0.9 出了 0.8。"""
+    before = fitbox.path.read_bytes()
+    got, _ = fitbox.fit(k)
+    assert got["code"] == "k_out_of_range" and fitbox.path.read_bytes() == before
+    got, od = fitbox.fit(k, out_of_range="clamp")
+    assert od.get("hover") == hover and od["grasp"]["k_up"] == grasp and od["place"]["k_up"] == place, od
+    assert od["fit_decision"]["range"] == [-0.3, 2.4 if hover else 0.8]
+    lost = place - grasp < capture.PLACE_CLEARANCE_K          # 审查 4：松手也被夹住、余量没了要说
+    assert any("余量" in n for n in got.get("notes", [])) == lost, got
+
+
+def test_fit_says_when_clamping_eats_the_release_clearance(fitbox):
+    """审查 4：抓取 0.8、松手 0.9 → 夹到边界后松手 = 抓取：选之前（问题、选项）就说余量没了。"""
+    got, _ = fitbox.fit(0.8)
+    assert "余量" in got["options"]["clamp"] and "0.00" in got["options"]["clamp"], got
+    asked = []
+    got, od = fitbox.fit(0.8, decide=lambda text, choices: (asked.append(text), "clamp")[1])
+    assert "注意" in asked[0] and "0.00 UP" in asked[0] and od["place"]["k_up"] == od["grasp"]["k_up"] == 0.8
+    asked.clear()
+    fitbox.fit(-0.386, decide=lambda text, choices: (asked.append(text), "clamp")[1])     # N02：松手照样比抓取高 0.1，不说
+    assert "注意" not in asked[0]
+
+
+def test_fit_give_up_marks_the_object_unusable_without_heights(fitbox):
+    got, od = fitbox.fit(-0.386, out_of_range="give_up", why="放弃")
+    assert got["ok"] and got["gave_up"] and "grasp" not in od and "place" not in od
+    assert od["unusable"]["reason"] == "k_out_of_range" and od["unusable"]["decided"]["action"] == "give_up"
+    assert od["fit_decision"]["grasp"] == dict(fit=-0.39, used=None) and od["registered"]["demo"] is None
+    got, od = fitbox.fit(0.3)                               # 重录、重新 fit 在范围里：放弃时写的 unusable 去掉
+    assert got["ok"] and "unusable" not in od and "fit_decision" not in od and od["grasp"]["k_up"] == 0.3
+
+
+@has_p2
+def test_an_object_given_up_at_fit_is_refused_when_located(fitbox, fake):
+    from nexarm_rt.backends.p2 import P2Backend
+
+    fitbox.fit(-0.386, out_of_range="give_up")
+    be = P2Backend(capture.session(), fake, fake=True)
+    ob = be.observe("start", ["probecase"])
+    assert not ob.ok and ob.error == "unsupported_object" and ob.detail["code"] == "object_unusable", ob
+    assert not (be.out / "commands.jsonl").exists()          # 一条命令都没发（连定位的照片都没拍）
+
+
+def test_fit_asks_the_operator_with_both_options_when_there_is_a_terminal(fitbox):
+    asked = []
+
+    def decide(text, choices):
+        asked.append((text, choices))
+        return "clamp"
+
+    got, od = fitbox.fit(-0.386, decide=decide)
+    assert got["ok"] and od["fit_decision"]["via"] == "terminal" and od["fit_decision"]["action"] == "clamp"
+    (text, choices), = asked
+    assert choices == capture.FIT_RANGE_CHOICES == ("clamp", "give_up")
+    assert all(w in text for w in ("-0.39", "-0.29", "[-0.3, 0.8]", "clamp", "give_up", "+0.09", "照常悬停"))
+    before = fitbox.path.read_bytes()
+    got, _ = fitbox.fit(-0.386, decide=lambda text, choices: None)          # 没答（Ctrl-C）：什么都不写
+    assert got["code"] == "k_out_of_range" and fitbox.path.read_bytes() == before
+    got, od = fitbox.fit(-0.386, decide=lambda *_: pytest.fail("带了 --out-of-range 还问"), out_of_range="give_up")
+    assert od["fit_decision"]["via"] == "flag"
+
+
+@has_p2
+def test_launcher_accepts_the_clamped_heights_and_refuses_the_fitted_ones(tmp_path):
+    """fit 算范围和启动器同一个算法：夹到边界以后的数它收，夹之前的数它拒绝。"""
+    def launch(i, *flags):
+        done = subprocess.run([str(PY), str(LAUNCHER), "--p2-root", str(ROOT), "--out", str(tmp_path / f"o{i}"), "--fake", *flags, "--", "rtstate"],
+                              capture_output=True, text=True, timeout=60)
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    for i, flags in enumerate([("--grasp-k", "-0.3", "--place-k", "-0.2"), ("--grasp-k", "2.4", "--place-k", "2.4", "--hover-high"),
+                               ("--grasp-k", "0.75", "--place-k", "0.8")]):
+        assert launch(i, *flags)["ok"], flags
+    for i, flags in enumerate([("--grasp-k", "-0.39", "--place-k", "-0.29"), ("--grasp-k", "0.75", "--place-k", "0.85"),
+                               ("--grasp-k", "2.45", "--place-k", "2.4", "--hover-high")], 10):
+        assert "范围" in launch(i, *flags)["error"], flags
+
+
+@pytest.mark.parametrize("choice", capture.FIT_RANGE_CHOICES)
+def test_fit_cli_passes_the_operators_choice(rt, monkeypatch, choice):
+    from unittest.mock import call
+
+    fit = create_autospec(capture.fit_demo, return_value={"ok": True})
+    monkeypatch.setattr(capture, "fit_demo", fit)
+    scene = library.scene("desk_v1")
+    assert rt("capture", "fit", "--object", "cup", "--out-of-range", choice, "--why", "本人选的")["ok"]
+    fit.assert_called_once_with(scene, "cup", out_of_range=choice, why="本人选的", decide=None)
+    rt("capture", "fit", "--object", "cup")                  # 没有终端、没带开关：不问（fit 自己什么都不写）
+    assert fit.call_args == call(scene, "cup", out_of_range=None, why=None, decide=None)
+    with pytest.raises(SystemExit, match="只用于 rt capture fit"):
+        rt("capture", "status", "--out-of-range", choice)
+
+
+def test_fit_cli_asks_in_the_terminal_with_typed_answers(rt, monkeypatch):
+    """终端里：用试验那一套问法（trial.Human：先丢掉已经敲进去的键，直接回车不算，答错再问）；Ctrl-C 当没选。"""
+    import sys
+
+    from nexarm_rt import trial
+
+    fit = create_autospec(capture.fit_demo, return_value={"ok": True})
+    monkeypatch.setattr(capture, "fit_demo", fit)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    asked = []
+    monkeypatch.setattr(trial.Human, "ask", lambda self, kind, text, choices=None, **info: asked.append((kind, text, choices, info)) or "give_up")
+    rt("capture", "fit", "--object", "cup")
+    decide = fit.call_args.kwargs["decide"]
+    assert decide("高度出了范围", capture.FIT_RANGE_CHOICES) == "give_up"
+    assert asked == [("fit_k_out_of_range", "高度出了范围", capture.FIT_RANGE_CHOICES, {"object": "cup"})]
+
+    def interrupted(self, *a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(trial.Human, "ask", interrupted)
+    assert decide("高度出了范围", capture.FIT_RANGE_CHOICES) is None
+    rt("capture", "fit", "--object", "cup", "--out-of-range", "clamp")      # 带了开关：不问
+    assert fit.call_args.kwargs["decide"] is None

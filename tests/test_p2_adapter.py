@@ -2165,7 +2165,8 @@ def _grip_writes(log: Path) -> list[list[int]]:
 
 def test_grip_max_object_keeps_squeezing_while_carried(rt, monkeypatch, testbox, sandbox, tmp_path):
     """写了 grip_max 的物体：合到示范的 2400，搬运抬起时指令还是 2400（不放宽时项目二按 LIMITS 把它截回 2100，筷子 05 那次离线复现的松手）。
-    同一次运行里每条命令都带 --grip-max；没写 grip_max 的物体一条都不带。"""
+    同一次运行里每条命令都带 --grip-max。合爪上限 2400 却没写 grip_max 的物体：原来项目二悄悄合到 2100 就停（测试原来照这个断言），
+    2026-12-18 起定位时就拒绝（grip_cap_ok），一条会动的命令都不发。"""
     log = tmp_path / "joints.txt"
     monkeypatch.setenv("AGENT_JOINT_LOG", str(log))
     monkeypatch.setenv("RT_P2_FAKE_GRIP_STOP", "2350")
@@ -2184,11 +2185,13 @@ def test_grip_max_object_keeps_squeezing_while_carried(rt, monkeypatch, testbox,
     assert lifted, "搬运抬起时合爪指令被截了"
 
     log.unlink()
-    _narrow_testbox(sandbox)                                                    # 不写 grip_max：项目二原来的上限
+    _narrow_testbox(sandbox)                                                    # 不写 grip_max：项目二原来的上限 2100 比合爪上限 2400 小
     rt("run", "start", "--recipe", "testbox_to_pad")
-    [rt("run", "next") for _ in range(5)]
-    run2 = RunLog.current().dir
-    assert max(q[5] for q in _grip_writes(log)) == 2100, (run2, [(r["words"], r["flags"][-6:]) for r in p2_words(run2)[0]])
+    out = [rt("run", "next") for _ in range(3)]
+    obs = next(o for o in out if o["result"]["status"] != "succeeded")
+    assert obs["result"]["skill"] == "locate" and obs["result"]["reason"] == "unsupported_object", obs
+    assert "grip.cap 2400" in _locate_event()["detail"]["error"]
+    assert p2_words(RunLog.current().dir)[1] == ["rtlocate"]          # 只拍照定位了，没发会动的命令
     assert not any("--grip-max" in " ".join(r) for r in _argv(RunLog.current().dir))
 
 
@@ -2199,6 +2202,12 @@ def test_grip_max_above_the_ceiling_is_refused_before_moving(rt, monkeypatch, te
     obs = next(o for o in out if o["result"]["status"] != "succeeded")
     assert "grip_max" in json.dumps(obs, ensure_ascii=False), obs
     assert p2_words(RunLog.current().dir)[1] == ["rtlocate"]
+
+
+def _locate_event() -> dict:
+    """这次运行里定位那一步的结果（运行日志）：拒绝的原因在 detail 里。"""
+    ev = [json.loads(line) for line in (RunLog.current().dir / "events.jsonl").read_text().splitlines()]
+    return next(e["payload"] for e in ev if e["kind"] == "skill_result" and e["payload"]["skill"] == "locate")
 
 
 def _argv(run_dir) -> list[list[str]]:
@@ -2217,6 +2226,82 @@ def test_grip_max_validator_only_widens_and_stock_matches_p2():
     for v, ceil in ((2100, 2573), (1800, 2573), (-1, 2573), (True, 2573), (2573.0, 2573), ("2573", 2573), (2400, None), (2400, 2000), (2400, "2573")):
         with pytest.raises(ValueError):
             P2Backend.grip_max_ok({"grip_max": v}, ceil)
+
+
+def test_grip_cap_validator_refuses_a_cap_above_the_limit_and_passes_every_library_object():
+    """grip_cap_ok：固定的合爪上限（width 的 cap）不能超过这次的夹爪上限（grip_max，没写就是 2100）；力道 / 限力 / 合到底 / 项目二默认不管。
+    库里现有的物体（杯子 1858、瓶子立着 2074）每个摆法都过。"""
+    from nexarm_rt import library
+    from nexarm_rt.backends.p2 import P2Backend
+
+    for fields in ({"grip_cap": 2100}, {"grip_cap": 2281, "grip_max": 2281}, {"grip_cap": 2400, "grip_max": 2573}, {"grip_cap": "none"},
+                   {"grip_cap": None}, {}, {"grip_cap": "none", "grip_max": 2573}):
+        P2Backend.grip_cap_ok(fields)
+    for fields in ({"grip_cap": 2101}, {"grip_cap": 2400}, {"grip_cap": 2601, "grip_max": 2573}):
+        with pytest.raises(ValueError, match="grip.cap"):
+            P2Backend.grip_cap_ok(fields)
+    caps = {}
+    for oid in library.list_ids("objects"):
+        od = library.obj(oid)
+        for pose in (list(od.get("poses") or {}) or [None]):
+            f = P2Backend._variant_fields(od, (od.get("poses") or {}).get(pose) if pose else {}, pose)
+            P2Backend.grip_cap_ok(f)
+            caps[(oid, pose)] = f["grip_cap"]
+    assert caps[("cup", "upright")] == 1858 and caps[("toner", "upright")] == 2074, caps
+
+
+def test_an_unusable_object_is_refused_before_anything_is_sent(rt, monkeypatch, testbox, sandbox, tmp_path):
+    """rt capture fit 时本人选了放弃这件（unusable）：定位就拒绝（unsupported_object），不拍照、不写 adapter.json；配方停在定位。"""
+    import yaml
+
+    from nexarm_rt import library
+    from nexarm_rt.backends.p2 import P2Backend
+
+    p = next(sandbox.rglob("objects/testbox/object.yaml"))
+    od = yaml.safe_load(p.read_text())
+    od["unusable"] = dict(reason="k_out_of_range", decided=dict(action="give_up", by="operator"))
+    p.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
+    be = P2Backend(tmp_path / "u", library.scene("desk_v1"), fake=True)
+    ob = be.observe("start", ["testbox"])
+    assert not ob.ok and ob.error == "unsupported_object" and ob.detail["code"] == "object_unusable" and "unusable" in ob.detail["error"]
+    assert not (be.out / "commands.jsonl").exists() and not (be.out / "adapter.json").exists()
+    rt("run", "start", "--recipe", "testbox_to_pad")
+    out = [rt("run", "next") for _ in range(2)]
+    assert out[1]["result"]["skill"] == "locate" and out[1]["result"]["reason"] == "unsupported_object", out
+    assert _locate_event()["detail"]["code"] == "object_unusable" and "rtlocate" not in p2_words(RunLog.current().dir)[1]
+
+
+def test_detection_says_whether_the_centre_is_inside_the_teach_coverage(monkeypatch, testbox, sandbox, tmp_path):
+    """定位结果带上轮廓中心在不在手教覆盖范围里（rtlocate 自己的 reachable）和轮廓的长、宽、颜色分：录示范要的是中心，不是瞄的点。
+    瞄瓶底点的物体，瞄的点出了范围（rtaim 拒绝）时 reachable 是 false，center_reachable 还是 true。"""
+    import yaml
+
+    from nexarm_rt import library
+    from nexarm_rt.backends import p2 as p2mod
+
+    be = p2mod.P2Backend(tmp_path / "c", library.scene("desk_v1"), fake=True)
+    ob = be.observe("start", ["testbox"])
+    det = ob.detections[0]
+    assert ob.ok and det.reachable and det.extra["center_reachable"] is True, ob
+    assert det.extra["length"] > det.extra["width"] > 0 and 0 < det.extra["hist_score"] <= 1
+
+    p = next(sandbox.rglob("objects/testbox/object.yaml"))
+    od = yaml.safe_load(p.read_text())
+    od["aim"] = "base"
+    p.write_text(yaml.safe_dump(od, allow_unicode=True, sort_keys=False))
+    orig = p2mod.P2Backend._cmd
+
+    def fake(self, *words, **kw):
+        if words[0] == "rtaim":
+            return dict(ok=False, error="目标不在手教覆盖范围里")
+        r = orig(self, *words, **kw)
+        if words[0] == "rtlocate" and r.get("found"):
+            r = dict(r, base_ref=[r["center_ref"][0] + 30, r["center_ref"][1]])        # 算得出瓶底点：要瞄它
+        return r
+
+    monkeypatch.setattr(p2mod.P2Backend, "_cmd", fake)
+    det = be.observe("start", ["testbox"]).detections[0]
+    assert det.reachable is False and det.extra["center_reachable"] is True and det.extra["aim"]["at"] == "base", det
 
 
 def test_full_close_is_refused_with_a_widened_grip_limit(tmp_path):

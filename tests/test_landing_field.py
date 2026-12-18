@@ -130,7 +130,9 @@ def test_the_shift_moves_the_cap_back_toward_the_centre_in_the_wrist_camera():
 
 
 def test_only_the_upright_cup_and_bottle_opt_in():
-    """物体库里只有立着的杯子和瓶子写了 aim_correct（躺着的、药盒、挂件、物体本身都不写）；写的值适配器都认。"""
+    """物体库里只有立着的杯子和瓶子写了 aim_correct（躺着的、药盒、挂件、物体本身都不写）；写的值适配器都认。
+    2026-12-18 起这两处也是规则 upright_landing_correct 给的（tests/test_strategy.py 核对两边一致）；新物体由 rt capture fit 按 tall_landing_correct 写在顶层，
+    库里现有的四件不是 fit 建的，顶层没有。"""
     seen = []
     for oid in library.list_ids("objects"):
         od = library.obj(oid)
