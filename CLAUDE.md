@@ -1,6 +1,12 @@
-# nexarm-retasking
+# NexArm RUA
+
+GitHub 仓库 2026-12-18 改名为 `nexarm-rua`（原名 `nexarm-retasking`，旧链接自动跳转）。本地目录仍是 `~/nexarm-retasking`，Python 包 `nexarm_rt` 和命令 `rt` 都没改：虚拟环境、工作树、A 组目录的 `MANIFEST.json` 都按这个路径记着，不要改目录名。
 
 在 NexArm 六轴主从臂上做"语言指令 + 一次示范"的快速换型：新物体、新任务靠登记一份配方完成，执行层是确定性技能。背景见 `docs/nexarm-fast-retasking-plan.md`，接口定义见 `docs/contracts.md`，逐日记录见 `docs/roadmap.md`。
+
+**定位（本人 2026-12-18 修订，全文见 `docs/positioning.md`）**：项目的主体是研究型的 Robot Use Agent（RUA）——机器人在有限的人类干预下自己感知、理解任务、获得技能、验证、恢复、积累经验；工业快速换型是应用场景和价值验证，不是首要优化目标。做技术取舍时：
+先看泛化、自主性和研究价值，工业价值作为附加维度记下来；可以用确定性的工程办法解决眼前问题，但留下往自主方案演进的接口和数据，不把现在的人工流程固化成长期依赖，人插手的环节单独计数；
+已有的有效功能和结果作为基线保留，新方案过了可复现的对照再替换；**不为了自主性去掉物理约束、独立验证和安全保护**（下面的硬规则和架构规则不变）。方向不等于已经做到：对外的说法仍以有证据的结果为准。
 
 标了【待我确认】的硬件事实是从项目一、二的代码和文档里读来的，没有在这个项目里实测过，出处见 `docs/reuse-inventory.md` 第 4 节。
 
@@ -34,7 +40,7 @@
 - 连上后第一次读数可能是坏的；坏读数的特征值 16385 / 544 / 8192。读数要两次一致才采信。【待我确认】
 - 肩关节有间歇性跟踪故障，12-05/06 出现时伴随控制板掉电，根因没定；本人 12-06 说现在不频繁。长时间保持力矩后肩关节会下垂；不测时断电。【待我确认现状】
 - **小幅动作走不到指令。** 2026-12-08 23:19 在夹取高度实测（`runs/capture/20261208/wristref_toner_upright_231904/p2/commands.jsonl`，见 `docs/roadmap.md` 2026-12-09 00:00）：同一个指令回去三次，肩关节读数 1776 → 1764 → 1758。肩往上 12–18 计数不动，每条命令还沉约 2（项目二每次开串口把目标设成当前读数）；肘往上落后约 15；往下基本到位。上层不能把指令当成位置：`rtshift` 报指令和读数，手腕标定按读数算。2026-12-09 起启动器开串口时保持上一条指令（`p2_launch.install_hold`，本人同意），治越沉越多，不治死区。保持的条件：600 秒内、各关节离读数 30 计数内。肩、腕俯仰读数比指令高出 3 以上（顶着东西）的关节照项目二卸掉。记录在 `runs/arm_hold.json`，每次决定记在 `runs/arm_hold.jsonl`。12-09 01:05 起真机上用过（`docs/roadmap.md` 2026-12-09 02:50）：拍参考时探的几下肩关节读数都是 1768，不再越来越低；02:23–02:26 两次队列 21 次决定保持 19 次，没保持的 2 次是停放位上肘关节离指令 31 计数（超过 30）。项目二自己的 `grip`、`move` 仍从读数出发，照样卸力（拍参考合爪时肩 1776 → 1768）。
-- 没有运动学模型可用：商家 URDF 的正运动学误差 1–4 cm。目前"像素 → 关节"靠手教点拟合，只对手教时的物体高度和相机位置有效。【待我确认】
+- 没有运动学模型可用：商家 URDF 的正运动学误差 1–4 cm（2026-12-18 核对：这个数是项目二 11-25 一次联合拟合的残差，不是对真值量的误差；按商家固件的零位约定，名义模型在手教点上内部一致到几个 mm，但有 6–8° 的零位偏置和桌面高度没定，也没有独立真值，见 `docs/roadmap.md` 同日）。目前"像素 → 关节"靠手教点拟合，只对手教时的物体高度和相机位置有效。【待我确认】
 
 ### 相机和场景
 
@@ -73,7 +79,8 @@ RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt capture park --allow-motion   # �
 .venv/bin/rt lib wrong-object --run r_… --actual 挂件 --why "哪张照片看出来的"   # 事后标某次抓取夹错了物体：追加运行日志、重算那条记录，不再算证据
 .venv/bin/rt queue 药盒 药盒 --yes                # 按顺序抓放几个物体（这里是模拟后端）；真机用法见下面"真机操作"
 .venv/bin/rt ask "先放挂件再放药盒" --planner keyword --plan-only   # 任务层把一句话排成配方顺序（不执行）；--planner claude 要凭据、花钱
-.venv/bin/python scripts/eval_task_layer.py --planner keyword       # 任务层离线评测（evals/task_layer_v1.yaml）；claude 规划器要加 --yes
+.venv/bin/python scripts/eval_task_layer.py --planner keyword       # 任务层离线评测（evals/task_layer_v1.yaml）；claude、deepseek 规划器要加 --yes（花钱，先问本人；不带 --yes 只打印估的费用）
+.venv/bin/rt capture fit --object n01                               # 示范 → 物体库的抓放参数（不碰硬件）；高度出范围时在终端里问本人，Claude 代跑要带本人当场选的 --out-of-range clamp|give_up
 .venv/bin/rt trial card --spec evals/t1_1212/spec.json              # 评测试验卡（不碰硬件）；rt trial status 看每次试验跑了没有（默认只看真机 p2 的记录，排练的用 --backend mock）
 .venv/bin/python scripts/analyze_trials.py --spec evals/t1_1212/spec.json   # 评测汇总（默认只算真机记录；口径见 evals/t1_1212/prereg.md）
 RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt trial look --spec evals/t1_1212/warmup_spec.json --trial t01   # 不动机械臂（要先在停放位）：每件各找一遍，定格子用；算数的试验摆好后不先看
@@ -96,6 +103,7 @@ A 组那边的入口是 `python -m nexarm_rt.bridge state | move | park | grip |
 - **抓法规则是数据。** "什么属性、什么情况用什么抓法"写在 `libraries/strategies/rules.yaml`，由 `strategy.py` 查表（它和 `library.py` 一层，不 import 上层）。
   改规则的条件或结论要把 `version` 加 1。证据是 `records/grasps.jsonl`，只由运行日志生成，不手写；抓法和规则不一致的抓取留记录但不算证据。
   物体库里手写的抓法目前优先于规则（规则只记录、不改执行），`tests/test_strategy.py` 检查两边一致。
+  例外是 `rt capture fit`（2026-12-18）：它给新物体写物体库时照规则写悬停、落点修正，写的每一项带记号（`hover_rule`、`aim_correct_rule`、`grip_max_source`）；没有记号的是手写的，fit 不改不删。
 - **大模型不输出坐标。** 技能的位置参数只收观测句柄和库里的名字，命令行不接受坐标数字。
 - **技能必须说实话。** 返回 `succeeded / failed / refused / cancelled / unknown` 之一，带原因码。不许用"执行完毕"代替结果。
 - **验证器独立。** 只看目标定义、自己拍的图和库；不读技能返回值、不读大模型的文字。
