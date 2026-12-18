@@ -1,0 +1,296 @@
+{
+ "cup_upright": {
+  "adapter": {
+   "aim": "center",
+   "aim_correct": "landing_field",
+   "align": "none",
+   "align_cfg": null,
+   "grasp_k": 0.35,
+   "grasp_mode": "fixed",
+   "grasp_res": null,
+   "grip_cap": 1858,
+   "grip_close": "p2",
+   "grip_judge": "lead",
+   "grip_max": null,
+   "grip_pin": false,
+   "hold_reading": 1818,
+   "hover_extra": null,
+   "hover_high": false,
+   "look_region": "start",
+   "place_at_hover": false,
+   "place_k": 0.45,
+   "pose": "upright",
+   "pose_supported": true,
+   "retry": null,
+   "table_clearance": null,
+   "wrist_photo": false,
+   "wrist_rel": null
+  },
+  "commands": [
+   [
+    "rtlocate",
+    "<tmp>/lib/objects/testbox/appearance.npz",
+    "<tmp>/lib/scenes/desk_v1/empty_start.png",
+    "[[196, 103], [419, 103], [419, 306], [196, 306]]",
+    "start",
+    "[]",
+    "1",
+    "[-9.7, 340.1]",
+    "{\"x\": [236, 379], \"y\": [143, 266]}"
+   ],
+   [
+    "rtaim",
+    "348.3",
+    "161.5",
+    "-27.5",
+    "<tmp>/lib/scenes/desk_v1/landing_field.json"
+   ],
+   [
+    "hover",
+    "--quiet"
+   ],
+   [
+    "pick",
+    "--quiet"
+   ],
+   [
+    "carry",
+    "--to",
+    "pad",
+    "--quiet"
+   ]
+  ],
+  "rules": [
+   "default_hover@1",
+   "demo_close_to_command@1",
+   "demo_fixed_height@1",
+   "elongated_short_side@1",
+   "upright_landing_correct@1"
+  ]
+ },
+ "medbox": {
+  "adapter": {
+   "aim": "center",
+   "aim_correct": null,
+   "align": "p2_native",
+   "align_cfg": null,
+   "grasp_k": null,
+   "grasp_mode": "fixed",
+   "grasp_res": null,
+   "grip_cap": null,
+   "grip_close": "p2",
+   "grip_judge": null,
+   "grip_max": null,
+   "grip_pin": false,
+   "hold_reading": null,
+   "hover_extra": null,
+   "hover_high": false,
+   "look_region": "pad",
+   "place_at_hover": false,
+   "place_k": null,
+   "pose": null,
+   "pose_supported": null,
+   "retry": null,
+   "table_clearance": null,
+   "wrist_photo": false,
+   "wrist_rel": null
+  },
+  "commands": [
+   [
+    "look",
+    "--quiet"
+   ],
+   [
+    "hover",
+    "--quiet"
+   ],
+   [
+    "wrist",
+    "--quiet"
+   ],
+   [
+    "align",
+    "--strict",
+    "247",
+    "412",
+    "--quiet"
+   ],
+   [
+    "pick",
+    "--quiet"
+   ],
+   [
+    "carry",
+    "--to",
+    "pad",
+    "--quiet"
+   ],
+   [
+    "rtlookpad",
+    "<tmp>/lib/scenes/desk_v1/empty_pad.png"
+   ]
+  ],
+  "rules": []
+ },
+ "toner_lying": {
+  "adapter": {
+   "aim": "center",
+   "aim_correct": null,
+   "align": "none",
+   "align_cfg": null,
+   "grasp_k": 0.35,
+   "grasp_mode": "guarded",
+   "grasp_res": null,
+   "grip_cap": "none",
+   "grip_close": "limited",
+   "grip_judge": null,
+   "grip_max": null,
+   "grip_pin": false,
+   "hold_reading": null,
+   "hover_extra": null,
+   "hover_high": false,
+   "look_region": "start",
+   "place_at_hover": false,
+   "place_k": 0.0,
+   "pose": "lying",
+   "pose_supported": true,
+   "retry": null,
+   "table_clearance": null,
+   "wrist_photo": true,
+   "wrist_rel": null
+  },
+  "commands": [
+   [
+    "rtlocate",
+    "<tmp>/lib/objects/testbox/appearance.npz",
+    "<tmp>/lib/scenes/desk_v1/empty_start.png",
+    "[[196, 103], [419, 103], [419, 306], [196, 306]]",
+    "start",
+    "[]",
+    "1",
+    "[347.1, 449.0]",
+    "{\"x\": [236, 379], \"y\": [143, 266]}"
+   ],
+   [
+    "hover",
+    "--quiet"
+   ],
+   [
+    "wrist",
+    "--quiet"
+   ],
+   [
+    "descend",
+    "--quiet"
+   ],
+   [
+    "rtguard",
+    "<tmp>/runs/<run>/p2/guard_1.json"
+   ],
+   [
+    "rtgrip"
+   ],
+   [
+    "carry",
+    "--to",
+    "pad",
+    "--quiet"
+   ]
+  ],
+  "rules": [
+   "elongated_short_side@1",
+   "no_demo_guarded@1"
+  ]
+ },
+ "toner_upright": {
+  "adapter": {
+   "aim": 0.5,
+   "aim_correct": "landing_field",
+   "align": "wrist_ref",
+   "align_cfg": {
+    "act": false,
+    "calls_max": 4,
+    "min_score": 0.7,
+    "step_max_ref_px": 12,
+    "tol_ref_px": 2,
+    "total_max_ref_px": 20,
+    "wrist_rel": -94
+   },
+   "grasp_k": 1.77,
+   "grasp_mode": "fixed",
+   "grasp_res": null,
+   "grip_cap": 2074,
+   "grip_close": "p2",
+   "grip_judge": "lead",
+   "grip_max": null,
+   "grip_pin": false,
+   "hold_reading": 2034,
+   "hover_extra": 1.0,
+   "hover_high": true,
+   "look_region": "start",
+   "place_at_hover": false,
+   "place_k": 1.58,
+   "pose": "upright",
+   "pose_supported": true,
+   "retry": null,
+   "table_clearance": null,
+   "wrist_photo": true,
+   "wrist_rel": -94
+  },
+  "commands": [
+   [
+    "rtlocate",
+    "<tmp>/lib/objects/testbox/appearance.npz",
+    "<tmp>/lib/scenes/desk_v1/empty_start.png",
+    "[[196, 103], [419, 103], [419, 306], [196, 306]]",
+    "start",
+    "[]",
+    "1",
+    "[-9.7, 340.1]",
+    "{\"x\": [236, 379], \"y\": [143, 266]}"
+   ],
+   [
+    "rtaim",
+    "335.6",
+    "168.1",
+    "-27.5",
+    "<tmp>/lib/scenes/desk_v1/landing_field.json"
+   ],
+   [
+    "hover",
+    "--quiet"
+   ],
+   [
+    "wrist",
+    "--quiet"
+   ],
+   [
+    "descend",
+    "--quiet"
+   ],
+   [
+    "rtsnap",
+    "wrist",
+    "<tmp>/runs/<run>/p2/wrist_align_1_<t>_0.png"
+   ],
+   [
+    "grip",
+    "close",
+    "--quiet"
+   ],
+   [
+    "carry",
+    "--to",
+    "pad",
+    "--quiet"
+   ]
+  ],
+  "rules": [
+   "demo_close_to_command@1",
+   "demo_fixed_height@1",
+   "elongated_short_side@1",
+   "tall_hover_high@1",
+   "upright_landing_correct@1"
+  ]
+ }
+}
