@@ -70,6 +70,7 @@ RT_WRITE_GOLDEN=1 .venv/bin/pytest tests/test_t1_baseline_commands.py   # T1 四
 .venv/bin/rt recipe dry-run medbox_to_pad   # 在模拟后端上空跑一份配方
 .venv/bin/python scripts/eval_registration.py   # 用项目二存档照片离线检查物体登记（只读）
 .venv/bin/python scripts/eval_demo_summary.py   # 用项目二存档示范离线检查"从示范读抓取参数"（只读）
+.venv/bin/python scripts/replay_locate.py          # 存档的真机定位帧用现在的定位器重跑：复现率（不是正确率）；--param / --appearance 比变体，--todo 列先标哪些帧（只读；真值在 evals/locate_replay/labels.jsonl，只由人标）
 .venv/bin/python scripts/eval_confusion.py      # 库里各物体的登记照片会不会互相认错（只读库文件）
 .venv/bin/python scripts/fk_check.py            # 按商家固件约定的正运动学在项目二手教点上自洽到什么程度（只读；没有真值，不进执行路径）
 .venv/bin/python scripts/tracking_error.py      # 从真机运行日志统计各关节指令和读数差多少（只读 runs/）
@@ -87,6 +88,7 @@ RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt capture park --allow-motion   # �
 .venv/bin/python scripts/eval_task_layer.py --planner keyword       # 任务层离线评测（evals/task_layer_v1.yaml）；claude、deepseek 规划器要加 --yes（花钱，先问本人；不带 --yes 只打印估的费用）
 .venv/bin/rt capture fit --object n01                               # 示范 → 物体库的抓放参数（不碰硬件）；高度出范围时在终端里问本人，Claude 代跑要带本人当场选的 --out-of-range clamp|give_up
 .venv/bin/rt trial card --spec evals/t1_1212/spec.json              # 评测试验卡（不碰硬件）；rt trial status 看每次试验跑了没有（默认只看真机 p2 的记录，排练的用 --backend mock）
+.venv/bin/rt trial make --id … --seed … --planner deepseek --recovery model   # 规格里写规划器和恢复方式（默认 keyword / policy）；每条记录带 conditions 和 condition_id，同一份规格下不同条件的记录分开算（rt trial status / analyze_trials.py 的 --condition）
 .venv/bin/python scripts/analyze_trials.py --spec evals/t1_1212/spec.json   # 评测汇总（默认只算真机记录；口径见 evals/t1_1212/prereg.md）
 RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt trial look --spec evals/t1_1212/warmup_spec.json --trial t01   # 不动机械臂（要先在停放位）：每件各找一遍，定格子用；算数的试验摆好后不先看
 RT_ALLOW_HARDWARE=1 RT_BACKEND=p2 .venv/bin/rt trial run --spec evals/t1_1212/spec.json --trial t01 --allow-motion   # 跑一次评测试验：只由本人在自己的终端里跑，见下面"真机操作"
