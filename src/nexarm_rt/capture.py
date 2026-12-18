@@ -266,6 +266,119 @@ def photo_rule_state(od: dict, reg: dict) -> dict | None:
                 min_photos=PHOTO_RULE_MIN, min_spread=ROW_GAP_MIN_PX, **({"need": need} if need else {}))
 
 
+FOUND_BACK_PX = 5.0        # 自查：用外观回头找登记照片，中心离登记时那一块不超过这么多像素才算找回
+
+
+def _empty_as_of(scene: dict, region: str, when: str | None) -> Path:
+    """拍某张登记照片的时候，这个区域生效的是哪张空桌面照片。
+
+    重拍空桌面时旧的那张改名留着（capture_empty：`empty_<区域>.<它自己的拍摄时间>.png`），所以按时间能找回来：
+    取拍摄时间不晚于 when 的最新一张；找不到更早的（或者 when 读不出来）就用现在这张。
+    """
+    sdir = config.lib_dir() / "scenes" / scene["id"]
+    cur = sdir / f"empty_{region}.png"
+    try:
+        t = datetime.fromisoformat(str(when))
+    except ValueError:
+        return cur
+    shots = []
+    for f in sdir.glob(f"empty_{region}.*.png"):
+        try:
+            shots.append((datetime.strptime(f.name.split(".")[1], "%Y%m%d_%H%M%S"), f))
+        except ValueError:
+            continue
+    if cur.exists():
+        try:                                         # 现在这张的拍摄时间看它的记录（拷过的库目录里文件时间是拷贝的时间，不能用）；没有记录才看文件时间
+            cur_t = datetime.fromisoformat(json.loads(cur.with_suffix(".json").read_text())["recorded"])
+        except (OSError, ValueError, KeyError, TypeError):
+            cur_t = datetime.fromtimestamp(cur.stat().st_mtime)
+        shots.append((cur_t, cur))
+    older = [x for x in shots if x[0] <= t]
+    return max(older, key=lambda x: x[0])[1] if older else cur
+
+
+def assess_registration(scene: dict, oid: str) -> dict:
+    """登记质量评价：这个物体现在的登记照片够不够好。**只读**：不拍照、不写库、不碰硬件，库里已有的物体、存档的库目录（RT_LIB_DIR）都能跑。
+
+    从 _process_photo 里拆出来的（2026-12-18，架构审计 3.2）：原来这些判断和写库在同一个函数里，没法单独对着存档照片跑。看的东西：
+    - found_back：每张登记照片，和**拍它那时候**的空桌面照片做差，用现在的外观找不找得回登记时那一块；
+    - found_back_rivals：同上，再带上库里别的物体当对手、尺寸范围按区域（更接近运行时；不带消失点和区域范围那两项，不等于运行时的配置）；
+    - found_back_current_empty：和**现在**的空桌面比（原来 _process_photo 里自查的算法）。空桌面重拍过以后老照片对不上是正常的，
+      它说的是"老照片现在还能不能直接拿来重算"，不是登记质量，所以不进 problems；
+    - confusable：找回的那一块，别的物体的外观单独看认不认（运行时有对手比较兜着，只列出来，不算问题）；
+    - 登记时记下的碎块、登记照片的规矩。
+    recommendation：`recapture` 要补拍、`review` 让人看一眼、`ok`、`cannot_assess` 照片或空桌面读不到、`not_applicable` 不是照片登记的物体（药盒）。
+    这是给人和以后的任务层看的建议，不拦任何流程：拦的仍然只有 fit 之前的 photo_rule。
+    """
+    odir = _objdir(oid)
+    reg = _reg(oid)
+    try:
+        od = yaml.safe_load((odir / "object.yaml").read_text()) or {}
+    except OSError:
+        od = {}
+    rule = photo_rule_state(od, reg)
+    frags = {ph["file"]: [f["area"] for f in ph["fragments"]] for ph in reg["photos"] if ph.get("fragments")}
+    out: dict = dict(object=oid, photos=len(reg["photos"]), by_region={}, fragments=frags, **({"photo_rule": rule} if rule is not None else {}))
+    for ph in reg["photos"]:
+        out["by_region"][ph["region"]] = out["by_region"].get(ph["region"], 0) + 1
+    method = (od.get("detect") or {}).get("method")
+    if method not in (None, "register_diff"):
+        return dict(out, problems=[], recommendation="not_applicable", why=f"detect.method 是 {method}，不靠登记照片")
+    problems, missing = [], []
+    if not reg["photos"]:
+        problems.append("no_photos")
+    elif not (odir / "appearance.npz").exists():
+        missing.append("appearance.npz")
+    else:
+        app = dict(np.load(odir / "appearance.npz"))
+        others = {p.parent.name: dict(np.load(p)) for p in sorted((config.lib_dir() / "objects").glob("*/appearance.npz")) if p.parent.name != oid}
+        cur_dir = config.lib_dir() / "scenes" / scene["id"]
+        counts = {k: dict(n=0, of=len(reg["photos"]), misses=[]) for k in ("found_back", "found_back_rivals", "found_back_current_empty")}
+        confusable, old_empty = {}, {}
+        for ph in reg["photos"]:
+            img = cv2.imread(str(odir / ph["file"]))
+            then_p, now_p = _empty_as_of(scene, ph["region"], ph.get("time")), cur_dir / f"empty_{ph['region']}.png"
+            then, now = cv2.imread(str(then_p)), cv2.imread(str(now_p))
+            if img is None or then is None or now is None:
+                missing.append(ph["file"] if img is None else then_p.name if then is None else now_p.name)
+                continue
+            if then_p != now_p:
+                old_empty[ph["file"]] = then_p.name
+            roi = _roi(scene, ph["region"], ph["affine"])
+
+            def same(got) -> bool:
+                return bool(got is not None and np.hypot(got["center"][0] - ph["center"][0], got["center"][1] - ph["center"][1]) < FOUND_BACK_PX)
+
+            got = register.locate(img, then, app, roi)
+            for key, hit in (("found_back", same(got)),
+                             ("found_back_rivals", same(register.locate(img, then, app, roi, rivals=list(others.values()), region=ph["region"]))),
+                             ("found_back_current_empty", same(got) if then_p == now_p else same(register.locate(img, now, app, roi)))):
+                counts[key]["n"] += hit
+                if not hit:
+                    counts[key]["misses"].append(ph["file"])
+            if same(got):
+                hit = [o for o, a in others.items() if register.match(got, a)["match"]]
+                if hit:
+                    confusable[ph["file"]] = hit
+        out.update(counts, confusable=confusable, **({"empty_as_of_photo": old_empty} if old_empty else {}))
+        if not missing:
+            if counts["found_back"]["n"] < len(reg["photos"]):
+                problems.append("not_found_back")
+            elif counts["found_back_rivals"]["n"] < len(reg["photos"]):
+                problems.append("lost_to_rival")
+    if rule is not None and not rule["ok"]:
+        problems.append("photo_rule_unmet")
+    if frags:
+        problems.append("fragments")
+    if missing:
+        out["missing"] = sorted(set(missing))
+    out["problems"] = problems
+    out["recommendation"] = ("cannot_assess" if missing else
+                             "recapture" if {"no_photos", "not_found_back", "photo_rule_unmet"} & set(problems) else
+                             "review" if problems else "ok")
+    return out
+
+
 def _process_photo(scene: dict, oid: str, region: str, path: Path, affine, pick: int | None, names: list[str] | None) -> dict:
     """一张已经拍好的照片：和空桌面做差、（必要时按编号）选出物体那一块、收进库、重建外观、自查。"""
     odir = _objdir(oid)
@@ -328,19 +441,17 @@ def _process_photo(scene: dict, oid: str, region: str, path: Path, affine, pick:
             align={"mode": "none"},          # 不读尺对正，直接下降：只适用于夹持方向比药盒宽面窄得多的物体（见 docs/roadmap.md 2026-12-06）
             grip={"mode": "force"},          # 合到顶住为止再多压一点；软的物体要改成 {mode: width, cap: N}
             stats=dict(attempts=0, successes=0, last_failure=None)), allow_unicode=True, sort_keys=False))
-    # 自查：用新的外观回头找每一张登记照片，都应该找回同一块
-    back = 0
-    for ph in reg["photos"]:
-        ph_empty = cv2.imread(str(config.lib_dir() / "scenes" / scene["id"] / f"empty_{ph['region']}.png"))     # 每张和它那个区域的空桌面比
-        got = register.locate(cv2.imread(str(odir / ph["file"])), ph_empty, app, _roi(scene, ph["region"], ph["affine"]))
-        back += bool(got is not None and np.hypot(got["center"][0] - ph["center"][0], got["center"][1] - ph["center"][1]) < 5)
+    # 自查：用新的外观回头找每一张登记照片，都应该找回同一块（算法在 assess_registration 里，这里只取数）
+    quality = assess_registration(scene, oid)
+    back = quality["found_back_current_empty"]["n"]          # 和原来一样：每张都和现在的空桌面比（刚拍的这张本来就是）
     # 会不会和库里别的照片登记的物体混：它们的外观也认这一块吗
     confusable = []
     for other in sorted(p.parent.name for p in (config.lib_dir() / "objects").glob("*/appearance.npz")):
         if other != oid and register.match(c, dict(np.load(config.lib_dir() / "objects" / other / "appearance.npz")))["match"]:
             confusable.append(other)
     rule = photo_rule_state(yaml.safe_load((odir / "object.yaml").read_text()), reg)
-    _log("photo_accepted", object=oid, n=n, footprint=_fp_public(c), found_back=back, confusable=confusable, fragments=frags, photo_rule=rule)
+    _log("photo_accepted", object=oid, n=n, footprint=_fp_public(c), found_back=back, confusable=confusable, fragments=frags, photo_rule=rule,
+         quality={k: quality[k] for k in ("recommendation", "problems", "found_back_rivals")})
     nxt = "换个位置和朝向再拍一张（一共 1–3 张）" if n < 3 else "照片够了"
     if rule is not None and not rule["ok"]:
         nxt = (f"{rule.get('need') or rule.get('error')}：在{_region_name(scene, PHOTO_RULE_REGION)}换一行（离相机更近或更远的地方）再拍一张，"
@@ -353,7 +464,7 @@ def _process_photo(scene: dict, oid: str, region: str, path: Path, affine, pick:
                 size_range_px=dict(length=[round(v, 1) for v in app["length"]], width=[round(v, 1) for v in app["width"]]),
                 found_back=f"{back}/{n}", confusable_with=confusable,
                 **({"fragments": frags, "warning": warn} if frags else {}), **({"photo_rule": rule} if rule is not None else {}),
-                next=nxt)
+                quality={k: quality[k] for k in ("recommendation", "problems", "found_back_rivals")}, next=nxt)
 
 
 # ---- 一气呵成的登记：每个区域先拍空的，再拍几张物体 ----
@@ -1383,4 +1494,8 @@ def status(scene: dict) -> dict:
                 empty={r: (sdir / f"empty_{r}.png").exists() for r in scene["regions"]},
                 empty_check={r: library.empty_photo_problem(scene, r) or "ok" for r in scene["regions"]},
                 table_touch=touch_summary([json.loads(x) for x in touch.read_text().splitlines()] if touch.exists() else []),
-                objects=objs, session=str(session()), t=time.strftime("%Y-%m-%d %H:%M"))
+                objects=objs,
+                registration_quality={o: {k: q[k] for k in ("recommendation", "problems", "missing") if k in q}
+                                      for o in objs if objs[o]["photos"] for q in [assess_registration(scene, o)]},
+                object_warnings={o: w for o in objs for w in [library.object_warnings(o)] if w},
+                session=str(session()), t=time.strftime("%Y-%m-%d %H:%M"))
