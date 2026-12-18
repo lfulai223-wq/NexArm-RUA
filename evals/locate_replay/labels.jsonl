@@ -1,0 +1,2 @@
+# 存档定位帧的真值，人标的。一行一帧，JSON；格式和规矩见同目录的 README.md。# 开头的行和空行不读。
+# {"frame": "<帧 id>", "object": "<这一帧找的物体>", "present": true, "center_px": [x, y], "by": "<谁>", "at": "<YYYY-MM-DD>", "note": ""}
