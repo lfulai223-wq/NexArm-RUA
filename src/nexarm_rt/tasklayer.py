@@ -8,7 +8,11 @@
 规划器接口一样，同一套评测（scripts/eval_task_layer.py）可以直接比：
 - keyword：确定性基线。按物体叫法在句子里出现的先后排；不联网、不花钱。恢复时用队列原来的规矩（还有次数就重来）。
 - claude：Anthropic API。要 anthropic 包（pip install -e '.[llm]'）和凭据；模型 id 由 RT_TASK_MODEL 给，默认 claude-opus-5-5。
+- deepseek：DeepSeek API（OpenAI 兼容格式）。要 openai 包（pip install -e '.[deepseek]'）和环境变量 DEEPSEEK_API_KEY；
+  模型 id 由 RT_DEEPSEEK_MODEL 给，默认 deepseek-flash；思考开关 RT_DEEPSEEK_THINKING=on|off，默认 on。
+  它的 JSON 模式不按 schema 约束：同一份 schema 写成文字接在系统提示后面，库外的 id、多余字段全靠 check_plan 拦。
 - scripted：测试用，回放写好的输出。
+claude 和 deepseek 前面那段系统提示逐字相同（plan_system / recovery_system），改提示要过 tests 里的金哈希。
 
 这一层在执行器上面（和 queue 同一层），只 import library / config，不碰后端。
 """
@@ -70,6 +74,40 @@ RECOVERY_SYSTEM = """你是一台桌面机械臂的任务层。队列里的一�
 {options}
 用一句话说明理由。安全检查和尝试次数上限由代码管：你选了 restart 但次数已经用完，执行器会自己结束这一件。"""
 
+# DeepSeek 的 JSON 模式（response_format = json_object）只保证输出是 JSON，不按 schema 约束；文档要求提示里有 "json" 这个词、并给格式示例。
+# 这一段只接在 deepseek 的系统提示后面，内容是 claude 经 output_config 拿到的同一份 schema（含配方 id 枚举），写成文字。
+# 用拼接 + json.dumps 拼，不用 .format（schema 里全是花括号）。示例是占位符：照抄 "<配方 id>" 过不了 check_plan，照抄 "<选项之一>" 过不了 check_recovery。
+DEEPSEEK_JSON_HEAD = "\n\n输出格式（json）：只输出一个 JSON 对象，不要别的文字，不要代码块。它要符合这个 JSON Schema：\n"
+DEEPSEEK_JSON_EXAMPLE = "\n格式示例（只示意结构）：\n"
+DEEPSEEK_PLAN_EXAMPLE = {"recipes": ["<配方 id>"], "unsupported": [], "clarify": ""}
+DEEPSEEK_RECOVERY_EXAMPLE = {"option": "<选项之一>", "why": "<一句话>"}
+
+# ---------- DeepSeek 的设置（文档 https://api-docs.deepseek.com/ ，2026-12-18 读） ----------
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"     # 常量，不从环境变量读：钥匙只会发到这里（显式传给客户端，也盖过 OPENAI_BASE_URL）
+DEEPSEEK_DEFAULT_MODEL = "deepseek-flash"          # 文档：由 DeepSeek-V4.1-Flash-1214 应答。别名会被改指到新版本，所以每次调用记 served_model 和 system_fingerprint
+DEEPSEEK_MAX_TOKENS = 16000                        # 含思考的 token（文档：不设时思考模式默认 64K）；和 claude 规划器同一个上限
+# 传给 openai 包的 timeout。它是 httpx 的逐项超时（连接、每一次读、每一次写各 60 秒），不是整次请求的总时限；
+# DeepSeek 文档说非流式请求排队、推理时会一直回空行保活（推理 10 分钟还没开始服务端才断开），收到空行读超时就重新算，
+# 所以一次请求可能远超 60 秒，再加上 SDK 重试最多 3 次。代码里没有总时限：`rt ask --recovery model` 时机械臂在 needs_decision 停着等，
+# 等多久由服务端决定，要停就 Ctrl-C。（按 httpx 的文档和 DeepSeek 文档推的，openai 包没装、没实测。）
+DEEPSEEK_TIMEOUT_S = 60.0
+DEEPSEEK_MAX_RETRIES = 2                           # openai 包自己重试（限流、5xx、连不上、超时）；耗时记的是含重试的总时间
+DEEPSEEK_THINKING = {"on": "enabled", "off": "disabled"}   # 发成 extra_body={"thinking": {"type": …}}
+# 价格：美元 / 百万 token，来源和日期见下。高峰时段是 UTC 周一到周五 01:00–04:00、06:00–10:00，
+# 但中国法定节假日全天算低峰；其余时段（含周末）是低峰价，为高峰价的一半。代码不查节假日日历，花费估计一律按高峰价，当作上限。
+DEEPSEEK_PRICE_SOURCE = "https://api-docs.deepseek.com/quick_start/pricing"
+DEEPSEEK_PRICE_AS_OF = "2026-12-18"
+DEEPSEEK_PEAK_HOURS_UTC = "Mon-Fri 01:00-04:00, 06:00-10:00 UTC, excluding Chinese public holidays"
+DEEPSEEK_PRICES = {
+    "deepseek-flash": dict(peak=dict(input_hit=0.006, input_miss=0.30, output=1.20),
+                           off_peak=dict(input_hit=0.003, input_miss=0.15, output=0.60)),
+    "deepseek-v4-pro": dict(peak=dict(input_hit=0.044, input_miss=1.32, output=3.96),
+                            off_peak=dict(input_hit=0.022, input_miss=0.66, output=1.98)),
+}
+# 报错信息会进结果文件（仓库是公开的）：像钥匙的东西（sk-…、Bearer …、api key 后面的值、打了星号的片段）一律抹掉，再截到 300 字
+_KEYLIKE = re.compile(r"(?i)bearer\s+\S+|(?<![A-Za-z0-9_])sk-[A-Za-z0-9._*\-]+|[A-Za-z0-9._\-]*\*{3,}[A-Za-z0-9._*\-]*")
+_KEY_FIELD = re.compile(r"(?i)(api[ _-]?key[\"']?\s*[:=]\s*[\"']?)[A-Za-z0-9._*\-]{4,}")
+MAX_ERROR_CHARS = 300
 
 # ---------- 模型看到的库 ----------
 
@@ -109,6 +147,69 @@ def recovery_schema(options: list[str]) -> dict:
             "required": ["option", "why"], "additionalProperties": False}
 
 
+# ---------- 系统提示（claude 原样发；deepseek 在后面再接一段 JSON 格式说明） ----------
+
+def plan_system(cat: dict) -> str:
+    return PLAN_SYSTEM.format(catalog=json.dumps(cat, ensure_ascii=False, indent=1))
+
+
+def recovery_system(options: list[str]) -> str:
+    return RECOVERY_SYSTEM.format(options="\n".join(f"- {o}：{RECOVERY_TEXT.get(o, o)}" for o in options))
+
+
+def deepseek_json_block(schema: dict, example: dict) -> str:
+    return DEEPSEEK_JSON_HEAD + json.dumps(schema, ensure_ascii=False) + DEEPSEEK_JSON_EXAMPLE + json.dumps(example, ensure_ascii=False)
+
+
+def deepseek_plan_system(cat: dict) -> str:
+    return plan_system(cat) + deepseek_json_block(plan_schema(cat), DEEPSEEK_PLAN_EXAMPLE)
+
+
+def deepseek_recovery_system(options: list[str]) -> str:
+    return recovery_system(options) + deepseek_json_block(recovery_schema(options), DEEPSEEK_RECOVERY_EXAMPLE)
+
+
+def prompt_sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+# 只给 prompt_template_sha 用的占位库：把"库以外的部分"按发出去的样子拼一遍（不是真库，真库的变化记在 catalog_hash 里）
+_TEMPLATE_CATALOG = {"objects": [{"id": "<object>", "names": ["<叫法>"], "material": "<材质>"}],
+                     "recipes": [{"id": "<recipe>", "object": "<object>", "from_region": "start", "to_region": "pad",
+                                  "what": "<what>", "says": ["<例句>"]}]}
+
+
+def prompt_template_sha() -> str:
+    """模型看到的、库以外的全部：两段系统提示和它们的拼法、恢复选项和原因码的解释、两份 schema（claude 经 output_config 拿到，
+    deepseek 写成文字）、deepseek 的 JSON 说明、示例和拼法。用占位库和全部恢复选项真拼一遍再取哈希，所以改文字、改 schema、
+    改拼法都会变。tests 里有它的金值，改提示要同时改金值、重跑一批评测。"""
+    opts = list(RECOVERY_TEXT)
+    parts = [REASON_TEXT, plan_system(_TEMPLATE_CATALOG), recovery_system(opts),
+             plan_schema(_TEMPLATE_CATALOG), recovery_schema(opts),
+             deepseek_plan_system(_TEMPLATE_CATALOG), deepseek_recovery_system(opts)]
+    return prompt_sha(json.dumps(parts, ensure_ascii=False, sort_keys=True))
+
+
+def deepseek_price(model: str) -> dict | None:
+    """这个模型的价格（美元 / 百万 token）连同来源和日期；价格表里没有就是 None（不猜）。"""
+    p = DEEPSEEK_PRICES.get(model)
+    if p is None:
+        return None
+    return dict(model=model, unit="USD per 1M tokens", source=DEEPSEEK_PRICE_SOURCE, as_of=DEEPSEEK_PRICE_AS_OF,
+                peak_hours=DEEPSEEK_PEAK_HOURS_UTC, peak=dict(p["peak"]), off_peak=dict(p["off_peak"]))
+
+
+def redact(msg: str) -> str:
+    """报错信息进结果文件之前：抹掉钥匙和像钥匙的片段，截到 MAX_ERROR_CHARS 字。"""
+    msg = str(msg)
+    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if key:
+        msg = msg.replace(key, "[redacted]")
+    msg = _KEY_FIELD.sub(lambda m: m.group(1) + "[redacted]", msg)
+    msg = _KEYLIKE.sub("[redacted]", msg)
+    return msg[:MAX_ERROR_CHARS]
+
+
 # ---------- 输出检查（不信任何规划器，结构化输出也查一遍） ----------
 
 def check_plan(out, cat: dict) -> list[str]:
@@ -146,16 +247,19 @@ def verdict(out, problems: list[str]) -> tuple[bool, str]:
 
 
 def plan(instruction: str, planner, save: bool = True) -> dict:
-    """规划一句话。返回完整记录（也写进 runs/ask_*.json）；executable 为 False 时调用方一件都不能做。"""
+    """规划一句话。返回完整记录（也写进 runs/ask_*.json）；executable 为 False 时调用方一件都不能做。
+    记录里的 out 只会是 dict 或 None：规划器回的 JSON 不是对象（列表、数字……）时 check_plan 照样拒，out 记 None，原文留在 raw。
+    调用方（rt ask、rt trial run、评测脚本）因此可以直接 out.get(...)，不会在执行之前崩在一个列表上。"""
     cat = catalog()
     if len(instruction) > MAX_INSTRUCTION_CHARS:
         res = dict(raw="", out=None, call=dict(planner=planner.name, error=f"指令超过 {MAX_INSTRUCTION_CHARS} 字，没送给规划器"))
     else:
         res = planner.plan(instruction, cat)
     problems = check_plan(res["out"], cat) if res["out"] is not None else [res["call"].get("error") or "规划器没有输出"]
-    ok, why = verdict(res["out"], problems)
+    out = res["out"] if isinstance(res["out"], dict) else None
+    ok, why = verdict(out, problems)
     rec = dict(instruction=instruction, t_wall=datetime.now().isoformat(timespec="seconds"), planner=planner.name,
-               catalog_hash=catalog_hash(cat), call=res["call"], raw=res["raw"], out=res["out"], problems=problems,
+               catalog_hash=catalog_hash(cat), call=res["call"], raw=res["raw"], out=out, problems=problems,
                executable=ok, why=why)
     if save:
         d = config.runs_dir()
@@ -263,6 +367,8 @@ class ScriptedPlanner:
 class ClaudePlanner:
     """Anthropic API。结构化输出（output_config.format = json_schema）把配方 id 限定在库里的枚举里，恢复选项限定在配方允许的里。"""
     name = "claude"
+    paid = True                         # 评测脚本见到 paid 就要 --yes
+    max_tokens = 16000
 
     def __init__(self, model: str | None = None, effort: str | None = None, client=None) -> None:
         self.model = model or os.environ.get("RT_TASK_MODEL") or DEFAULT_MODEL
@@ -276,14 +382,34 @@ class ClaudePlanner:
             raise SystemExit("claude 规划器要 anthropic 包：.venv/bin/pip install -e '.[llm]'") from None
         return anthropic
 
+    def ready(self):
+        """第一次请求之前：import anthropic、建客户端、看它找没找到凭据。评测脚本在 --yes 之后、第一条请求之前调它；
+        不查的话，没凭据要到发请求时才由 SDK 抛 TypeError（不是 API 错误），评测脚本会把每一条都记成 eval_error。
+        建客户端只读环境变量和本机的 anthropic 配置文件，不联网；钥匙不读进这里、不记。"""
+        if self._client is not None:
+            return self._client
+        anthropic = self._sdk()
+        try:
+            client = anthropic.Anthropic()
+        except Exception as e:                              # 例：ANTHROPIC_CONFIG_DIR / ANTHROPIC_PROFILE 指的配置文件不在（CredentialsError）
+            raise SystemExit(f"claude 规划器建不了 Anthropic 客户端（凭据配置有问题）：{redact(f'{type(e).__name__}: {e}')}") from None
+        headers = getattr(client, "default_headers", None) or {}
+        found = (getattr(client, "api_key", None) or getattr(client, "auth_token", None) or getattr(client, "credentials", None)
+                 or headers.get("Authorization") or headers.get("X-Api-Key"))
+        if not found:
+            raise SystemExit("claude 规划器找不到 Anthropic 凭据（ANTHROPIC_API_KEY、ANTHROPIC_AUTH_TOKEN、ANTHROPIC_PROFILE 或本机的 anthropic 配置）："
+                             "在自己的终端里设好再跑（不写进代码、配置文件、命令行参数，也不贴进对话）")
+        self._client = client
+        return client
+
     def _ask(self, system: str, user: str, schema: dict, purpose: str) -> dict:
         anthropic = self._sdk()
-        client = self._client or anthropic.Anthropic()
-        call = dict(planner=self.name, purpose=purpose, model=self.model, effort=self.effort)
+        client = self.ready()
+        call = dict(planner=self.name, purpose=purpose, model=self.model, effort=self.effort, system_sha=prompt_sha(system))
         t0 = time.monotonic()
         try:
             resp = client.beta.messages.create(
-                model=self.model, max_tokens=16000, system=system,
+                model=self.model, max_tokens=self.max_tokens, system=system,
                 messages=[{"role": "user", "content": user}],
                 output_config={"effort": self.effort, "format": {"type": "json_schema", "schema": schema}},
                 betas=[FALLBACK_BETA], fallbacks="default")
@@ -308,16 +434,120 @@ class ClaudePlanner:
             return dict(raw=raw, out=None, call=dict(call, error="bad_json"))
         return dict(raw=raw, out=out, call=call)
 
+    def plan_prompt(self, cat: dict) -> str:
+        return plan_system(cat)
+
+    def recovery_prompt(self, options: list[str]) -> str:
+        return recovery_system(options)
+
     def plan(self, instruction: str, cat: dict) -> dict:
-        system = PLAN_SYSTEM.format(catalog=json.dumps(cat, ensure_ascii=False, indent=1))
-        return self._ask(system, instruction, plan_schema(cat), "choose_recipe")
+        return self._ask(self.plan_prompt(cat), instruction, plan_schema(cat), "choose_recipe")
 
     def recover(self, sit: dict, options: list[str]) -> dict:
-        system = RECOVERY_SYSTEM.format(options="\n".join(f"- {o}：{RECOVERY_TEXT.get(o, o)}" for o in options))
-        return self._ask(system, json.dumps(sit, ensure_ascii=False, indent=1), recovery_schema(options), "choose_recovery")
+        return self._ask(self.recovery_prompt(options), json.dumps(sit, ensure_ascii=False, indent=1), recovery_schema(options), "choose_recovery")
 
 
-PLANNERS = {"keyword": KeywordPlanner, "claude": ClaudePlanner}
+class DeepSeekPlanner:
+    """DeepSeek API（OpenAI 兼容格式，用 openai 包）。JSON 模式只保证回的是 JSON：配方 id 是不是库里的、字段对不对，全靠 check_plan / check_recovery。
+
+    钥匙只从环境变量 DEEPSEEK_API_KEY 读，而且只在 ready() 里读（第一次请求前）；建这个对象不读钥匙、不 import openai、不联网。
+    报错不抛出，记在 call["error"] 里（和 claude 规划器一样）；只有配置问题（没钥匙、没装包、思考开关写错）是 SystemExit。"""
+    name = "deepseek"
+    paid = True
+
+    def __init__(self, model: str | None = None, thinking: str | None = None, client=None) -> None:
+        self.model = model or os.environ.get("RT_DEEPSEEK_MODEL") or DEEPSEEK_DEFAULT_MODEL   # 不读 RT_TASK_MODEL：那是 claude 的
+        self.thinking = thinking or os.environ.get("RT_DEEPSEEK_THINKING") or "on"
+        if self.thinking not in DEEPSEEK_THINKING:
+            raise SystemExit(f"deepseek 规划器的思考开关只能是 on 或 off（RT_DEEPSEEK_THINKING），不是 {self.thinking!r}")
+        self.max_tokens = DEEPSEEK_MAX_TOKENS
+        self.sdk = None
+        self._client = client
+
+    @property
+    def price(self) -> dict | None:
+        return deepseek_price(self.model)
+
+    def settings(self) -> dict:
+        """评测结果文件里的 planner_config。"""
+        return dict(model=self.model, thinking=self.thinking, max_tokens=self.max_tokens, timeout_s=DEEPSEEK_TIMEOUT_S,
+                    max_retries=DEEPSEEK_MAX_RETRIES, base_url=DEEPSEEK_BASE_URL, sdk=self.sdk)
+
+    def ready(self):
+        """第一次请求之前：先查钥匙，再 import openai、建客户端。评测脚本在 --yes 之后、第一条请求之前调它，缺东西在花钱之前就停。"""
+        if self._client is not None:
+            return self._client
+        key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        if not key:
+            raise SystemExit("deepseek 规划器要环境变量 DEEPSEEK_API_KEY：在自己的终端里设好再跑（不写进代码、配置文件、命令行参数，也不贴进对话）")
+        try:
+            import openai
+        except ImportError:
+            raise SystemExit("deepseek 规划器要 openai 包：.venv/bin/pip install -e '.[deepseek]'") from None
+        self._client = openai.OpenAI(api_key=key, base_url=DEEPSEEK_BASE_URL, timeout=DEEPSEEK_TIMEOUT_S, max_retries=DEEPSEEK_MAX_RETRIES)
+        self.sdk = f"openai {getattr(openai, '__version__', '?')}"
+        return self._client
+
+    def plan_prompt(self, cat: dict) -> str:
+        return deepseek_plan_system(cat)
+
+    def recovery_prompt(self, options: list[str]) -> str:
+        return deepseek_recovery_system(options)
+
+    def _ask(self, system: str, user: str, purpose: str) -> dict:
+        client = self.ready()
+        head = dict(planner=self.name, purpose=purpose, model=self.model, thinking=self.thinking)
+        t0 = time.monotonic()
+        try:
+            resp = client.chat.completions.create(
+                model=self.model, max_tokens=self.max_tokens,
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+                response_format={"type": "json_object"},
+                extra_body={"thinking": {"type": DEEPSEEK_THINKING[self.thinking]}})
+        except Exception as e:                              # 4xx / 5xx（SDK 已经重试过）、连不上、超时；Ctrl-C 照样往上抛
+            code = getattr(e, "status_code", None)
+            msg = (f"{type(e).__name__} {code}: {getattr(e, 'message', None) or e}" if code is not None
+                   else f"{type(e).__name__}: {e}")
+            return dict(raw="", out=None, call=dict(head, latency_s=round(time.monotonic() - t0, 3), system_sha=prompt_sha(system),
+                                                    fallback=False, error=redact(msg)))
+        choices = getattr(resp, "choices", None) or [None]
+        ch = choices[0]
+        msg = getattr(ch, "message", None)
+        u = getattr(resp, "usage", None)
+        det = getattr(u, "completion_tokens_details", None)
+        reasoning = getattr(msg, "reasoning_content", None)
+        call = dict(head, latency_s=round(time.monotonic() - t0, 3), served_model=getattr(resp, "model", None),
+                    response_id=getattr(resp, "id", None), request_id=getattr(resp, "_request_id", None),
+                    system_fingerprint=getattr(resp, "system_fingerprint", None), stop_reason=getattr(ch, "finish_reason", None),
+                    input_tokens=getattr(u, "prompt_tokens", None), output_tokens=getattr(u, "completion_tokens", None),
+                    reasoning_tokens=getattr(det, "reasoning_tokens", None),
+                    cache_hit_tokens=getattr(u, "prompt_cache_hit_tokens", None), cache_miss_tokens=getattr(u, "prompt_cache_miss_tokens", None),
+                    reasoning_chars=len(reasoning) if isinstance(reasoning, str) else 0, system_sha=prompt_sha(system), fallback=False)
+        content = getattr(msg, "content", None)
+        raw = content if isinstance(content, str) else ""
+        fr = call["stop_reason"]
+        if fr == "length":
+            return dict(raw=raw, out=None, call=dict(call, error="max_tokens"))
+        if fr == "content_filter":
+            return dict(raw=raw, out=None, call=dict(call, error="refusal (content_filter)"))
+        if fr != "stop":
+            return dict(raw=raw, out=None, call=dict(call, error=f"stop_reason {fr}"))
+        if not raw.strip():                                 # 文档：JSON 模式下回不出 JSON 时内容被换成空格，finish_reason 仍是 stop
+            return dict(raw=raw, out=None, call=dict(call, error="empty_content"))
+        try:
+            out = json.loads(raw)
+        except ValueError:
+            return dict(raw=raw, out=None, call=dict(call, error="bad_json"))
+        return dict(raw=raw, out=out, call=call)            # 不是 JSON 对象（列表、数字）也原样交出去，由 check_plan / check_recovery 拒
+
+    def plan(self, instruction: str, cat: dict) -> dict:
+        return self._ask(self.plan_prompt(cat), instruction, "choose_recipe")
+
+    def recover(self, sit: dict, options: list[str]) -> dict:
+        return self._ask(self.recovery_prompt(options), json.dumps(sit, ensure_ascii=False, indent=1), "choose_recovery")
+
+
+PLANNERS = {"keyword": KeywordPlanner, "claude": ClaudePlanner, "deepseek": DeepSeekPlanner}
 
 
 def get_planner(name: str):
