@@ -68,6 +68,8 @@ GitHub 仓库 2026-12-18 改名为 `NexArm-RUA`（原名 `nexarm-retasking`，�
 .venv/bin/python scripts/eval_registration.py   # 用项目二存档照片离线检查物体登记（只读）
 .venv/bin/python scripts/eval_demo_summary.py   # 用项目二存档示范离线检查"从示范读抓取参数"（只读）
 .venv/bin/python scripts/eval_confusion.py      # 库里各物体的登记照片会不会互相认错（只读库文件）
+.venv/bin/python scripts/fk_check.py            # 按商家固件约定的正运动学在项目二手教点上自洽到什么程度（只读；没有真值，不进执行路径）
+.venv/bin/python scripts/tracking_error.py      # 从真机运行日志统计各关节指令和读数差多少（只读 runs/）
 .venv/bin/rt capture status                     # 登记采集的进度（不碰硬件）
 .venv/bin/rt capture label --object cup --poses 1=upright,2=lying   # 给登记照片标摆放姿态（只改库文件）
 .venv/bin/rt lib rules                          # 抓法规则库 + 每条规则名下的真机证据（不碰硬件）
