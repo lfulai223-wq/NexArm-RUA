@@ -26,3 +26,4 @@ nexarm_rt = ["skills/*.yaml"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["slow: 走假硬件启动器或真的等超时的测试；快循环用 -m \"not slow\" 跳过，提交前跑全量"]

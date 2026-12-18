@@ -16,6 +16,31 @@ def pytest_sessionstart(session):
         raise pytest.UsageError(f"import 到的 nexarm_rt 在 {got.parents[1]}，不是这份检出的 {here}。在这个目录里用 PYTHONPATH=src 跑")
 
 
+SLOW_FILES = ("test_p2_adapter.py", "test_trial_external.py")     # 整个文件都慢：前一个每条命令起一次项目二的解释器，后一个真的等脚本超时
+
+
+def pytest_collection_modifyitems(config, items):
+    """给慢测试打 slow 标记，不用逐个文件改：`pytest -m "not slow"` 是快循环，不带 -m 是全量（提交前跑全量）。
+
+    慢的判据（2026-12-18 `--durations` 实测：全量约 7 分钟，最慢的 60 条里 36 条、229 秒在 test_p2_adapter.py）：
+    SLOW_FILES 里的文件，以及测试函数或它用的夹具的源码里出现 "p2fake" 的（走假硬件 = 每条命令起一个启动器子进程）。
+    """
+    import inspect
+
+    def mentions_fake(fn) -> bool:
+        try:
+            return "p2fake" in inspect.getsource(fn)
+        except (OSError, TypeError):
+            return False
+
+    for item in items:
+        fn = getattr(item, "function", None)
+        defs = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", {}) or {}
+        if (Path(str(item.fspath)).name in SLOW_FILES or (fn is not None and mentions_fake(fn))
+                or any(mentions_fake(d[-1].func) for d in defs.values() if d)):
+            item.add_marker(pytest.mark.slow)
+
+
 @pytest.fixture(autouse=True)
 def sandbox(tmp_path, monkeypatch):
     """每个测试用自己的 runs/ 和一份库的拷贝；后端固定 mock，硬件开关清掉。"""
