@@ -165,7 +165,17 @@
 - 失败恢复（`--recovery model`）：只在配方的 `task_layer_options` 里选；输入是 `situation()` 的摘要（原因码和解释、第几次、之前的失败、验证器量的偏差），没有图像和坐标。
   模型没给出有效答案时按队列的规矩选，并记成 `by: policy`。
 - 规划器：`keyword`（确定性基线，不联网）、`claude`（Anthropic API，`RT_TASK_MODEL` 默认 `claude-opus-5-5`，`RT_TASK_EFFORT` 默认 `medium`，
-  开了服务端的拒答换模型 `fallbacks: "default"`，换了会记下来）。评测：`scripts/eval_task_layer.py`，用例 `evals/task_layer_v1.yaml`，结果 `evals/results/`。
+  开了服务端的拒答换模型 `fallbacks: "default"`，换了会记下来）、`deepseek`（2026-12-18 加，只为离线评测；DeepSeek 的 OpenAI 兼容接口，`RT_DEEPSEEK_MODEL` 默认 `deepseek-flash`，
+  `RT_DEEPSEEK_THINKING` 取 `on` / `off`；要装 `pip install -e '.[deepseek]'`，密钥只从环境变量 `DEEPSEEK_API_KEY` 读、不进任何记录）。`rt ask` 的默认规划器没变。
+  评测：`scripts/eval_task_layer.py`，用例 `evals/task_layer_v1.yaml`，结果 `evals/results/`。
+- 评测的口径（判分版本 2，2026-12-18）：
+  - 输出没过 `check_plan` 的一律记 `invalid_output`，在"该拒绝"的用例上也不算对（版本 1 里一个每次都出错的规划器能拿 15/41）。恢复用例里按队列规矩兜底的（`by: policy`）记 `fallback`，不算模型答对，兜底碰巧对了几条单列。
+  - 汇总里另有 `plan_refuse_n`（该拒绝的用例数，一个什么都不做的规划器白拿这么多）和 `plan_correct_execute`（该执行的用例里对了几条）；比较规划器时看后一个。
+  - 花钱的规划器不带 `--yes` 不发请求，只打印要发多少次和估的费用（估的，按高峰价、没用它的分词器核过）；带了 `--yes` 先查凭据，没有就在第一次请求之前退出。
+  - 每轮一个结果文件，记着提示词和用例的哈希（`prompt_sha`、`prompt_template_sha`、`cases_sha`）、提交号和有没有未提交的改动、用量和按用量算的费用。
+    退出码：0 跑完，1 评测自己的代码出错（连着 3 条就停，一条规划器结果都没有时不写文件），2 没带 `--yes`，130 被打断（已跑的照存，标 `incomplete`）。
+  - 两个模型不是同等条件：Claude 的格式由结构化输出限定，DeepSeek 只有 JSON 模式、格式写在提示词里；两边的思考设置不对等；DeepSeek 有自动的前缀缓存。写结果时要带上这几句。
+  - DeepSeek 的单次请求超时是 60 秒一段、不是总时限，最多发 3 次；没有接进 `rt ask` 的真机恢复决策，接之前要先定总时限。**DeepSeek 这条路没有发过一次真的请求**（没装 SDK、没给密钥），只在假客户端上测过。
 
 ## 7. 登记采集（`rt capture`）
 
@@ -181,6 +191,7 @@
 | `rt capture view --region R` / `recover` | 会动 | — |
 | `rt capture touch` | 会动；键盘往下点 | `libraries/scenes/<场景>/table_touch.jsonl`，每点一行 |
 | `rt capture demo --object ID` | 会动；主臂遥操作 | `libraries/objects/<ID>/demo.json`、`demo.joints.txt` |
+| `rt capture fit --object ID [--out-of-range clamp\|give_up] [--why 原因]` | 不碰硬件（只算数） | 把示范换成物体库里的抓放参数，见下面"示范 → 物体库" |
 
 - 拍照的固定流程（本人 2026-12-06 定）：读姿态 → 不在这个区域的拍照姿态就先过去 → 语音提示摆物体、手拿开 → 等 `--delay` 秒（默认 5）→ 拍 → 语音报结果。
 - 参数里没有坐标：`--pick` 是叠加图上的编号。
@@ -188,6 +199,30 @@
 - `table_touch.jsonl` 和 `demo.json` 里是关节计数（`frame: joint_counts`），只给标定用，不进技能接口。
   一行差量的字段：`target`（项目二的目标：基准画面像素和角度）、`k`（往下走了几个 UP）、`up`、`grasp_cmd`、`grasp_read`、`touch_cmd`、`touch_read`、`delta_read`、`backed_off`、`steps`。
 - 照片和 `.png` 不进 git（`.gitignore`）；`appearance.npz`、`registration.json` 只有数。
+
+**新物体的几条规矩（本人 2026-12-18 定，为 RT-New；只在模拟后端和假硬件上测过）。** "新物体"指 `rt capture photo` 新建的条目，`object.yaml` 的 `registered` 里带两个记号；库里原有的四件没有记号，行为不变。
+
+- `registered.photo_rule: start_two_rows`：起点区的登记照片至少两张、前后不在同一行（基准画面的 y 差 40 以上；分了摆法的只数示范那个摆法的）。
+  `photo` 的结果和 `status` 里有 `photo_rule`（`ok`、各张在第几行、`need`）；不满足时 `fit` 返回 `photo_rule_unmet`，什么都不写。
+- 碎块提醒：选中的那一块旁边 12 像素以内还有别的变化块（包括小到不算候选的），`photo` 的结果带 `fragments` 和 `warning`，overlay 里画黄圈，`registration.json` 里那张照片记下 `fragments`。只提醒，照片照收。
+- `registered.demo_grip_max: ceiling`：录示范时夹爪上限放到 `machine.yaml` 的 `p2.grip_max_ceiling`（现在 2601），`demo.json` 的 `grip_limit` 记着用的是哪个上限。
+- 录示范前先在起点区找一次物体（`--trial` 除外）：没找到、或者物体中心出了手教表的覆盖范围，停在拍照之后、遥操作之前（`stopped_at: locate`，原因码 `demo_locate_failed` / `demo_object_not_located` / `demo_object_out_of_coverage`），不写 `demo.json`。
+
+**示范 → 物体库（`rt capture fit`）。** 抓取高度来自示范，松手高度 = 抓取高度 + 0.1 个 UP。另外按规则库写三样，每样带着"是 fit 写的"记号；没有记号的是手写的，fit 不改、不删、不接管：
+
+| 写什么 | 什么时候 | 记号 |
+|---|---|---|
+| `hover: high` | 示范抓取高度超过 0.8 个 UP（规则 `tall_hover_high`） | `hover_rule` |
+| `grip_max` = 示范合爪时的指令 | 合爪方式是"合到示范的指令"、指令超过项目二的 2100；超过 `machine.yaml` 的上限就拒绝 | `grip_max_source.by` |
+| `aim_correct: landing_field` | 没分摆法、示范抓取高度超过 0.8 个 UP（规则 `tall_landing_correct`） | `aim_correct_rule` |
+
+分了摆法（`poses`）的物体这三样写在各摆法里，fit 不写，规则要而库里没有时在结果里提示（`hover_hint`、`aim_hint`）。重新 fit 出不再需要的，只删 fit 自己写的。
+
+抓取或松手高度出了启动器的范围（−0.3 到 0.8，抬高悬停时到 2.4）时不自己定：终端里当场问，没有终端要 `--out-of-range`。
+`clamp` 把抓取夹到边界、松手按"抓取 + 0.1"重算；`give_up` 不写高度、标 `unusable`（定位时适配器拒绝，`object_unusable`）。选了什么记在 `fit_decision`（谁、什么时候、从哪条路、算出来的和用的各是多少、原因）。
+两样都没有就什么都不写，返回 `k_out_of_range` 和两条重跑命令。`--out-of-range` 只能带本人在当前对话里选的那个，Claude 不替本人选。
+
+适配器在定位时多查两样（查不过就是 `unsupported_object`，不动）：合爪目标 `grip.cap` 超过 `grip_max`（没写就是 2100）；`unusable`。
 
 ## 8. 抓法规则库和抓取记录（2026-12-07）
 
@@ -197,7 +232,9 @@
   每一项带来源：`user` 本人填的、`measured` 这次拍照量的、`library` 库里的登记、`derived:…` 从别的项推的、`llm` 大模型猜的（还没有）。不知道就是 `null`，不匹配任何规则。
 - **决定**：`descent`（`fixed` 照示范的高度 / `guarded` 限力往下探 / `p2`）、`close`（`demo_command` 合到示范指令 / `limited` 限力合爪 / `full` 软物体一路合到底、一直顶着 / `p2`）、
   `hover`（`normal` / `high`）、`orient`（`short_side` / `unreliable` / `p2`，目前只记录）。每个决定由文件里最先匹配的规则给出。
-- **现在的作用范围**：规则只解释和记录，执行用的仍是物体库里写的抓法；`rt capture fit` 选合爪方式时查规则。让规则直接决定没有示范的新物体怎么抓，是下一步。
+- **第五项 `aim_correct`**（2026-12-18）：瞄的点要不要按落点误差场修。不在上面四个决定里，只有规则给了才有（`upright_landing_correct`、`tall_landing_correct`），没有规则给就是不修。
+  物体库写的和规则给的不一样时，那次抓取不算任何规则的证据（`explain` 的 `agrees`）。
+- **现在的作用范围**：规则只解释和记录，执行用的仍是物体库里写的抓法；`rt capture fit` 写物体库时查规则（合爪方式；2026-12-18 起还有悬停和落点修正）。让规则直接决定没有示范的新物体怎么抓，是下一步。
 
 抓取记录 `records/grasps.jsonl`，一次真的去抓了的 `pick` 一行，只由运行日志生成（`strategy.collect`），只收真机运行：
 
