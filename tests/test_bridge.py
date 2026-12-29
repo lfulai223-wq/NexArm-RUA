@@ -618,6 +618,19 @@ def test_agent_workspace_has_the_brief_the_teach_table_and_an_entry_that_sets_no
     setup = importlib.util.module_from_spec(sp)
     sp.loader.exec_module(setup)
     dest = tmp_path / "agentA"
+    # 私人目录的名单只在本机（.git/info/private-dirs）：读得对；没有名单时说出来，不静默放过
+    fake = tmp_path / "checkout"
+    (fake / ".git/info").mkdir(parents=True)
+    with monkeypatch.context() as m:
+        m.setattr(setup, "main_checkout", lambda: fake)
+        assert setup.private_dirs() == []
+        (fake / ".git/info/private-dirs").write_text("# 注释\n\n~/private-a\n/srv/private-b\n")
+        assert [str(p) for p in setup.private_dirs()] == [str(setup.Path.home() / "private-a"), "/srv/private-b"]
+    with monkeypatch.context() as m:
+        m.setattr(setup, "private_dirs", lambda: [])
+        assert setup.main(["--dest", str(tmp_path / "no-list")]) == 0
+        assert any("私人目录名单" in w for w in json.loads(capsys.readouterr().out.strip().splitlines()[-1])["warnings"])
+    monkeypatch.setattr(setup, "private_dirs", lambda: [setup.Path.home() / "private-a"])
     assert setup.main(["--dest", str(dest)]) == 0
     made = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert {"CLAUDE.md", "nxb", "data/teach_points.json", "data/pad_points.json", "data/poses.json", ".claude/settings.json"} <= set(made["files"])

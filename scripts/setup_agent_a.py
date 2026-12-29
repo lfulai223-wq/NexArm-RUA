@@ -158,8 +158,15 @@ def settings(dest: Path, own_python: bool = False) -> dict:
 
 def outside_dirs() -> list[Path]:
     home = Path.home()
-    return [*sorted({REPO, main_checkout()}), Path(config.machine()["p2"]["root"]).expanduser(), home / "nexarm-teleop-latency",
-            home / "private-a", home / "private-b"]
+    return [*sorted({REPO, main_checkout()}), Path(config.machine()["p2"]["root"]).expanduser(), home / "nexarm-teleop-latency", *private_dirs()]
+
+
+def private_dirs() -> list[Path]:
+    """本机上和项目无关的私人目录，一样不给 A 组读。名字不写进公开的代码：名单在主检出的 .git/info/private-dirs（不进仓库），
+    每行一个目录，# 开头是注释。没有名单时返回空，main 会在 warnings 里说出来，不静默放过。"""
+    f = main_checkout() / ".git" / "info" / "private-dirs"
+    lines = [x.strip() for x in f.read_text().splitlines()] if f.is_file() else []
+    return [Path(x).expanduser() for x in lines if x and not x.startswith("#")]
 
 
 def main(argv=None) -> int:
@@ -203,6 +210,8 @@ def main(argv=None) -> int:
             missing.append(name)
     has = python3_has()
     warn = []
+    if not private_dirs():
+        warn.append("本机没有私人目录名单（主检出的 .git/info/private-dirs）：权限配置只拦了这个仓库和项目一二，别的私人目录 A 组读得到")
     venv_error = None
     try:
         own = make_venv(dest) if a.venv else (dest / ".venv/bin/python" if (dest / ".venv/bin/python").exists() else None)
