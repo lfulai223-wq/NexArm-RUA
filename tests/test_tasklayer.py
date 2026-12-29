@@ -291,7 +291,7 @@ def test_claude_ready_against_the_real_sdk_offline(monkeypatch, tmp_path):
 FIXED_CAT = {"objects": [{"id": "box", "names": ["盒子", "box"], "material": "纸盒"}],
              "recipes": [{"id": "box_to_pad", "object": "box", "from_region": "start", "to_region": "pad",
                           "what": "从起点区拿 box，放到放置垫", "says": ["把盒子放过去"]}]}
-# 2026-12-18 重构之前（提交 71bb24a 的 ClaudePlanner.plan / recover 里内联的 .format）对 FIXED_CAT 和 [restart, abort] 发的系统提示
+# 2026-12-18 重构之前（提交 6cf6729 的 ClaudePlanner.plan / recover 里内联的 .format）对 FIXED_CAT 和 [restart, abort] 发的系统提示
 CLAUDE_PLAN_SYSTEM_SHA256 = "3d8bfa32072961c509938baa23bab84ced2fadd32fc3da07532153e2b4a0357f"
 CLAUDE_RECOVERY_SYSTEM_SHA256 = "5aeaa4152631130e3d1a883f83341e13b1eed6bfcd71c956f53eba2216866fbd"
 PLAN_SYSTEM_SHA256 = "e4f1370a69707a200cfe16bda0d6dac5b77ae638be08d1b1fb35093394afebcb"
